@@ -189,6 +189,7 @@ async def reply_output(
                     bot_reply,
                     ttl=300,
                 )
+                state.mark_bot_replied(_chat_id, ttl=300.0)
     except Exception as e:
         logger.error(f"Error replying message: {e.__class__.__name__} - {e}")
 

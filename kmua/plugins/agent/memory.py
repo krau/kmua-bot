@@ -1,11 +1,12 @@
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import pyrogram
 from pyrogram.client import Client
 
-from kmua import database, enums
+from kmua import common, database, enums
 from kmua.common.memory_store import memttlcache
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
@@ -30,10 +31,30 @@ _MEMORY_HANDLER_GROUP = 100
 _AGENT_MEMORY_HANDLER_GROUP = 101
 _GROUP_MEMORY_HANDLER_GROUP = 102
 
-# Chats whose group memory update is currently running. Dispatcher workers run
-# handlers concurrently, and the hourly quota key is only written once the update
-# finishes, so it alone cannot stop a second worker from starting the same update.
+# Chats/users whose background memory update is currently running.
 _group_memory_inflight_chats: set[int] = set()
+_user_memory_inflight: set[int] = set()
+_agent_memory_inflight: set[int] = set()
+
+# Process-local bounded buffers so ordinary group messages append in O(1)
+# instead of pickle-deserializing and re-serializing 100-item lists in
+# memttlcache/Redis on every single message (O(N^2) serialization I/O).
+_MAX_MEMORY_BUCKETS = 4096
+_user_messages_buf: OrderedDict[int, list["UserMessageGlobal"]] = OrderedDict()
+_agent_messages_buf: OrderedDict[int, list["AgentMessage"]] = OrderedDict()
+_group_messages_buf: OrderedDict[int, list["GroupMessage"]] = OrderedDict()
+
+
+def _get_buffer[T](buf: OrderedDict[int, list[T]], key: int) -> list[T]:
+    items = buf.get(key)
+    if items is None:
+        if len(buf) >= _MAX_MEMORY_BUCKETS:
+            buf.popitem(last=False)
+        items = []
+        buf[key] = items
+    else:
+        buf.move_to_end(key)
+    return items
 
 
 _GROUP_MEMORY_MAX_CHARS = 2000
@@ -166,6 +187,113 @@ def format_user_messages(messages: list[AgentMessage]) -> str:
     return "\n".join(parts)
 
 
+async def _run_user_memory_update(
+    user_id: int,
+    texts: str,
+    subject: quota.Subject,
+    last_update_key: str,
+    batch: list[UserMessageGlobal],
+) -> None:
+    try:
+        updated = False
+        if memory_agent is not None:
+            updated = await update_user_memory(memory_agent, texts, user_id, subject)
+        if updated:
+            await memttlcache.set(last_update_key, True, ttl=3600)
+        else:
+            # Keep the attempted batch for retry when update skipped/failed.
+            buf = _get_buffer(_user_messages_buf, user_id)
+            if len(buf) < 100:
+                buf[:] = (batch + buf)[-100:]
+    except Exception as e:
+        logger.warning(
+            f"cross-group user memory update failed for {user_id}: "
+            f"{e.__class__.__name__} - {e}"
+        )
+    finally:
+        _user_memory_inflight.discard(user_id)
+
+
+async def _run_agent_memory_update(
+    user_id: int,
+    formatted: str,
+    subject: quota.Subject,
+    last_update_key: str,
+    batch: list[AgentMessage],
+) -> None:
+    try:
+        updated = False
+        if memory_agent is not None:
+            updated = await update_user_memory(
+                memory_agent, formatted, user_id, subject
+            )
+        if updated:
+            await memttlcache.set(last_update_key, True, ttl=3600)
+        else:
+            buf = _get_buffer(_agent_messages_buf, user_id)
+            if len(buf) < _AGENT_MEMORY_TRIGGER_COUNT:
+                buf[:] = (batch + buf)[-_AGENT_MEMORY_TRIGGER_COUNT:]
+    except Exception as e:
+        logger.warning(
+            f"agent user memory update failed for {user_id}: "
+            f"{e.__class__.__name__} - {e}"
+        )
+    finally:
+        _agent_memory_inflight.discard(user_id)
+
+
+async def _run_group_memory_update(
+    chat_id: int,
+    batch_messages: list[GroupMessage],
+    subject: quota.Subject,
+    last_update_key: str,
+) -> None:
+    assert powermemory is not None
+    chunks = _group_memory_chunks(batch_messages)
+    logger.debug(
+        f"Updating group memory for chat {chat_id} with "
+        f"{len(batch_messages)} messages in {len(chunks)} chunks"
+    )
+    # powermem 自己调模型, 用量只在它的回调里看得到: 整段收集起来, 结束后记到
+    # 群账上, 否则这段开销在任何地方都不显示。
+    with powermem_usage.collect() as memory_calls:
+        try:
+            for index, batch_text in enumerate(chunks, start=1):
+                coro = powermemory.add(
+                    batch_text, infer=True, user_id=f"group_{chat_id}"
+                )
+                if app_config.agent_model_timeout > 0:
+                    result = await asyncio.wait_for(
+                        coro, timeout=app_config.agent_model_timeout
+                    )
+                else:
+                    result = await coro
+                logger.debug(
+                    f"Updated group memory chunk {index}/{len(chunks)} for chat "
+                    f"{chat_id}, powermem result: {result}"
+                )
+        except TimeoutError:
+            logger.warning(f"group memory update timed out for chat {chat_id}")
+            buf = _get_buffer(_group_messages_buf, chat_id)
+            if len(buf) < 100:
+                buf[:] = (batch_messages + buf)[-100:]
+        except Exception as e:
+            logger.exception(
+                f"group memory update failed for chat {chat_id}: "
+                f"{e.__class__.__name__}: {e}"
+            )
+            buf = _get_buffer(_group_messages_buf, chat_id)
+            if len(buf) < 100:
+                buf[:] = (batch_messages + buf)[-100:]
+        else:
+            await memttlcache.set(last_update_key, True, ttl=3600)
+        finally:
+            _group_memory_inflight_chats.discard(chat_id)
+    memory_usage = powermem_usage.usage_of(memory_calls)
+    if memory_usage is not None:
+        await quota.settle(subject, memory_usage)
+
+
 @Client.on_message(base_memory_filter, group=_MEMORY_HANDLER_GROUP)
 async def record_memory(client: Client, message: pyrogram.types.Message):
     if not app_config.agent or not app_config.agent_cross_group_memory:
@@ -188,9 +316,7 @@ async def record_memory(client: Client, message: pyrogram.types.Message):
         if not chat_config.ai_reply:
             return
 
-    user_messages: list[UserMessageGlobal] = await memttlcache.get(
-        state.user_messages_global_key(user.id), []
-    )
+    user_messages = _get_buffer(_user_messages_buf, user.id)
     user_messages.append(
         UserMessageGlobal(
             chat_id=chat.id,
@@ -199,23 +325,26 @@ async def record_memory(client: Client, message: pyrogram.types.Message):
         )
     )
     if len(user_messages) > 100:
-        user_messages = user_messages[-100:]
+        batch = user_messages[-100:]
+        user_messages[:] = batch
         # 每个用户每小时最多成功更新一次记忆
         last_update_key = state.user_memory_update_key(user.id)
-        last_updated = await memttlcache.get(last_update_key)
-        if not last_updated:
-            texts = "\n".join([um.text for um in user_messages])
-            updated = False
-            if memory_agent is not None:
-                updated = await update_user_memory(
-                    memory_agent, texts, user.id, quota.subject_of(message)
-                )
-            if updated:
-                await memttlcache.set(last_update_key, True, ttl=3600)
-                user_messages = []
-    await memttlcache.set(
-        state.user_messages_global_key(user.id), user_messages, ttl=86400 * 7
-    )
+        if user.id not in _user_memory_inflight and not await memttlcache.get(
+            last_update_key
+        ):
+            _user_memory_inflight.add(user.id)
+            user_messages.clear()
+            texts = "\n".join(um.text for um in batch)
+            common.spawn(
+                _run_user_memory_update(
+                    user.id,
+                    texts,
+                    quota.subject_of(message),
+                    last_update_key,
+                    batch,
+                ),
+                name=f"user-memory-{user.id}",
+            )
 
 
 @Client.on_message(agent_memory_filter, group=_AGENT_MEMORY_HANDLER_GROUP)
@@ -243,9 +372,7 @@ async def record_agent_memory(client: Client, message: pyrogram.types.Message):
     else:
         chat_name = ""
 
-    agent_messages: list[AgentMessage] = await memttlcache.get(
-        state.agent_messages_key(user.id), []
-    )
+    agent_messages = _get_buffer(_agent_messages_buf, user.id)
     agent_messages.append(
         AgentMessage(
             chat_id=chat.id,
@@ -256,26 +383,25 @@ async def record_agent_memory(client: Client, message: pyrogram.types.Message):
         )
     )
     if len(agent_messages) >= _AGENT_MEMORY_TRIGGER_COUNT:
-        agent_messages = agent_messages[-_AGENT_MEMORY_TRIGGER_COUNT:]
+        batch = agent_messages[-_AGENT_MEMORY_TRIGGER_COUNT:]
+        agent_messages[:] = batch
         # 每个用户每小时最多成功更新一次记忆
         last_update_key = state.agent_memory_update_key(user.id)
-        last_updated = await memttlcache.get(last_update_key)
-        if not last_updated:
-            updated = False
-            if memory_agent is not None:
-                updated = await update_user_memory(
-                    memory_agent,
-                    format_user_messages(agent_messages),
+        if user.id not in _agent_memory_inflight and not await memttlcache.get(
+            last_update_key
+        ):
+            _agent_memory_inflight.add(user.id)
+            agent_messages.clear()
+            common.spawn(
+                _run_agent_memory_update(
                     user.id,
+                    format_user_messages(batch),
                     quota.subject_of(message),
-                )
-            if updated:
-                await memttlcache.set(last_update_key, True, ttl=3600)
-                agent_messages = []
-        # 本小时已更新或本次更新未落盘: 保留最近 100 条, 下次触发时再提交
-    await memttlcache.set(
-        state.agent_messages_key(user.id), agent_messages, ttl=86400 * 7
-    )
+                    last_update_key,
+                    batch,
+                ),
+                name=f"agent-memory-{user.id}",
+            )
 
 
 @Client.on_message(group_memory_filter, group=_GROUP_MEMORY_HANDLER_GROUP)
@@ -301,9 +427,7 @@ async def record_group_memory(client: Client, message: pyrogram.types.Message):
     if not chat_config.ai_reply or not chat_config.group_memory_enabled:
         return
 
-    group_messages: list[GroupMessage] = await memttlcache.get(
-        state.group_messages_key(chat.id), []
-    )
+    group_messages = _get_buffer(_group_messages_buf, chat.id)
     group_messages.append(
         GroupMessage(
             chat_id=chat.id,
@@ -321,56 +445,21 @@ async def record_group_memory(client: Client, message: pyrogram.types.Message):
         last_updated = await memttlcache.get(last_update_key)
         subject = quota.Subject(user_id=None, chat_id=chat.id, in_group=True)
         if last_updated or chat.id in _group_memory_inflight_chats:
-            group_messages = []
+            group_messages.clear()
         elif not await quota.can_start(subject):
             # 群没额度就别总结, 静默跳过: 保留这批消息(截到最近 100 条), 等有额度时再补,
             # 也不消耗"每小时一次"的名额。
             logger.debug(f"Skip group memory update for chat {chat.id}: no quota")
-            group_messages = batch_messages
+            group_messages[:] = batch_messages
         else:
             _group_memory_inflight_chats.add(chat.id)
-            chunks = _group_memory_chunks(batch_messages)
-            logger.debug(
-                f"Updating group memory for chat {chat.id} with "
-                f"{len(batch_messages)} messages in {len(chunks)} chunks"
+            group_messages.clear()
+            common.spawn(
+                _run_group_memory_update(
+                    chat.id,
+                    batch_messages,
+                    subject,
+                    last_update_key,
+                ),
+                name=f"group-memory-{chat.id}",
             )
-            # powermem 自己调模型, 用量只在它的回调里看得到: 整段收集起来, 结束后记到
-            # 群账上, 否则这段开销在任何地方都不显示。
-            with powermem_usage.collect() as memory_calls:
-                try:
-                    for index, batch_text in enumerate(chunks, start=1):
-                        coro = powermemory.add(
-                            batch_text, infer=True, user_id=f"group_{chat.id}"
-                        )
-                        if app_config.agent_model_timeout > 0:
-                            result = await asyncio.wait_for(
-                                coro, timeout=app_config.agent_model_timeout
-                            )
-                        else:
-                            result = await coro
-                        logger.debug(
-                            f"Updated group memory chunk {index}/{len(chunks)} for chat "
-                            f"{chat.id}, powermem result: {result}"
-                        )
-                except TimeoutError:
-                    logger.warning(f"group memory update timed out for chat {chat.id}")
-                    group_messages = batch_messages
-                except Exception as e:
-                    logger.exception(
-                        f"group memory update failed for chat {chat.id}: "
-                        f"{e.__class__.__name__}: {e}"
-                    )
-                    # Keep the attempted batch for a later retry; do not mark the
-                    # hourly quota until every chunk has been stored.
-                    group_messages = batch_messages
-                else:
-                    await memttlcache.set(last_update_key, True, ttl=3600)
-                    group_messages = []
-                finally:
-                    _group_memory_inflight_chats.discard(chat.id)
-            memory_usage = powermem_usage.usage_of(memory_calls)
-            if memory_usage is not None:
-                await quota.settle(subject, memory_usage)
-    await memttlcache.set(
-        state.group_messages_key(chat.id), group_messages, ttl=86400 * 7
-    )

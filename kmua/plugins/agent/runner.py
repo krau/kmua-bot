@@ -402,6 +402,7 @@ async def _run_agent_impl(
                             bot_reply,
                             ttl=300,
                         )
+                        state.mark_bot_replied(chat_id, ttl=300.0)
                 await memttlcache.set(
                     state.history_key(chat_id, user_id),
                     agent_run.all_messages(),

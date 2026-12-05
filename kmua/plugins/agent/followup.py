@@ -155,15 +155,11 @@ async def handle_follow_up_message(
     assert user is not None and user.id is not None, "Invalid user in follow-up"
     if not is_chat_allowed(chat.id):
         return
-    if await tools.is_user_blocked(user.id):
+    # Fast O(1) gate: 99%+ of group messages are in chats where the bot has not
+    # replied in the last 5 minutes; exit before touching memttlcache/Redis or
+    # writing per-message lock keys.
+    if not state.has_recent_bot_reply(chat.id):
         return
-    if await common.memttlcache.get(
-        state.message_follow_up_lock_key(chat.id, message.id)
-    ):
-        return
-    await common.memttlcache.set(
-        state.message_follow_up_lock_key(chat.id, message.id), True, ttl=60
-    )
     bot_reply = await common.memttlcache.get(state.bot_last_reply_key(chat.id))
     if not bot_reply or not isinstance(bot_reply, datatype.BotLastReply):
         return
@@ -174,6 +170,15 @@ async def handle_follow_up_message(
         return
     if message.id - bot_reply.message_id > 3:
         return
+    if await tools.is_user_blocked(user.id):
+        return
+    if await common.memttlcache.get(
+        state.message_follow_up_lock_key(chat.id, message.id)
+    ):
+        return
+    await common.memttlcache.set(
+        state.message_follow_up_lock_key(chat.id, message.id), True, ttl=60
+    )
     chat_config = await database.get_chat_config(chat.id)
     if not chat_config.ai_reply:
         return
