@@ -287,6 +287,16 @@ async def maybe_verify(client: Client, ctx: VerifyContext) -> bool:
     config = await _chat_config(ctx.chat_id)
     if config is None or not config.verify_enabled:
         return False
+    # Fast path for verified regular messages: avoid allocating a per-user lock
+    # when no verification session is active and the user is already verified.
+    if (
+        not ctx.is_join
+        and _get_for(ctx.chat_id, ctx.user_id) is None
+        and database.is_user_verified_cached(ctx.chat_id, ctx.user_id)
+    ):
+        ctx.is_verified = True
+        if not strategy_matches(config.verify_strategy, ctx):
+            return False
     async with verification_lock(ctx.chat_id, ctx.user_id):
         ctx.has_active_session = _get_for(ctx.chat_id, ctx.user_id) is not None
         if ctx.has_active_session:

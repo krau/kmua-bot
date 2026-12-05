@@ -255,6 +255,8 @@ async def load_active_sessions() -> None:
 
 async def verify_sweep() -> None:
     """超时/群停用/聊天删除的周期兜底; 单条失败不中断其余。"""
+    if not _sessions:
+        return
     try:
         sessions = await database.get_all_verification_sessions()
     except Exception as e:
