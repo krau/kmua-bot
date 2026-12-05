@@ -32,7 +32,6 @@ class AffectionHistogram(Base):
         Integer,
         primary_key=True,
         autoincrement=False,
-        index=True,
     )
     cnt: Mapped[int] = mapped_column(
         BigInteger,
@@ -57,27 +56,34 @@ async def _get_affection_percentile_fast(
 
     bucket = affection_bucket(affection)
 
-    sum_before = (
+    # Single scan over the tiny ~350-row histogram table instead of 3 queries
+    # including a full COUNT(*) scan of the 2.6M-row user_data table.
+    row = (
         await session.execute(
             sqlalchemy.select(
-                sqlalchemy.func.coalesce(sqlalchemy.func.sum(AffectionHistogram.cnt), 0)
-            ).where(AffectionHistogram.bucket < bucket)
+                sqlalchemy.func.coalesce(
+                    sqlalchemy.func.sum(
+                        sqlalchemy.case(
+                            (AffectionHistogram.bucket < bucket, AffectionHistogram.cnt),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+                sqlalchemy.func.coalesce(
+                    sqlalchemy.func.sum(
+                        sqlalchemy.case(
+                            (AffectionHistogram.bucket == bucket, AffectionHistogram.cnt),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ),
+                sqlalchemy.func.coalesce(sqlalchemy.func.sum(AffectionHistogram.cnt), 0),
+            )
         )
-    ).scalar() or 0
-
-    bucket_cnt = (
-        await session.execute(
-            sqlalchemy.select(
-                sqlalchemy.func.coalesce(AffectionHistogram.cnt, 0)
-            ).where(AffectionHistogram.bucket == bucket)
-        )
-    ).scalar() or 0
-
-    total = (
-        await session.execute(
-            sqlalchemy.select(sqlalchemy.func.count()).select_from(UserData)
-        )
-    ).scalar() or 0
+    ).one()
+    sum_before, bucket_cnt, total = int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)
 
     if total <= 0:
         return 0.0

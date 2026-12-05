@@ -1,3 +1,5 @@
+import random
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, Sequence
 
 import sqlalchemy
@@ -13,7 +15,16 @@ from kmua.config import app_config, runtime_config
 from .db import AsyncSessionFactory, with_session, with_tx
 from .models import ChatData, UserChatAssociation, UserData
 
-_association_cache: set[tuple[int, int]] = set()
+_ASSOCIATION_CACHE_MAX = 100_000
+_association_cache: OrderedDict[tuple[int, int], None] = OrderedDict()
+
+
+def _remember_association(pair: tuple[int, int]) -> None:
+    if pair in _association_cache:
+        _association_cache.move_to_end(pair)
+    elif len(_association_cache) >= _ASSOCIATION_CACHE_MAX:
+        _association_cache.popitem(last=False)
+    _association_cache[pair] = None
 
 
 @with_session
@@ -24,19 +35,83 @@ async def count_associations(session: AsyncSession | None = None):
     return result.scalar() or 0
 
 
+async def ensure_association_in_chat(chat_id: int, user_id: int) -> None:
+    """Ensure a (user_id, chat_id) membership row exists without returning it.
+
+    Hot-path helper for per-message middleware: cache hit performs zero DB
+    work and opens no session or transaction.
+    """
+    cache_pair = (user_id, chat_id)
+    if cache_pair in _association_cache:
+        _association_cache.move_to_end(cache_pair)
+        return
+    await _ensure_association_tx(chat_id, user_id, cache_pair)
+
+
 @with_tx
+async def _ensure_association_tx(
+    chat_id: int,
+    user_id: int,
+    cache_pair: tuple[int, int],
+    session: AsyncSession | None = None,
+) -> None:
+    assert session is not None
+    if runtime_config.db_is_postgres:
+        stmt = (
+            sqlalchemy.dialects.postgresql.insert(UserChatAssociation)
+            .values(user_id=user_id, chat_id=chat_id, waifu_id=None)
+            .on_conflict_do_nothing(index_elements=["user_id", "chat_id"])
+        )
+        await session.execute(stmt)
+    elif runtime_config.db_is_mysql:
+        stmt = (
+            sqlalchemy.dialects.mysql.insert(UserChatAssociation)
+            .values(user_id=user_id, chat_id=chat_id, waifu_id=None)
+            .prefix_with("IGNORE")
+        )
+        await session.execute(stmt)
+    elif runtime_config.db_is_sqlite:
+        stmt = (
+            sqlalchemy.dialects.sqlite.insert(UserChatAssociation)
+            .values(user_id=user_id, chat_id=chat_id, waifu_id=None)
+            .on_conflict_do_nothing(index_elements=["user_id", "chat_id"])
+        )
+        await session.execute(stmt)
+    else:
+        if await session.get(UserChatAssociation, cache_pair) is None:
+            session.add(
+                UserChatAssociation(user_id=user_id, chat_id=chat_id, waifu_id=None)
+            )
+    _remember_association(cache_pair)
+
+
 async def add_association_in_chat(
     chat: ChatData,
     user: UserData,
     waifu: UserData | None = None,
     session: AsyncSession | None = None,
 ) -> UserChatAssociation | None:
-    assert session is not None
-
-    # 如果已知该 association 存在，跳过 upsert 直接返回
+    # Fast read-only path when association is known to exist.
     cache_pair = (user.id, chat.id)
     if cache_pair in _association_cache:
-        return await session.get(UserChatAssociation, (user.id, chat.id))
+        _association_cache.move_to_end(cache_pair)
+        if session is not None:
+            return await session.get(UserChatAssociation, cache_pair)
+        async with AsyncSessionFactory() as read_session:
+            return await read_session.get(UserChatAssociation, cache_pair)
+
+    return await _add_association_tx(chat, user, waifu, cache_pair, session=session)
+
+
+@with_tx
+async def _add_association_tx(
+    chat: ChatData,
+    user: UserData,
+    waifu: UserData | None,
+    cache_pair: tuple[int, int],
+    session: AsyncSession | None = None,
+) -> UserChatAssociation | None:
+    assert session is not None
 
     if runtime_config.db_is_postgres:
         stmt = (
@@ -73,7 +148,7 @@ async def add_association_in_chat(
         )
     else:
         if data := await session.get(UserChatAssociation, (user.id, chat.id)):
-            _association_cache.add(cache_pair)
+            _remember_association(cache_pair)
             return data
         member = UserChatAssociation(
             user_id=user.id,
@@ -81,12 +156,12 @@ async def add_association_in_chat(
             waifu_id=waifu.id if waifu else None,
         )
         session.add(member)
-        _association_cache.add(cache_pair)
+        _remember_association(cache_pair)
         return member
 
     result = await session.execute(stmt)
     association = result.scalars().first()
-    _association_cache.add(cache_pair)
+    _remember_association(cache_pair)
     if association is not None:
         return association
     return await session.get(UserChatAssociation, (user.id, chat.id))
@@ -138,9 +213,110 @@ async def remove_association(
     result = await session.execute(stmt)
     deleted = result.scalars().first()
     if deleted is not None:
-        _association_cache.discard((user_id, chat_id))
+        _association_cache.pop((user_id, chat_id), None)
         return True
     return False
+
+
+@with_tx
+async def remove_associations_and_unset_waifus_bulk(
+    chat_id: int,
+    user_ids: Sequence[int],
+    session: AsyncSession | None = None,
+) -> int:
+    """Remove stale chat members and clear any waifu pointers to them in bulk."""
+    assert session is not None
+    ids = list(user_ids)
+    if not ids:
+        return 0
+    removed = 0
+    # Chunk to stay safely below SQLite's bind parameter limit (999).
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        del_result = await session.execute(
+            sqlalchemy.delete(UserChatAssociation).where(
+                UserChatAssociation.chat_id == chat_id,
+                UserChatAssociation.user_id.in_(chunk),
+            )
+        )
+        removed += int(getattr(del_result, "rowcount", 0) or 0)
+        await session.execute(
+            sqlalchemy.update(UserChatAssociation)
+            .where(
+                UserChatAssociation.chat_id == chat_id,
+                UserChatAssociation.waifu_id.in_(chunk),
+            )
+            .values(waifu_id=None)
+        )
+        for uid in chunk:
+            _association_cache.pop((uid, chat_id), None)
+    return removed
+
+
+@with_session
+async def get_chat_waifu_graph_snapshot(
+    chat_id: int, session: AsyncSession | None = None
+) -> tuple[list[tuple[int, int]], list[UserData]]:
+    """Load all waifu edges and participant UserData rows for a chat in 2 queries.
+
+    Replaces the N+1 pattern that queried participants twice and ran two
+    point queries per participant.
+    """
+    assert session is not None
+    assoc_rows = (
+        await session.execute(
+            sqlalchemy.select(
+                UserChatAssociation.user_id, UserChatAssociation.waifu_id
+            ).where(
+                UserChatAssociation.chat_id == chat_id,
+                UserChatAssociation.waifu_id.is_not(None),
+            )
+        )
+    ).all()
+    if not assoc_rows:
+        return [], []
+
+    participant_ids: set[int] = set()
+    assoc_waifu: dict[int, int] = {}
+    for uid, wid in assoc_rows:
+        participant_ids.add(uid)
+        participant_ids.add(wid)
+        assoc_waifu[uid] = wid
+
+    users = list(
+        (
+            await session.execute(
+                sqlalchemy.select(UserData).where(UserData.id.in_(participant_ids))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    users_by_id = {u.id: u for u in users}
+
+    # Include married waifus if any participant is married to someone outside assoc_rows.
+    extra_married_ids = {
+        u.married_waifu_id
+        for u in users
+        if u.married_waifu_id is not None and u.married_waifu_id not in users_by_id
+    }
+    if extra_married_ids:
+        extra_users = (
+            await session.execute(
+                sqlalchemy.select(UserData).where(UserData.id.in_(extra_married_ids))
+            )
+        ).scalars().all()
+        for u in extra_users:
+            users_by_id[u.id] = u
+
+    edges: list[tuple[int, int]] = []
+    for u in users:
+        if u.married_waifu_id is not None and u.married_waifu_id in users_by_id:
+            edges.append((u.id, u.married_waifu_id))
+        elif u.id in assoc_waifu:
+            edges.append((u.id, assoc_waifu[u.id]))
+
+    return edges, users
 
 
 @with_session
@@ -247,6 +423,53 @@ async def take_waifu_for_user_in_chat(
         enums.ChatID.SERVICE_CHAT,
         enums.ChatID.FAKE_CHANNEL,
     ]
+
+    # Fast path for large supergroups (tens of thousands of members): sample a
+    # random window from the chat's association index instead of joining every
+    # member to user_data and sorting all of them by RANDOM().
+    member_count = (
+        await session.execute(
+            sqlalchemy.select(sqlalchemy.func.count())
+            .select_from(UserChatAssociation)
+            .where(UserChatAssociation.chat_id == chat.id)
+        )
+    ).scalar_one()
+    if member_count <= 0:
+        return None
+
+    if member_count > 64:
+        window = 32
+        max_offset = max(0, member_count - window)
+        offset = random.randint(0, max_offset)
+        candidate_ids = list(
+            (
+                await session.execute(
+                    sqlalchemy.select(UserChatAssociation.user_id)
+                    .where(UserChatAssociation.chat_id == chat.id)
+                    .offset(offset)
+                    .limit(window)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if candidate_ids:
+            eligible = list(
+                (
+                    await session.execute(
+                        sqlalchemy.select(UserData).where(
+                            UserData.id.in_(candidate_ids),
+                            sqlalchemy.not_(UserData.is_bot),
+                            sqlalchemy.not_(UserData.is_married),
+                            sqlalchemy.not_(UserData.id.in_(excluded_user_ids)),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if eligible:
+                return random.choice(eligible)
 
     stmt = (
         sqlalchemy.select(UserData)

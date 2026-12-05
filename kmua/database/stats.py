@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
 from datetime import UTC, datetime, timedelta
 
 import sqlalchemy
@@ -14,32 +16,104 @@ from .models import Bottle, BottleReply, ChatData, Quote, UserChatAssociation, U
 # Width of the "recent activity" window the dashboard shows.
 RECENT_DAYS = 7
 
+# Short TTL cache + singleflight lock so dashboard polls do not stampede
+# multi-million-row tables.
+_STATS_CACHE_TTL = 30.0
+_stats_cache: tuple[float, dict[str, object]] | None = None
+_stats_lock = asyncio.Lock()
+
+
+async def get_panel_stats(session: AsyncSession | None = None) -> dict[str, object]:
+    global _stats_cache
+    if session is not None:
+        return await _get_panel_stats_db(session=session)
+    now = time.monotonic()
+    if _stats_cache is not None and now - _stats_cache[0] < _STATS_CACHE_TTL:
+        return _stats_cache[1]
+    async with _stats_lock:
+        now = time.monotonic()
+        if _stats_cache is not None and now - _stats_cache[0] < _STATS_CACHE_TTL:
+            return _stats_cache[1]
+        result = await _get_panel_stats_db()
+        _stats_cache = (time.monotonic(), result)
+        return result
+
 
 @with_session
-async def get_panel_stats(session: AsyncSession | None = None) -> dict[str, object]:
+async def _get_panel_stats_db(session: AsyncSession | None = None) -> dict[str, object]:
     """Return every counter the panel dashboard shows, in one session.
 
-    The panel polls this while the dashboard is open, so the cost that matters is
-    the number of round trips and table scans rather than how each query reads:
-    everything runs on one connection, and `user_data` is scanned once instead of
-    once per counter that happens to come from it.
-
-    `recent.*` counts rows created in the last `RECENT_DAYS` days and relies on the
-    `created_at` indexes added for exactly these windows.
+    When `affection_histogram` is populated (maintained by trigger on Postgres/
+    SQLite), total users and user-structure breakdowns use the 350-row histogram
+    plus tiny partial indexes instead of seq-scanning millions of `user_data`
+    rows. When the histogram is empty (fresh DB without triggers), falls back
+    to a single-pass aggregate over `user_data`.
     """
     assert session is not None
     since = datetime.now(UTC) - timedelta(days=RECENT_DAYS)
 
-    totals = await session.execute(
+    histogram = await session.execute(
         sqlalchemy.select(
-            sqlalchemy.func.count(UserData.id),
-            sqlalchemy.func.count(UserData.id).filter(UserData.is_real_user),
-            sqlalchemy.func.count(UserData.id).filter(UserData.is_bot),
-            sqlalchemy.func.count(UserData.id).filter(UserData.is_bot_global_admin),
-            sqlalchemy.func.count(UserData.id).filter(UserData.is_married),
+            sqlalchemy.func.count(AffectionHistogram.bucket),
+            sqlalchemy.func.min(AffectionHistogram.bucket),
+            sqlalchemy.func.max(AffectionHistogram.bucket),
+            sqlalchemy.func.coalesce(sqlalchemy.func.sum(AffectionHistogram.cnt), 0),
         )
     )
-    users, real_users, bots, global_admins, married_users = totals.one()
+    bucket_count, min_bucket, max_bucket, hist_users = histogram.one()
+    hist_users = int(hist_users or 0)
+
+    if hist_users > 0:
+        # Each predicate matches a dedicated tiny partial index on user_data.
+        users = hist_users
+        bots = int(
+            (
+                await session.execute(
+                    sqlalchemy.select(sqlalchemy.func.count())
+                    .select_from(UserData)
+                    .where(UserData.is_bot.is_(True))
+                )
+            ).scalar_one()
+        )
+        global_admins = int(
+            (
+                await session.execute(
+                    sqlalchemy.select(sqlalchemy.func.count())
+                    .select_from(UserData)
+                    .where(UserData.is_bot_global_admin.is_(True))
+                )
+            ).scalar_one()
+        )
+        married_users = int(
+            (
+                await session.execute(
+                    sqlalchemy.select(sqlalchemy.func.count())
+                    .select_from(UserData)
+                    .where(UserData.is_married.is_(True))
+                )
+            ).scalar_one()
+        )
+        not_real_users = int(
+            (
+                await session.execute(
+                    sqlalchemy.select(sqlalchemy.func.count())
+                    .select_from(UserData)
+                    .where(UserData.is_real_user.is_(False))
+                )
+            ).scalar_one()
+        )
+        real_users = max(0, users - not_real_users)
+    else:
+        totals = await session.execute(
+            sqlalchemy.select(
+                sqlalchemy.func.count(UserData.id),
+                sqlalchemy.func.count(UserData.id).filter(UserData.is_real_user),
+                sqlalchemy.func.count(UserData.id).filter(UserData.is_bot),
+                sqlalchemy.func.count(UserData.id).filter(UserData.is_bot_global_admin),
+                sqlalchemy.func.count(UserData.id).filter(UserData.is_married),
+            )
+        )
+        users, real_users, bots, global_admins, married_users = totals.one()
 
     async def count_all(model) -> int:
         result = await session.execute(
@@ -55,29 +129,34 @@ async def get_panel_stats(session: AsyncSession | None = None) -> dict[str, obje
         )
         return result.scalar_one()
 
-    chats = await count_all(ChatData)
+    chat_row = (
+        await session.execute(
+            sqlalchemy.select(
+                sqlalchemy.func.count(ChatData.id),
+                sqlalchemy.func.count(ChatData.id).filter(ChatData.created_at >= since),
+            )
+        )
+    ).one()
+    chats, recent_chats = int(chat_row[0] or 0), int(chat_row[1] or 0)
+
+    bottle_row = (
+        await session.execute(
+            sqlalchemy.select(
+                sqlalchemy.func.count(Bottle.id),
+                sqlalchemy.func.coalesce(sqlalchemy.func.sum(Bottle.picks), 0),
+                sqlalchemy.func.coalesce(sqlalchemy.func.sum(Bottle.reports), 0),
+            )
+        )
+    ).one()
+    bottles, picks, reports = (
+        int(bottle_row[0] or 0),
+        int(bottle_row[1] or 0),
+        int(bottle_row[2] or 0),
+    )
+
     quotes = await count_all(Quote)
     associations = await count_all(UserChatAssociation)
-    bottles = await count_all(Bottle)
 
-    histogram = await session.execute(
-        sqlalchemy.select(
-            sqlalchemy.func.count(AffectionHistogram.bucket),
-            sqlalchemy.func.min(AffectionHistogram.bucket),
-            sqlalchemy.func.max(AffectionHistogram.bucket),
-        )
-    )
-    bucket_count, min_bucket, max_bucket = histogram.one()
-
-    interactions = await session.execute(
-        sqlalchemy.select(
-            sqlalchemy.func.coalesce(sqlalchemy.func.sum(Bottle.picks), 0),
-            sqlalchemy.func.coalesce(sqlalchemy.func.sum(Bottle.reports), 0),
-        )
-    )
-    picks, reports = interactions.one()
-
-    recent_chats = await count_since(ChatData, ChatData.created_at)
     recent_quotes = await count_since(Quote, Quote.created_at)
     recent_associations = await count_since(
         UserChatAssociation, UserChatAssociation.created_at

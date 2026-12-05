@@ -80,6 +80,7 @@ async def mark_user_verified(
     assert session is not None
     await session.merge(VerificationMember(chat_id=chat_id, user_id=user_id))
     await session.flush()
+    _verified_cache_set(f"verified:{chat_id}:{user_id}", True)
 
 
 _VERIFIED_CACHE_TTL = 300.0  # 已验证标记只增不删, 缓存安全
@@ -107,16 +108,30 @@ def _verified_cache_set(key: str, value: bool) -> None:
     _verified_cache[key] = (time.monotonic(), value)
 
 
-@with_session
+def is_user_verified_cached(chat_id: int, user_id: int) -> bool:
+    """Fast synchronous check against the in-process verified TTL cache."""
+    return _verified_cache_get(f"verified:{chat_id}:{user_id}") is True
+
+
 async def is_user_verified(
     chat_id: int, user_id: int, session: AsyncSession | None = None
 ) -> bool:
     """已验证标记(进程内 TTL 缓存); 未验证不缓存, 保证新用户立刻触发验证。"""
-    assert session is not None
     cache_key = f"verified:{chat_id}:{user_id}"
     cached = _verified_cache_get(cache_key)
     if cached is not None:
         return cached
+    return await _is_user_verified_db(chat_id, user_id, cache_key, session=session)
+
+
+@with_session
+async def _is_user_verified_db(
+    chat_id: int,
+    user_id: int,
+    cache_key: str,
+    session: AsyncSession | None = None,
+) -> bool:
+    assert session is not None
     row = await session.get(VerificationMember, (chat_id, user_id))
     if row is None:
         return False
@@ -137,6 +152,7 @@ async def get_all_verification_sessions(
 __all__ = [
     "create_verification_session",
     "is_user_verified",
+    "is_user_verified_cached",
     "mark_user_verified",
     "delete_verification_session",
     "delete_verification_sessions_for_user",

@@ -122,15 +122,9 @@ async def sync_chat_members(chat_id: int) -> SyncMembersResult:
     known_ids = {association.user_id for association in associations}
     stale_ids = known_ids - current_member_ids
 
-    removed = 0
-    for user_id in stale_ids:
-        if not await database.remove_association(user_id, chat_id):
-            logger.warning(
-                f"Failed to remove association for user {user_id} in chat {chat_id}"
-            )
-            continue
-        removed += 1
-        await database.unset_chat_waifus_by_waifu(chat_data, user_id)
+    removed = await database.remove_associations_and_unset_waifus_bulk(
+        chat_id, list(stale_ids)
+    )
 
     logger.info(
         f"Synced members for chat {chat_id} ({chat_data.title}), removed {removed}"

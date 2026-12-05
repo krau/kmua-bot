@@ -1,3 +1,5 @@
+import random
+
 import sqlalchemy
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,11 +11,32 @@ from kmua.database.models import Bottle, BottleReply, UserData
 @with_tx
 async def pick_random_bottle(session: AsyncSession | None = None) -> Bottle | None:
     assert session is not None, "Session must be provided"
-    random_bottle_stmt = (
-        sqlalchemy.select(Bottle).order_by(sqlalchemy.func.random()).limit(1)
-    )
-    result = await session.execute(random_bottle_stmt)
-    bottle = result.scalar_one_or_none()
+    bounds = (
+        await session.execute(
+            sqlalchemy.select(
+                sqlalchemy.func.min(Bottle.id),
+                sqlalchemy.func.max(Bottle.id),
+            )
+        )
+    ).one()
+    min_id, max_id = bounds
+    if min_id is None or max_id is None:
+        return None
+    target_id = random.randint(min_id, max_id)
+    bottle = (
+        await session.execute(
+            sqlalchemy.select(Bottle)
+            .where(Bottle.id >= target_id)
+            .order_by(Bottle.id)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if bottle is None:
+        bottle = (
+            await session.execute(
+                sqlalchemy.select(Bottle).order_by(Bottle.id).limit(1)
+            )
+        ).scalar_one_or_none()
     if bottle is None:
         return None
     await increment_bottle_picks(bottle.id, session)

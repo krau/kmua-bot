@@ -1,4 +1,7 @@
+import time
+from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import replace
 
 import sqlalchemy
 import sqlalchemy.dialects
@@ -9,18 +12,63 @@ from pyrogram.types import Chat
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from kmua.common.memory_store import memttlcache
-from kmua.config import runtime_config
+from kmua.config import app_config, runtime_config
 from kmua.database import pagination
 
-from .db import with_session, with_tx
+from .db import AsyncSessionFactory, with_session, with_tx
 from .models import ChatConfig, ChatData, UserChatAssociation
 
-# 本地内存缓存：记录已同步到 DB 的群组快照，避免每条消息触发重复 upsert
+# Bounded LRU cache of synced chat identity snapshots:
 # key: chat_id, value: (title, username)
-_upsert_chat_cache: dict[int, tuple] = {}
+_UPSERT_CHAT_CACHE_MAX = 5_000
+_upsert_chat_cache: OrderedDict[int, tuple] = OrderedDict()
 
 _CHAT_CONFIG_CACHE_TTL = 300  # 5 分钟
+_CHAT_CONFIG_L1_TTL = 60.0 if app_config.redis else 300.0
 _CHAT_CONFIG_CACHE_PREFIX = "chat_config:"
+_chat_config_l1: OrderedDict[int, tuple[float, ChatConfig]] = OrderedDict()
+
+
+def _clone_chat_config(cfg: ChatConfig) -> ChatConfig:
+    return replace(
+        cfg,
+        title_permissions=(
+            dict(cfg.title_permissions) if cfg.title_permissions is not None else None
+        ),
+        parse_sites_enabled=dict(cfg.parse_sites_enabled),
+        verify_questions=list(cfg.verify_questions),
+    )
+
+
+def _l1_get_chat_config(chat_id: int) -> ChatConfig | None:
+    entry = _chat_config_l1.get(chat_id)
+    if entry is None:
+        return None
+    expires_at, cfg = entry
+    if time.monotonic() >= expires_at:
+        _chat_config_l1.pop(chat_id, None)
+        return None
+    _chat_config_l1.move_to_end(chat_id)
+    return _clone_chat_config(cfg)
+
+
+def _l1_set_chat_config(chat_id: int, cfg: ChatConfig) -> None:
+    if chat_id in _chat_config_l1:
+        _chat_config_l1.move_to_end(chat_id)
+    elif len(_chat_config_l1) >= _UPSERT_CHAT_CACHE_MAX:
+        _chat_config_l1.popitem(last=False)
+    _chat_config_l1[chat_id] = (
+        time.monotonic() + _CHAT_CONFIG_L1_TTL,
+        _clone_chat_config(cfg),
+    )
+
+
+def _cache_chat_snapshot(chat_id: int, snapshot: tuple) -> None:
+    if chat_id in _upsert_chat_cache:
+        _upsert_chat_cache.move_to_end(chat_id)
+    elif len(_upsert_chat_cache) >= _UPSERT_CHAT_CACHE_MAX:
+        _upsert_chat_cache.popitem(last=False)
+    _upsert_chat_cache[chat_id] = snapshot
 
 
 @with_session
@@ -32,20 +80,58 @@ async def count_chats(session: AsyncSession | None = None) -> int:
     return result.scalar() or 0
 
 
-@with_tx
-async def upsert_chat(chat: Chat, session: AsyncSession | None = None) -> ChatData:
-    assert session is not None
+async def ensure_chat_synced(chat: Chat) -> ChatConfig:
+    """Ensure chat identity is persisted and return its ChatConfig.
 
+    Hot-path helper for per-message middleware: avoids opening any DB session
+    or hitting Redis when both identity snapshot and L1 config cache hit.
+    """
+    if chat.id is None:
+        raise ValueError("chat.id must not be None")
+    chat_id: int = chat.id
+    cache_data = (chat.title, chat.username)
+    if _upsert_chat_cache.get(chat_id) == cache_data:
+        _upsert_chat_cache.move_to_end(chat_id)
+        l1_cfg = _l1_get_chat_config(chat_id)
+        if l1_cfg is not None:
+            return l1_cfg
+        return await get_chat_config(chat_id)
+    chat_db = await upsert_chat(chat)
+    cfg = chat_db.chat_config
+    _l1_set_chat_config(chat_id, cfg)
+    return _clone_chat_config(cfg)
+
+
+async def upsert_chat(chat: Chat, session: AsyncSession | None = None) -> ChatData:
     if chat.id is None:
         raise ValueError("chat.id must not be None")
     chat_id: int = chat.id
 
-    # 检查缓存：如果数据没有变化，直接从 DB 读取并返回，避免触发写事务
+    # Fast read-only path when identity snapshot is unchanged (no write tx!).
     cache_data = (chat.title, chat.username)
     if _upsert_chat_cache.get(chat_id) == cache_data:
-        cached = await session.get(ChatData, chat_id)
-        if cached is not None:
-            return cached
+        _upsert_chat_cache.move_to_end(chat_id)
+        if session is not None:
+            cached = await session.get(ChatData, chat_id)
+            if cached is not None:
+                return cached
+        else:
+            async with AsyncSessionFactory() as read_session:
+                cached = await read_session.get(ChatData, chat_id)
+                if cached is not None:
+                    return cached
+
+    return await _upsert_chat_tx(chat, chat_id, cache_data, session=session)
+
+
+@with_tx
+async def _upsert_chat_tx(
+    chat: Chat,
+    chat_id: int,
+    cache_data: tuple,
+    session: AsyncSession | None = None,
+) -> ChatData:
+    assert session is not None
 
     if runtime_config.db_is_postgres:
         stmt = (
@@ -107,18 +193,18 @@ async def upsert_chat(chat: Chat, session: AsyncSession | None = None) -> ChatDa
         else:
             chat_data.title = chat.title or ""
             chat_data.username = chat.username
-        _upsert_chat_cache[chat_id] = cache_data
+        _cache_chat_snapshot(chat_id, cache_data)
         return chat_data
 
     result = await session.execute(stmt)
     chat_data = result.scalars().first()
     if chat_data is not None:
-        _upsert_chat_cache[chat_id] = cache_data
+        _cache_chat_snapshot(chat_id, cache_data)
         return chat_data
 
     data = await session.get(ChatData, chat_id)
     assert data is not None
-    _upsert_chat_cache[chat_id] = cache_data
+    _cache_chat_snapshot(chat_id, cache_data)
     return data
 
 
@@ -137,6 +223,7 @@ async def get_chat_by_id(
 async def get_chat_config(chat: int | ChatData | Chat) -> ChatConfig:
     if isinstance(chat, ChatData):
         config = chat.chat_config
+        _l1_set_chat_config(chat.id, config)
         await memttlcache.set(
             f"{_CHAT_CONFIG_CACHE_PREFIX}{chat.id}", config, _CHAT_CONFIG_CACHE_TTL
         )
@@ -152,9 +239,14 @@ async def get_chat_config(chat: int | ChatData | Chat) -> ChatConfig:
     else:
         raise TypeError("chat must be int, ChatData or Chat")
 
+    l1_cached = _l1_get_chat_config(chat_id)
+    if l1_cached is not None:
+        return l1_cached
+
     cached = await memttlcache.get(f"{_CHAT_CONFIG_CACHE_PREFIX}{chat_id}")
     if cached is not None:
-        return cached
+        _l1_set_chat_config(chat_id, cached)
+        return _clone_chat_config(cached)
 
     chat_data: ChatData | None = None
     if isinstance(chat, Chat):
@@ -166,6 +258,7 @@ async def get_chat_config(chat: int | ChatData | Chat) -> ChatConfig:
         raise ValueError("Chat not found")
 
     config = chat_data.chat_config
+    _l1_set_chat_config(chat_id, config)
     await memttlcache.set(
         f"{_CHAT_CONFIG_CACHE_PREFIX}{chat_id}", config, _CHAT_CONFIG_CACHE_TTL
     )
@@ -205,6 +298,7 @@ async def update_chat_config(
     chat_data.chat_config = config
 
     # 立即更新缓存，使新配置对后续请求即时生效
+    _l1_set_chat_config(chat_id, config)
     await memttlcache.set(
         f"{_CHAT_CONFIG_CACHE_PREFIX}{chat_id}", config, _CHAT_CONFIG_CACHE_TTL
     )
@@ -247,6 +341,7 @@ async def update_chat_config_fields(
             raise ValueError(f"Unknown chat config field: {name}")
         setattr(config, name, value)
     chat_data.chat_config = config
+    _l1_set_chat_config(chat_id, config)
     await memttlcache.set(
         f"{_CHAT_CONFIG_CACHE_PREFIX}{chat_id}", config, _CHAT_CONFIG_CACHE_TTL
     )
@@ -365,5 +460,6 @@ async def delete_chat(chat_id: int, session: AsyncSession | None = None) -> bool
     )
     await session.delete(chat_data)
     _upsert_chat_cache.pop(chat_id, None)
+    _chat_config_l1.pop(chat_id, None)
     await memttlcache.delete(f"{_CHAT_CONFIG_CACHE_PREFIX}{chat_id}")
     return True
