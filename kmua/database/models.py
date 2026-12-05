@@ -8,8 +8,10 @@ from sqlalchemy import (
     Boolean,
     Date,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -1060,4 +1062,88 @@ class AgentRunEvent(Base):
         return (
             f"<AgentRunEvent(run_id={self.run_id}, seq={self.seq}, "
             f"kind={self.kind!r}, name={self.name!r})>"
+        )
+
+
+class _PgVectorType(sa.types.UserDefinedType):
+    cache_ok = True
+
+    def __init__(self, dims: int = 1024) -> None:
+        self.dims = dims
+
+    def get_col_spec(self, **kw: object) -> str:
+        return f"vector({self.dims})"
+
+
+class GroupMemory(Base):
+    """One long-term factual memory belonging to a Telegram group chat.
+
+    Stored directly in kmua's main database with native ``chat_id`` indexing,
+    pgvector cosine similarity on PostgreSQL (float16 BLOB + numpy on SQLite),
+    and Ebbinghaus forgetting-curve lifecycle columns.
+    """
+
+    __tablename__ = "group_memories"
+
+    id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=False
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    embedding: Mapped[bytes | str] = mapped_column(
+        LargeBinary().with_variant(_PgVectorType(1024), "postgresql"),
+        nullable=False,
+    )
+    memory_type: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="short_term",
+        server_default=sa.text("'short_term'"),
+    )
+    importance_score: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.5, server_default=sa.text("0.5")
+    )
+    decay_rate: Mapped[float] = mapped_column(
+        Float, nullable=False, default=10.5, server_default=sa.text("10.5")
+    )
+    access_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    review_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_review_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    should_forget: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.text("false")
+    )
+    extra_meta: Mapped[dict | None] = mapped_column("metadata", JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        sa.Index(
+            "ix_group_memories_chat_active",
+            "chat_id",
+            postgresql_where=sa.text("should_forget IS FALSE"),
+            sqlite_where=sa.text("should_forget = 0"),
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<GroupMemory(id={self.id}, chat_id={self.chat_id}, "
+            f"type={self.memory_type!r})>"
         )

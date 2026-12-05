@@ -349,7 +349,16 @@ async def manage_quote_text_index() -> None:
 async def init_db() -> None:
     logger.info(i18n.t("log.db_initing", locale=app_config.lang))
     async with engine.begin() as conn:
+        if runtime_config.db_is_postgres:
+            await conn.execute(sqlalchemy.text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(Base.metadata.create_all)
+        if runtime_config.db_is_postgres:
+            await conn.execute(
+                sqlalchemy.text(
+                    "CREATE INDEX IF NOT EXISTS ix_group_memories_embedding_hnsw "
+                    "ON group_memories USING hnsw (embedding vector_cosine_ops)"
+                )
+            )
 
     from .affection import init_affection_histogram
 
