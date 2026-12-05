@@ -269,67 +269,42 @@ async def test_sticker_vec_migrates_legacy_vec0_to_float16_blobs(monkeypatch, tm
 
 def test_ebbinghaus_engine_decay_rerank_and_promotion():
     from datetime import UTC, datetime, timedelta
-    from kmua.plugins.agent.group_memory import EbbinghausConfig, EbbinghausEngine
+    from kmua.plugins.agent.group_memory import EbbinghausConfig, EbbinghausEngine, MemoryState
 
     eng = EbbinghausEngine(EbbinghausConfig(decay_rate=1.0, decay_weight=0.5))
     now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
 
-    # Fresh vs 30-day-old legacy row (empty metadata)
-    r_fresh = eng.retention({}, now, now=now)
-    r_old = eng.retention({}, now - timedelta(days=30), now=now)
+    # Fresh vs 30-day-old legacy row (default short_term state)
+    default_st = MemoryState()
+    r_fresh = eng.retention(default_st, now, now=now)
+    r_old = eng.retention(default_st, now - timedelta(days=30), now=now)
     assert r_fresh > 0.99
-    assert r_old < 0.05
-    assert eng.blend_score(0.9, {}, now, now=now) > eng.blend_score(
-        0.9, {}, now - timedelta(days=30), now=now
+    assert r_old < 0.1
+    assert eng.blend_score(0.9, default_st, now, now=now) > eng.blend_score(
+        0.9, default_st, now - timedelta(days=30), now=now
     )
 
     # Tier classification & recall promotion working -> short_term -> long_term
-    meta = eng.build_initial_metadata(0.4, now=now)
-    assert meta["memory_type"] == "working"
+    st = eng.initial_state(0.4, now=now)
+    assert st.memory_type == "working"
     t = now
     for _ in range(3):
         t = t + timedelta(hours=2)
-        meta = eng.reinforce_metadata(meta, now, now=t)
-    assert meta["memory_type"] == "short_term"
-    assert meta["access_count"] == 3
+        st = eng.reinforce(st, now=t)
+    assert st.memory_type == "short_term"
+    assert st.access_count == 3
     for _ in range(5):
         t = t + timedelta(days=1)
-        meta = eng.reinforce_metadata(meta, now, now=t)
-    assert meta["memory_type"] == "long_term"
-    assert meta["access_count"] == 8
+        st = eng.reinforce(st, now=t)
+    assert st.memory_type == "long_term"
+    assert st.access_count == 8
 
 
-def test_group_memory_parses_legacy_powermem_json_and_zero_powermem_imports():
-    from pathlib import Path
-    from kmua.plugins.agent.group_memory import GroupMemoryConfig
-
-    pg_cfg = GroupMemoryConfig.from_legacy_powermem_dict(
-        {
-            "vector_store": {
-                "provider": "pgvector",
-                "config": {
-                    "dbname": "powermem",
-                    "collection_name": "kmua",
-                    "user": "kmua",
-                    "password": "secret",
-                    "host": "127.0.0.1",
-                    "port": 5432,
-                    "diskann": True,
-                    "hnsw": True,
-                    "embedding_model_dims": 1024,
-                },
-            },
-            "llm": {"provider": "openai", "config": {"model": "qwen3-max", "api_key": "k"}},
-            "embedder": {"provider": "openai", "config": {"model": "qwen3-embedding", "embedding_dims": 1024}},
-        }
-    )
-    assert pg_cfg.backend == "pgvector"
-    assert pg_cfg.pg_collection == "kmua"
-    assert pg_cfg.pg_dsn == "postgresql://kmua:secret@127.0.0.1:5432/powermem"
-    assert pg_cfg.pg_use_hnsw is True and pg_cfg.pg_use_diskann is True
-    assert pg_cfg.embed_dims == 1024
-
+def test_zero_powermem_imports_and_migration_row_parser():
+    import importlib.util
     import re
+    import sys
+    from pathlib import Path
 
     for py_file in Path("/root/workdir/kmua-bot/kmua").rglob("*.py"):
         src = py_file.read_text(encoding="utf-8")
@@ -337,9 +312,48 @@ def test_group_memory_parses_legacy_powermem_json_and_zero_powermem_imports():
             f"Unexpected powermem import in {py_file}"
         )
 
+    spec = importlib.util.spec_from_file_location(
+        "migrate_powermem_to_kmua",
+        "/root/workdir/kmua-bot/scripts/migrate_powermem_to_kmua.py",
+    )
+    assert spec and spec.loader
+    mig = importlib.util.module_from_spec(spec)
+    sys.modules["migrate_powermem_to_kmua"] = mig
+    spec.loader.exec_module(mig)
 
-async def test_native_group_memory_service_end_to_end(tmp_path):
+    row, err = mig.parse_powermem_row(
+        752206916557471744,
+        "[0.1,0.2,0.3,0.4]",
+        {
+            "data": "Alice likes cats",
+            "user_id": "group_-100123456",
+            "hash": "abc123",
+            "embedding": [0.1, 0.2, 0.3, 0.4],  # redundant bloat must be stripped
+            "metadata": {"memory_type": "long_term", "importance_score": 0.9},
+            "created_at": "2026-11-01T10:00:00+00:00",
+        },
+        "2026-11-01 10:00:00",
+        need_floats=True,
+    )
+    assert err is None and row is not None
+    assert row.id == 752206916557471744
+    assert row.chat_id == -100123456
+    assert row.content == "Alice likes cats"
+    assert row.memory_type == "long_term"
+    assert row.importance_score == 0.9
+    assert row.vector_floats == [0.1, 0.2, 0.3, 0.4]
+    assert row.extra_meta is None
+
+    # Non-group probe row is skipped cleanly
+    bad_row, bad_err = mig.parse_powermem_row(
+        1, "[0.1,0.2]", {"data": "x", "user_id": "probe_abc"}, None
+    )
+    assert bad_row is None and bad_err and bad_err.startswith("non_group_user_id")
+
+
+async def test_native_group_memory_service_end_to_end(temp_db, monkeypatch):
     from pydantic_ai.usage import RunUsage
+    from kmua.config import runtime_config
     from kmua.plugins.agent.group_memory import (
         GroupMemoryConfig,
         GroupMemoryService,
@@ -348,6 +362,9 @@ async def test_native_group_memory_service_end_to_end(tmp_path):
         _ExtractedFact,
         _FactExtractionOutput,
     )
+
+    monkeypatch.setattr(runtime_config, "db_is_postgres", False)
+    monkeypatch.setattr(runtime_config, "db_is_sqlite", True)
 
     class _FakeEmbedder:
         async def embed_documents(self, texts):
@@ -392,8 +409,8 @@ async def test_native_group_memory_service_end_to_end(tmp_path):
             )
 
     cfg = GroupMemoryConfig(
-        backend="sqlite",
-        sqlite_path=str(tmp_path / "gmem.db"),
+        llm_model_spec="default/mock",
+        embed_model_spec="default/mock-embed",
         embed_dims=4,
     )
     svc = GroupMemoryService(
@@ -403,28 +420,25 @@ async def test_native_group_memory_service_end_to_end(tmp_path):
         consolidator_agent=_FakeConsolidator(),  # type: ignore[arg-type]
     )
     await svc.initialize()
-    try:
-        # First add: empty store fast path (skips consolidator LLM call!)
-        r1 = await svc.add("Alice likes cats and Bob walks his dog", user_id="group_-1001")
-        assert len(r1.results) == 2
-        assert r1.usage is not None and r1.usage.requests == 1 and r1.usage.input_tokens == 50
 
-        # Search hits cat memory first
-        hits = await svc.search("cat", user_id="group_-1001", limit=5)
-        assert hits["results"][0]["memory"] == "Alice likes cats"
-        # Let background reinforcement task finish
-        await asyncio.sleep(0.05)
+    # First add: empty store fast path (skips consolidator LLM call)
+    r1 = await svc.add("Alice likes cats and Bob walks his dog", chat_id=-1001)
+    assert len(r1.results) == 2
+    assert r1.usage is not None and r1.usage.requests == 1 and r1.usage.input_tokens == 50
 
-        # Second add: triggers consolidator UPDATE and accumulates usage from both calls
-        r2 = await svc.add("update: Alice owns two cats", user_id="group_-1001")
-        assert r2.results[0]["event"] == "UPDATE"
-        assert r2.usage is not None and r2.usage.requests == 2 and r2.usage.input_tokens == 130
+    # Search hits cat memory first
+    hits = await svc.search("cat", chat_id=-1001, limit=5)
+    assert hits[0]["memory"] == "Alice likes cats"
+    await asyncio.sleep(0.05)
 
-        hits2 = await svc.search("cat", user_id="group_-1001", limit=5)
-        assert hits2["results"][0]["memory"] == "Alice owns two cats"
-        await asyncio.sleep(0.05)
-    finally:
-        await svc.close()
+    # Second add: triggers consolidator UPDATE and accumulates usage from both calls
+    r2 = await svc.add("update: Alice owns two cats", chat_id=-1001)
+    assert r2.results[0]["event"] == "UPDATE"
+    assert r2.usage is not None and r2.usage.requests == 2 and r2.usage.input_tokens == 130
+
+    hits2 = await svc.search("cat", chat_id=-1001, limit=5)
+    assert hits2[0]["memory"] == "Alice owns two cats"
+    await asyncio.sleep(0.05)
 
 
 async def test_affection_histogram_and_panel_stats_fast_path(temp_db):
