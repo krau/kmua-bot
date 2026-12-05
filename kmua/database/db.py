@@ -6,8 +6,7 @@ from contextlib import asynccontextmanager
 from functools import wraps
 from typing import Any, ParamSpec, TypeVar
 
-import alembic.command
-import alembic.config
+import orjson
 import sqlalchemy
 from sqlalchemy import create_engine, event
 from sqlalchemy.ext.asyncio import (
@@ -26,18 +25,29 @@ from .models import Base
 def _json_dumps(value: Any) -> str:
     """Serialize a JSON column value as UTF-8 text.
 
-    The default escapes every non-ASCII character into `\\uXXXX`, which no reader
-    wants and which doubles the size of CJK text in the database.
+    Uses orjson (already UTF-8 without ASCII escaping) for ~10x faster
+    serialization; falls back to stdlib json for non-native types.
     """
-    return json.dumps(value, ensure_ascii=False)
+    try:
+        return orjson.dumps(value).decode("utf-8")
+    except TypeError:
+        return json.dumps(value, ensure_ascii=False)
 
 
-engine = create_async_engine(
-    app_config.db_url,
-    echo=app_config.debug,
-    future=True,
-    json_serializer=_json_dumps,
-)
+_engine_kwargs: dict[str, Any] = {
+    "echo": app_config.debug,
+    "future": True,
+    "json_serializer": _json_dumps,
+}
+if not app_config.db_url.startswith("sqlite"):
+    _engine_kwargs.update(
+        pool_size=20,
+        max_overflow=30,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+    )
+
+engine = create_async_engine(app_config.db_url, **_engine_kwargs)
 
 
 def _tune_sqlite_pragmas(dbapi_connection, _record) -> None:
@@ -45,6 +55,8 @@ def _tune_sqlite_pragmas(dbapi_connection, _record) -> None:
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute("PRAGMA synchronous=NORMAL")
     cursor.execute("PRAGMA busy_timeout=5000")
+    cursor.execute("PRAGMA cache_size=-32000")
+    cursor.execute("PRAGMA temp_store=MEMORY")
     cursor.close()
 
 
@@ -181,45 +193,74 @@ T = TypeVar("T")
 P = ParamSpec("P")
 
 
+def _session_param_index(func: Callable[..., Any]) -> int | None:
+    """Return positional index of `session` parameter, or None if keyword-only/absent."""
+    params = list(inspect.signature(func).parameters.values())
+    for idx, param in enumerate(params):
+        if param.name == "session":
+            if param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                return idx
+            return None
+    return None
+
+
+def _has_caller_session(
+    args: tuple[Any, ...], kwargs: dict[str, Any], pos_idx: int | None
+) -> bool:
+    session = kwargs.get("session")
+    if isinstance(session, AsyncSession):
+        return True
+    if pos_idx is not None and pos_idx < len(args):
+        return isinstance(args[pos_idx], AsyncSession)
+    return False
+
+
 def with_session[**P, T](func: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
-    sig = inspect.signature(func)
+    pos_idx = _session_param_index(func)
 
     @wraps(func)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
-        bound = sig.bind_partial(*args, **kwargs)
-        bound.apply_defaults()
-        if "session" in bound.arguments and isinstance(
-            bound.arguments["session"], AsyncSession
-        ):
+        if _has_caller_session(args, kwargs, pos_idx):
             return await func(*args, **kwargs)
-        else:
-            async with AsyncSessionFactory() as session:
-                return await func(*args, **kwargs, session=session)  # type: ignore
+        async with AsyncSessionFactory() as session:
+            if "session" in kwargs:
+                return await func(*args, **{**kwargs, "session": session})  # type: ignore
+            if pos_idx is not None and pos_idx < len(args):
+                return await func(
+                    *args[:pos_idx], session, *args[pos_idx + 1 :], **kwargs
+                )  # type: ignore
+            return await func(*args, **kwargs, session=session)  # type: ignore
 
     return wrapper
 
 
 def with_tx[**P, T](func: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
-    sig = inspect.signature(func)
+    pos_idx = _session_param_index(func)
 
     @wraps(func)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
-        bound = sig.bind_partial(*args, **kwargs)
-        bound.apply_defaults()
-
-        if "session" in bound.arguments and isinstance(
-            bound.arguments["session"], AsyncSession
-        ):
+        if _has_caller_session(args, kwargs, pos_idx):
             return await func(*args, **kwargs)
-        else:
-            async with AsyncSessionFactory() as session:
-                async with session.begin():
-                    return await func(*args, **kwargs, session=session)  # type: ignore
+        async with AsyncSessionFactory() as session:
+            async with session.begin():
+                if "session" in kwargs:
+                    return await func(*args, **{**kwargs, "session": session})  # type: ignore
+                if pos_idx is not None and pos_idx < len(args):
+                    return await func(
+                        *args[:pos_idx], session, *args[pos_idx + 1 :], **kwargs
+                    )  # type: ignore
+                return await func(*args, **kwargs, session=session)  # type: ignore
 
     return wrapper
 
 
 def migrate_db() -> None:
+    import alembic.command
+    import alembic.config
+
     logger.debug("migrating database…")
 
     _alembic_cfg = alembic.config.Config(
