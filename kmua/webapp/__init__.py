@@ -17,7 +17,6 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import ORJSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from kmua.config import app_config
@@ -95,7 +94,6 @@ def create_app(*, panel_enabled: bool | None = None) -> FastAPI:
         title="kmua panel",
         version="1",
         lifespan=_lifespan,
-        default_response_class=ORJSONResponse,
         # The panel is the only consumer and it is typed by hand; a public schema
         # endpoint would just be extra surface.
         docs_url="/api/docs" if app_config.debug else None,

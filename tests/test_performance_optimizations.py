@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -175,14 +176,22 @@ async def test_pick_random_bottle_uses_pk_seek_and_increments_picks(temp_db):
         assert reloaded is not None and reloaded.picks == 1
 
 
-async def test_webapp_asgi_middleware_headers_and_orjson():
+async def test_webapp_asgi_middleware_headers_and_json_response():
     from kmua.webapp import create_app
 
     app = create_app(panel_enabled=False)
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error", message="ORJSONResponse is deprecated"
+            )
+            info_resp = await client.get("/api/system/info")
         resp = await client.get("/health")
+    assert info_resp.status_code == 200
+    assert info_resp.headers["content-type"] == "application/json"
+    assert "available_locales" in info_resp.json()
     assert resp.status_code in (200, 503)
     assert resp.headers.get("x-content-type-options") == "nosniff"
     assert resp.headers.get("referrer-policy") == "same-origin"
