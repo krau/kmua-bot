@@ -28,10 +28,12 @@ async def search_group_memory(
     """
     if not ctx.deps.powermemory:
         return []
-    results = await ctx.deps.powermemory.search(
+    search_result = await ctx.deps.powermemory.search(
         query, chat_id=ctx.deps.chat_id, limit=10
     )
-    return [res.get("memory", "") for res in results]
+    if search_result.usage is not None:
+        await quota.settle(quota.subject_of(ctx.deps.message), search_result.usage)
+    return [res.get("memory", "") for res in search_result.results]
 
 
 async def update_group_memory(

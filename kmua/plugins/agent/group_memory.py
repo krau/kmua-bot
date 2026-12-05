@@ -677,6 +677,12 @@ class GroupMemoryAddResult:
     usage: RunUsage | None = None
 
 
+@dataclass(slots=True)
+class GroupMemorySearchResult:
+    results: list[dict[str, Any]]
+    usage: RunUsage | None = None
+
+
 class GroupMemoryService:
     """Native async group memory service backed by kmua's main DB."""
 
@@ -733,17 +739,29 @@ class GroupMemoryService:
         self._build_models()
         self._initialized = True
 
-    async def _embed_texts(self, texts: list[str]) -> list[list[float]]:
+    async def _embed_texts(
+        self, texts: list[str]
+    ) -> tuple[list[list[float]], RunUsage | None]:
         assert self._embedder is not None
         if not texts:
-            return []
+            return [], None
         result = await self._embedder.embed_documents(texts)
-        return [list(v) for v in result.embeddings]
+        usage: RunUsage | None = None
+        emb_usage = getattr(result, "usage", None)
+        if emb_usage is not None:
+            usage = RunUsage()
+            usage.incr(emb_usage)
+        return [list(v) for v in result.embeddings], usage
 
-    async def _embed_query(self, query: str) -> list[float]:
+    async def _embed_query(self, query: str) -> tuple[list[float], RunUsage | None]:
         assert self._embedder is not None
         result = await self._embedder.embed_query(query)
-        return list(result.embeddings[0])
+        usage: RunUsage | None = None
+        emb_usage = getattr(result, "usage", None)
+        if emb_usage is not None:
+            usage = RunUsage()
+            usage.incr(emb_usage)
+        return list(result.embeddings[0]), usage
 
     async def search(
         self,
@@ -752,16 +770,16 @@ class GroupMemoryService:
         chat_id: int,
         limit: int = 10,
         threshold: float | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> GroupMemorySearchResult:
         """Semantic search with Ebbinghaus retention reranking & async reinforcement."""
         if not query.strip() or limit <= 0:
-            return []
+            return GroupMemorySearchResult(results=[], usage=None)
 
-        q_vec = await self._embed_query(query)
+        q_vec, emb_usage = await self._embed_query(query)
         overfetch = min(max(limit * 3, 20), 60)
         candidates = await self._store.search(chat_id, q_vec, overfetch)
         if not candidates:
-            return []
+            return GroupMemorySearchResult(results=[], usage=emb_usage)
 
         now = datetime.now(UTC)
         scored: list[tuple[float, StoredMemory]] = []
@@ -788,17 +806,20 @@ class GroupMemoryService:
                 name=f"group-memory-reinforce-{chat_id}",
             )
 
-        return [
-            {
-                "id": item.id,
-                "memory": item.content,
-                "score": score,
-                "memory_type": item.state.memory_type,
-                "importance_score": item.state.importance_score,
-                "created_at": item.created_at,
-            }
-            for score, item in top
-        ]
+        return GroupMemorySearchResult(
+            results=[
+                {
+                    "id": item.id,
+                    "memory": item.content,
+                    "score": score,
+                    "memory_type": item.state.memory_type,
+                    "importance_score": item.state.importance_score,
+                    "created_at": item.created_at,
+                }
+                for score, item in top
+            ],
+            usage=emb_usage,
+        )
 
     async def _persist_reinforcements(
         self, updates: list[tuple[int, MemoryState, datetime]]
@@ -827,13 +848,14 @@ class GroupMemoryService:
         total_usage = RunUsage()
 
         if not infer:
-            vec = (await self._embed_texts([text]))[0]
+            vecs, emb_usage = await self._embed_texts([text])
+            vec = vecs[0]
             mid = generate_memory_id()
             st = self.ebbinghaus.initial_state(0.6, now=now)
             await self._store.insert_many([(mid, chat_id, text, vec, st, now)])
             return GroupMemoryAddResult(
                 results=[{"id": mid, "memory": text, "event": "ADD"}],
-                usage=None,
+                usage=emb_usage,
             )
 
         assert self._extractor is not None and self._consolidator is not None
@@ -863,7 +885,9 @@ class GroupMemoryService:
 
         # Step 2: Batch-embed extracted facts and search existing related memories.
         fact_texts = [f[0] for f in facts]
-        fact_vectors = await self._embed_texts(fact_texts)
+        fact_vectors, emb_usage_1 = await self._embed_texts(fact_texts)
+        if emb_usage_1 is not None:
+            total_usage.incr(emb_usage_1)
 
         existing_by_id: dict[int, StoredMemory] = {}
         search_results = await asyncio.gather(
@@ -915,7 +939,9 @@ class GroupMemoryService:
             if act.event in ("ADD", "UPDATE") and act_text and act_text not in vec_by_text:
                 need_embed.append(act_text)
         if need_embed:
-            new_vecs = await self._embed_texts(need_embed)
+            new_vecs, emb_usage_2 = await self._embed_texts(need_embed)
+            if emb_usage_2 is not None:
+                total_usage.incr(emb_usage_2)
             for t, v in zip(need_embed, new_vecs):
                 vec_by_text[t] = v
 
@@ -967,6 +993,7 @@ __all__ = [
     "EbbinghausEngine",
     "GroupMemoryAddResult",
     "GroupMemoryConfig",
+    "GroupMemorySearchResult",
     "GroupMemoryService",
     "MemoryState",
     "format_pg_vector",
