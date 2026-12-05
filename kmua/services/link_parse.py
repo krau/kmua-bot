@@ -63,12 +63,12 @@ def match_social_url(text: str) -> tuple[str, str] | None:
 
 
 async def _fetch_coolapk(url: str) -> SocialPost | None:
-    async with httpx.AsyncClient(
-        timeout=_TIMEOUT, headers={"User-Agent": _UA}, follow_redirects=True
-    ) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-        doc = lxml_html.fromstring(resp.text)
+    from kmua.common.http import get_shared_http_client
+
+    client = get_shared_http_client()
+    resp = await client.get(url, timeout=_TIMEOUT, headers={"User-Agent": _UA})
+    resp.raise_for_status()
+    doc = lxml_html.fromstring(resp.text)
 
     def by_class(class_name: str) -> list:
         return doc.xpath(
@@ -129,29 +129,35 @@ async def _fetch_tieba(url: str) -> SocialPost | None:
     kz_match = re.search(r"/p/(\d+)", url)
     if not kz_match:
         return None
-    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-        tbs_resp = await client.get("http://tieba.baidu.com/dc/common/tbs")
-        tbs_resp.raise_for_status()
-        tbs = (tbs_resp.json() or {}).get("tbs")
-        if not tbs:
-            return None
-        data = {
-            "pn": "1",
-            "lz": "0",
-            "r": "2",
-            "mark_type": "0",
-            "back": "0",
-            "fr": "personalize_page",
-            "kz": kz_match.group(1),
-            "session_request_times": "1",
-            "tbs": tbs,
-            "subapp_type": "pc",
-            "_client_type": "20",
-        }
-        data["sign"] = _tieba_sign(data)
-        resp = await client.post("https://tieba.baidu.com/c/f/pb/page_pc", data=data)
-        resp.raise_for_status()
-        result = resp.json()
+    from kmua.common.http import get_shared_http_client
+
+    client = get_shared_http_client()
+    tbs_resp = await client.get(
+        "http://tieba.baidu.com/dc/common/tbs", timeout=_TIMEOUT
+    )
+    tbs_resp.raise_for_status()
+    tbs = (tbs_resp.json() or {}).get("tbs")
+    if not tbs:
+        return None
+    data = {
+        "pn": "1",
+        "lz": "0",
+        "r": "2",
+        "mark_type": "0",
+        "back": "0",
+        "fr": "personalize_page",
+        "kz": kz_match.group(1),
+        "session_request_times": "1",
+        "tbs": tbs,
+        "subapp_type": "pc",
+        "_client_type": "20",
+    }
+    data["sign"] = _tieba_sign(data)
+    resp = await client.post(
+        "https://tieba.baidu.com/c/f/pb/page_pc", data=data, timeout=_TIMEOUT
+    )
+    resp.raise_for_status()
+    result = resp.json()
     if result.get("error_code") not in (None, 0, "0"):
         logger.debug(f"link_parse: tieba error {result.get('error_code')} for {url}")
         return None

@@ -1,7 +1,6 @@
 import random
 
 import pyrogram
-import zhconv
 from pyrogram import filters
 from pyrogram.client import Client
 
@@ -22,6 +21,8 @@ async def word_reply(client: Client, message: pyrogram.types.Message):
     user_config = await database.get_user_config(user)
     if not message.text or not client.me or not client.me.username:
         return
+    import zhconv
+
     text = zhconv.convert(
         message.text.replace(client.me.username, "").strip().lower(), "zh-cn"
     )

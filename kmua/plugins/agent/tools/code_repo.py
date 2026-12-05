@@ -6,8 +6,9 @@ of the project codebase, providing true isolation from the host filesystem.
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
-import functools
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,10 @@ DEFAULT_EXCLUDED_PATTERNS = [
 MAX_FILE_SIZE = 100 * 1024
 
 _code_agentfs: AgentFS | None = None
+_SEARCH_CACHE_MAX = 128
+_search_cache: OrderedDict[tuple[str, int, bool, bool], list[dict[str, Any]]] = (
+    OrderedDict()
+)
 
 
 def _is_excluded(rel_path: Path, extra_patterns: list[str] | None = None) -> bool:
@@ -168,41 +173,45 @@ async def init_code_repository(
         logger.error("kmua directory not found")
         return agent
 
-    for py_file in kmua_dir.rglob("*.py"):
-        try:
-            rel_path = py_file.relative_to(PROJECT_ROOT)
-        except ValueError:
-            continue
-
-        if _is_excluded(rel_path, all_extra_patterns):
-            skipped_count += 1
-            continue
-
-        try:
-            if py_file.stat().st_size > MAX_FILE_SIZE:
-                logger.debug(f"Skipping large file: {rel_path}")
-                skipped_count += 1
+    def _scan_source_files() -> tuple[list[tuple[str, str]], int]:
+        collected: list[tuple[str, str]] = []
+        skipped = 0
+        for py_file in kmua_dir.rglob("*.py"):
+            try:
+                rel_path = py_file.relative_to(PROJECT_ROOT)
+            except ValueError:
                 continue
-        except OSError:
-            continue
+            if _is_excluded(rel_path, all_extra_patterns):
+                skipped += 1
+                continue
+            try:
+                if py_file.stat().st_size > MAX_FILE_SIZE:
+                    skipped += 1
+                    continue
+                content = py_file.read_text(encoding="utf-8")
+            except Exception:
+                skipped += 1
+                continue
+            collected.append((f"/{rel_path}", content))
+        return collected, skipped
 
+    source_files, skipped_count = await asyncio.to_thread(_scan_source_files)
+    created_dirs: set[str] = {"/"}
+    for agentfs_path, content in source_files:
         try:
-            content = py_file.read_text(encoding="utf-8")
-            agentfs_path = f"/{rel_path}"
-
-            parent = Path(agentfs_path).parent
-            if str(parent) != "/":
+            parent = str(Path(agentfs_path).parent)
+            if parent not in created_dirs:
                 try:
-                    await agent.fs.mkdir(str(parent))
+                    await agent.fs.mkdir(parent)
                 except Exception:
-                    pass  # Directory might already exist
-
+                    pass
+                created_dirs.add(parent)
             await agent.fs.write_file(agentfs_path, content)
             loaded_count += 1
-
         except Exception as e:
-            logger.warning(f"Failed to load {rel_path}: {e}")
+            logger.warning(f"Failed to load {agentfs_path}: {e}")
             skipped_count += 1
+    _search_cache.clear()
 
     await agent.kv.set(
         "codebase:meta",
@@ -230,6 +239,7 @@ async def get_code_agentfs() -> AgentFS | None:
 async def close_code_repository() -> None:
     """Close the code repository agentfs instance."""
     global _code_agentfs
+    _search_cache.clear()
     if _code_agentfs is not None:
         await _code_agentfs.close()
         _code_agentfs = None
@@ -322,7 +332,6 @@ async def read_file(path: str, start_line: int = 1, max_lines: int = 200) -> str
         return None
 
 
-@functools.lru_cache
 async def search_in_files(
     query: str,
     max_results: int = 20,
@@ -334,6 +343,12 @@ async def search_in_files(
     max_results caps the number of matching files returned.
     """
     import re
+
+    cache_key = (query, max_results, use_regex, case_sensitive)
+    cached = _search_cache.get(cache_key)
+    if cached is not None:
+        _search_cache.move_to_end(cache_key)
+        return cached
 
     agent = await get_code_agentfs()
     if agent is None:
@@ -424,6 +439,9 @@ async def search_in_files(
             pass
 
     await search_directory("/")
+    if len(_search_cache) >= _SEARCH_CACHE_MAX:
+        _search_cache.popitem(last=False)
+    _search_cache[cache_key] = results
     return results
 
 

@@ -4,7 +4,6 @@ from io import BytesIO
 
 import pyrogram
 from pyrogram.client import Client
-from wordcloud import WordCloud
 
 from kmua import common, consts, database, i18n
 from kmua.common.utils import is_explicit_reply
@@ -48,6 +47,8 @@ async def wordcloud_command(client: Client, message: pyrogram.types.Message):
         if not text:
             await message.reply_text(i18n.t("bot.msg.wordcloud.no_text", lang))
             return
+        from wordcloud import WordCloud
+
         result = await asyncio.to_thread(
             WordCloud(
                 font_path=consts.QUOTE_FONT_PATH,

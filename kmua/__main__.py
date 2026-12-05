@@ -328,14 +328,24 @@ async def stop_bot(client: Client = client):
         except Exception as e:
             logger.warning(f"Error closing workspace sessions: {e}")
 
-    # Close proxied HTTP clients (agent model requests)
+    # Close sticker vector DB connection
+    if app_config.agent and app_config.agent_sticker_memory:
+        try:
+            from kmua.plugins.agent import sticker_vec
+
+            await sticker_vec.close()
+            logger.debug("Sticker vector DB closed")
+        except Exception as e:
+            logger.warning(f"Error closing sticker vector DB: {e}")
+
+    # Close pooled HTTP clients
     try:
         from kmua.common.http import close_agent_http_clients
 
         await close_agent_http_clients()
-        logger.debug("Agent proxy HTTP clients closed")
+        logger.debug("Pooled HTTP clients closed")
     except Exception as e:
-        logger.warning(f"Error closing agent HTTP clients: {e}")
+        logger.warning(f"Error closing HTTP clients: {e}")
 
     common.jobqueue.shutdown()
     await db.close_db()

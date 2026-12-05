@@ -6,6 +6,7 @@ media group when present. Runs at group -1 so it wins over the keyword-reply
 and agent handlers at group 0; those exclude twitter links explicitly.
 """
 
+import asyncio
 import io
 
 import httpx
@@ -14,6 +15,7 @@ from pyrogram.client import Client as PyrogramClient
 
 from kmua import common, database, i18n
 from kmua.common.download import download_capped
+from kmua.common.http import get_shared_http_client
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.logger import logger
 from kmua.services import twitter as twitter_service
@@ -90,34 +92,46 @@ async def _send_tweet_media(
         | pyrogram.types.InputMediaAudio
         | pyrogram.types.InputMediaDocument
     ] = []
-    async with httpx.AsyncClient(timeout=_DOWNLOAD_TIMEOUT) as http_client:
-        for idx, media in enumerate(tweet.media[:10]):
+    http_client = get_shared_http_client()
+    sem = asyncio.Semaphore(4)
+    media_slice = tweet.media[:10]
+
+    async def _fetch_one(idx: int, media: twitter_service.TweetMedia) -> str | bytes | None:
+        async with sem:
             try:
-                data = await _download_media(http_client, media)
+                return await _download_media(http_client, media)
             except Exception as e:
                 logger.warning(
                     f"twitter: media {idx} download failed for {tweet.url}: "
                     f"{e.__class__.__name__}: {e}"
                 )
-                continue
-            upload = data if isinstance(data, str) else io.BytesIO(data)
-            if media.kind == "video":
-                inputs.append(
-                    pyrogram.types.InputMediaVideo(
-                        media=upload,
-                        caption=caption if idx == 0 else "",
-                        parse_mode=pyrogram.enums.ParseMode.HTML,
-                        supports_streaming=True,
-                    )
+                return None
+
+    downloaded = await asyncio.gather(
+        *(_fetch_one(idx, media) for idx, media in enumerate(media_slice))
+    )
+    for media, data in zip(media_slice, downloaded):
+        if data is None:
+            continue
+        upload = data if isinstance(data, str) else io.BytesIO(data)
+        item_caption = caption if not inputs else ""
+        if media.kind == "video":
+            inputs.append(
+                pyrogram.types.InputMediaVideo(
+                    media=upload,
+                    caption=item_caption,
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
+                    supports_streaming=True,
                 )
-            else:
-                inputs.append(
-                    pyrogram.types.InputMediaPhoto(
-                        media=upload,
-                        caption=caption if idx == 0 else "",
-                        parse_mode=pyrogram.enums.ParseMode.HTML,
-                    )
+            )
+        else:
+            inputs.append(
+                pyrogram.types.InputMediaPhoto(
+                    media=upload,
+                    caption=item_caption,
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
                 )
+            )
     if not inputs:
         await message.reply_text(
             twitter_service.build_tweet_text(tweet, lang),

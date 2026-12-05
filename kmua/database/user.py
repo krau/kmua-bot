@@ -1,4 +1,5 @@
 import datetime
+from collections import OrderedDict
 
 import sqlalchemy
 import sqlalchemy.dialects
@@ -12,12 +13,51 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from kmua.config import runtime_config
 from kmua.database import pagination
 
-from .db import with_session, with_tx
+from .db import AsyncSessionFactory, with_session, with_tx
 from .models import UserChatAssociation, UserConfig, UserData
 
-# 本地内存缓存：记录已同步到 DB 的用户快照，避免每条消息触发重复 upsert
-# key: user_id, value: (username, full_name, is_bot, is_real_user)
-_upsert_user_cache: dict[int, tuple] = {}
+# Bounded LRU cache of synced user snapshots:
+# key: user_id, value: ((username, full_name, is_bot, is_real_user), is_blocked)
+_UPSERT_USER_CACHE_MAX = 20_000
+_upsert_user_cache: OrderedDict[int, tuple[tuple, bool]] = OrderedDict()
+
+
+def _extract_user_snapshot(
+    user: User | Chat | UserData,
+) -> tuple[int, str | None, str, bool, bool]:
+    if user.id is None:
+        raise ValueError("user.id must not be None")
+
+    username = None
+    full_name: str | None = str(user.id)
+    is_real_user = True
+    is_bot = False
+
+    if isinstance(user, (User, UserData)):
+        username = user.username
+        full_name = user.full_name
+        is_bot = user.is_bot
+        is_real_user = not user.is_bot
+    elif isinstance(user, Chat):
+        username = user.username
+        full_name = user.title
+        is_bot = False
+        is_real_user = not (user.type is not None and user.type != ChatType.PRIVATE)
+    else:
+        raise TypeError("user must be User, Chat or UserData")
+
+    if full_name is None:
+        raise ValueError("user.full_name must not be None")
+
+    return user.id, username, full_name, is_bot, is_real_user
+
+
+def _cache_user_snapshot(user_id: int, snapshot: tuple, is_blocked: bool) -> None:
+    if user_id in _upsert_user_cache:
+        _upsert_user_cache.move_to_end(user_id)
+    elif len(_upsert_user_cache) >= _UPSERT_USER_CACHE_MAX:
+        _upsert_user_cache.popitem(last=False)
+    _upsert_user_cache[user_id] = (snapshot, is_blocked)
 
 
 @with_session
@@ -39,7 +79,34 @@ async def get_user_by_id(
     return await session.get(UserData, id)
 
 
-@with_tx
+@with_session
+async def get_users_by_ids(
+    ids: list[int] | set[int], session: AsyncSession | None = None
+) -> dict[int, UserData]:
+    assert session is not None
+    if not ids:
+        return {}
+    stmt = sqlalchemy.select(UserData).where(UserData.id.in_(ids))
+    result = await session.execute(stmt)
+    return {row.id: row for row in result.scalars().all()}
+
+
+async def ensure_user_synced(user: User | Chat | UserData) -> tuple[int, bool]:
+    """Ensure user identity is persisted and return (user_id, is_blocked).
+
+    Hot-path helper for per-message middleware: avoids opening any DB session
+    or transaction when the user's snapshot is already synced and cached.
+    """
+    user_id, username, full_name, is_bot, is_real_user = _extract_user_snapshot(user)
+    cache_data = (username, full_name, is_bot, is_real_user)
+    entry = _upsert_user_cache.get(user_id)
+    if entry is not None and entry[0] == cache_data:
+        _upsert_user_cache.move_to_end(user_id)
+        return user_id, entry[1]
+    user_db = await upsert_user(user)
+    return user_db.id, user_db.is_blocked
+
+
 async def upsert_user(
     user: User | Chat | UserData, session: AsyncSession | None = None
 ) -> UserData:
@@ -47,44 +114,45 @@ async def upsert_user(
     'Upsert' user data into the database.
     Only fields [id, username, full_name, is_bot, is_real_user] are upsert.
     """
-    assert session is not None
-
-    if user.id is None:
-        raise ValueError("user.id must not be None")
-
-    username = None
-    full_name = str(user.id)
-    is_real_user = True
-    is_bot = False
-
-    if isinstance(user, (User, UserData)):
-        username = user.username
-        full_name = user.full_name
-        is_bot = user.is_bot
-        is_real_user = not user.is_bot
-    elif isinstance(user, Chat):
-        username = user.username
-        full_name = user.title
-        is_bot = False
-        is_real_user = not (user.type is not None and user.type != ChatType.PRIVATE)
-    else:
-        raise TypeError("user must be User, Chat or UserData")
-
-    if full_name is None:
-        raise ValueError("user.full_name must not be None")
-
-    # 检查缓存：如果数据没有变化，直接从 DB 读取并返回，避免触发写事务
+    user_id, username, full_name, is_bot, is_real_user = _extract_user_snapshot(user)
     cache_data = (username, full_name, is_bot, is_real_user)
-    if _upsert_user_cache.get(user.id) == cache_data:
-        cached = await session.get(UserData, user.id)
-        if cached is not None:
-            return cached
+
+    # Fast read-only path when identity snapshot is unchanged (no write tx!).
+    entry = _upsert_user_cache.get(user_id)
+    if entry is not None and entry[0] == cache_data:
+        _upsert_user_cache.move_to_end(user_id)
+        if session is not None:
+            cached = await session.get(UserData, user_id)
+            if cached is not None:
+                return cached
+        else:
+            async with AsyncSessionFactory() as read_session:
+                cached = await read_session.get(UserData, user_id)
+                if cached is not None:
+                    return cached
+
+    return await _upsert_user_tx(
+        user_id, username, full_name, is_bot, is_real_user, cache_data, session=session
+    )
+
+
+@with_tx
+async def _upsert_user_tx(
+    user_id: int,
+    username: str | None,
+    full_name: str,
+    is_bot: bool,
+    is_real_user: bool,
+    cache_data: tuple,
+    session: AsyncSession | None = None,
+) -> UserData:
+    assert session is not None
 
     if runtime_config.db_is_postgres:
         stmt = (
             sqlalchemy.dialects.postgresql.insert(UserData)
             .values(
-                id=user.id,
+                id=user_id,
                 username=username,
                 full_name=full_name,
                 is_bot=is_bot,
@@ -105,7 +173,7 @@ async def upsert_user(
         stmt = (
             sqlalchemy.dialects.mysql.insert(UserData)
             .values(
-                id=user.id,
+                id=user_id,
                 username=username,
                 full_name=full_name,
                 is_bot=is_bot,
@@ -123,7 +191,7 @@ async def upsert_user(
         stmt = (
             sqlalchemy.dialects.sqlite.insert(UserData)
             .values(
-                id=user.id,
+                id=user_id,
                 username=username,
                 full_name=full_name,
                 is_bot=is_bot,
@@ -141,10 +209,10 @@ async def upsert_user(
             .returning(UserData)
         )
     else:
-        user_data = await session.get(UserData, user.id)
+        user_data = await session.get(UserData, user_id)
         if user_data is None:
             user_data = UserData(
-                id=user.id,
+                id=user_id,
                 username=username,
                 full_name=full_name,
                 is_bot=is_bot,
@@ -156,17 +224,17 @@ async def upsert_user(
             user_data.full_name = full_name
             user_data.is_bot = is_bot or False
             user_data.is_real_user = is_real_user
-        _upsert_user_cache[user.id] = cache_data
+        _cache_user_snapshot(user_id, cache_data, bool(user_data.is_blocked))
         return user_data
 
     result = await session.execute(stmt)
     user_data = result.scalars().first()
     if user_data is not None:
-        _upsert_user_cache[user.id] = cache_data
+        _cache_user_snapshot(user_id, cache_data, bool(user_data.is_blocked))
         return user_data
-    data = await session.get(UserData, user.id)
+    data = await session.get(UserData, user_id)
     assert data is not None
-    _upsert_user_cache[user.id] = cache_data
+    _cache_user_snapshot(user_id, cache_data, bool(data.is_blocked))
     return data
 
 
@@ -438,6 +506,9 @@ async def set_user_blocked(
     if user_data is None:
         raise ValueError(f"User with id {user_id} not found")
     user_data.is_blocked = value
+    entry = _upsert_user_cache.get(user_id)
+    if entry is not None:
+        _upsert_user_cache[user_id] = (entry[0], bool(value))
 
 
 @with_tx

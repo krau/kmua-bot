@@ -453,43 +453,48 @@ async def fetch_feed(
     if last_modified:
         headers["If-Modified-Since"] = last_modified
 
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(30, connect=10),
-        follow_redirects=False,
-        headers=headers,
-    ) as client:
-        current = url
-        content: bytes = b""
-        for _ in range(_MAX_REDIRECTS + 1):
-            await _validate_url(current)
-            async with client.stream("GET", current) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("location")
-                    if not location:
-                        break
-                    current = urljoin(current, location)
-                    continue
-                if resp.status_code == 304:
-                    return FetchResult(
-                        not_modified=True,
-                        feed_title=None,
-                        entries=[],
-                        etag=etag,
-                        last_modified=last_modified,
-                    )
-                resp.raise_for_status()
+    from kmua.common.http import get_no_redirect_http_client
 
-                chunks: list[bytes] = []
-                size = 0
-                async for chunk in resp.aiter_bytes():
-                    chunks.append(chunk)
-                    size += len(chunk)
-                    if size > _MAX_BODY_BYTES:
-                        raise ValueError("feed too large")
-                content = b"".join(chunks)
-                break
-        else:
-            raise ValueError("too many redirects")
+    client = get_no_redirect_http_client()
+    req_timeout = httpx.Timeout(30, connect=10)
+    current = url
+    content: bytes = b""
+    resp_etag: str | None = None
+    resp_last_modified: str | None = None
+    for _ in range(_MAX_REDIRECTS + 1):
+        await _validate_url(current)
+        async with client.stream(
+            "GET", current, headers=headers, timeout=req_timeout
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location")
+                if not location:
+                    break
+                current = urljoin(current, location)
+                continue
+            if resp.status_code == 304:
+                return FetchResult(
+                    not_modified=True,
+                    feed_title=None,
+                    entries=[],
+                    etag=etag,
+                    last_modified=last_modified,
+                )
+            resp.raise_for_status()
+
+            chunks: list[bytes] = []
+            size = 0
+            async for chunk in resp.aiter_bytes():
+                chunks.append(chunk)
+                size += len(chunk)
+                if size > _MAX_BODY_BYTES:
+                    raise ValueError("feed too large")
+            content = b"".join(chunks)
+            resp_etag = resp.headers.get("ETag")
+            resp_last_modified = resp.headers.get("Last-Modified")
+            break
+    else:
+        raise ValueError("too many redirects")
 
     parsed = cast(Any, await asyncio.to_thread(feedparser.parse, content))
 
@@ -523,8 +528,8 @@ async def fetch_feed(
         not_modified=False,
         feed_title=(parsed.feed.get("title") or None) if parsed.feed else None,
         entries=entries,
-        etag=resp.headers.get("ETag"),
-        last_modified=resp.headers.get("Last-Modified"),
+        etag=resp_etag,
+        last_modified=resp_last_modified,
     )
 
 

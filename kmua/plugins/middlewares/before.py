@@ -1,4 +1,6 @@
 import random
+import time
+from collections import OrderedDict
 
 import pyrogram
 from pyrogram.client import Client
@@ -9,6 +11,30 @@ from kmua import common, database, enums
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.logger import logger
+
+# Local L1 cache for daily coin reset markers so ordinary group messages do
+# not perform a Redis roundtrip on every message.
+_DAILY_COINS_L1_MAX = 20_000
+_daily_coins_l1: OrderedDict[int, float] = OrderedDict()
+
+
+def _daily_coins_l1_active(user_id: int, now: float) -> bool:
+    expires_at = _daily_coins_l1.get(user_id)
+    if expires_at is None:
+        return False
+    if now >= expires_at:
+        _daily_coins_l1.pop(user_id, None)
+        return False
+    _daily_coins_l1.move_to_end(user_id)
+    return True
+
+
+def _daily_coins_l1_mark(user_id: int, now: float, ttl: int) -> None:
+    if user_id in _daily_coins_l1:
+        _daily_coins_l1.move_to_end(user_id)
+    elif len(_daily_coins_l1) >= _DAILY_COINS_L1_MAX:
+        _daily_coins_l1.popitem(last=False)
+    _daily_coins_l1[user_id] = now + ttl
 
 
 @Client.on_message(group=-100)
@@ -26,27 +52,31 @@ async def on_m(client: Client, message: Message):
         )
     if chat.type == ChatType.CHANNEL:
         message.stop_propagation()
-    user_db = await database.upsert_user(user)
-    if user_db.is_blocked:
+    user_id, is_blocked = await database.ensure_user_synced(user)
+    if is_blocked:
         logger.debug(f"Dropping update from blocked user {user.id}")
         message.stop_propagation()
         return
     if chat.type == ChatType.GROUP:
         message.stop_propagation()
     if chat.type in (ChatType.SUPERGROUP, ChatType.FORUM):
-        chat_db = await database.upsert_chat(chat)
-        await database.add_association_in_chat(chat_db, user_db, None)
+        chat_config = await database.ensure_chat_synced(chat)
+        if chat.id is not None:
+            await database.ensure_association_in_chat(chat.id, user_id)
         if random.uniform(0, 1) < app_config.coin_add_chance_on_message:
             coins = 16 * random.randint(1, 9)
-            await database.add_user_coins(user_db.id, coins)
-        if not await common.memttlcache.get(f"user:{user_db.id}:daily_coins_reset"):
-            await database.add_user_coins(user_db.id, app_config.coin_daily_add_count)
-            await common.memttlcache.set(
-                f"user:{user_db.id}:daily_coins_reset",
-                True,
-                app_config.coin_daily_add_interval,
-            )
-        if app_config.agent and chat_db.chat_config.ai_reply:
+            await database.add_user_coins(user_id, coins)
+        now = time.monotonic()
+        if not _daily_coins_l1_active(user_id, now):
+            if not await common.memttlcache.get(f"user:{user_id}:daily_coins_reset"):
+                await database.add_user_coins(user_id, app_config.coin_daily_add_count)
+                await common.memttlcache.set(
+                    f"user:{user_id}:daily_coins_reset",
+                    True,
+                    app_config.coin_daily_add_interval,
+                )
+            _daily_coins_l1_mark(user_id, now, app_config.coin_daily_add_interval)
+        if app_config.agent and chat_config.ai_reply:
             if (
                 message.outgoing
                 or message.service
@@ -116,16 +146,17 @@ async def on_cb(client: Client, callback_query: CallbackQuery):
     logger.trace(f"[CallBackButton][{chat.id}]({user.id}): {callback_query.data}")
     if chat.type in (ChatType.CHANNEL, ChatType.GROUP):
         callback_query.stop_propagation()
-    user_db = await database.upsert_user(user)
-    if user_db.is_blocked:
+    user_id, is_blocked = await database.ensure_user_synced(user)
+    if is_blocked:
         logger.debug(f"Dropping callback from blocked user {user.id}")
         callback_query.stop_propagation()
         return
     if chat.type == ChatType.GROUP:
         callback_query.stop_propagation()
     if chat.type in GROUP_CHAT_TYPES:
-        chat_db = await database.upsert_chat(chat)
-        await database.add_association_in_chat(chat_db, user_db, None)
+        await database.ensure_chat_synced(chat)
+        if chat.id is not None:
+            await database.ensure_association_in_chat(chat.id, user_id)
 
 
 @Client.on_inline_query(group=-1)
@@ -136,7 +167,7 @@ async def on_iq(client: Client, inline_query: InlineQuery):
     if user is None:
         return
     logger.trace(f"[InlineQuery]({user.id}): {inline_query.query}")
-    user_db = await database.upsert_user(user)
-    if user_db.is_blocked:
+    _, is_blocked = await database.ensure_user_synced(user)
+    if is_blocked:
         logger.debug(f"Dropping inline query from blocked user {user.id}")
         inline_query.stop_propagation()

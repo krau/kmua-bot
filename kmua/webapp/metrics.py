@@ -55,8 +55,12 @@ class RuntimeMetrics:
         self._activity: deque[tuple[float, int]] = deque(maxlen=10_000)
         self._features: deque[tuple[float, str]] = deque(maxlen=10_000)
         self._loop_stalls = 0
+        self._last_trim_at = 0.0
 
-    def _trim(self, now: float) -> None:
+    def _trim(self, now: float, *, force: bool = False) -> None:
+        if not force and now - self._last_trim_at < 1.0:
+            return
+        self._last_trim_at = now
         cutoff = now - _WINDOW_SECONDS
         while self._loop_lags and self._loop_lags[0][0] < cutoff:
             self._loop_lags.popleft()
@@ -105,17 +109,17 @@ class RuntimeMetrics:
 
     def snapshot(self) -> RuntimeSnapshot:
         now = time.monotonic()
-        self._trim(now)
+        self._trim(now, force=True)
         lags_ms = sorted(lag * 1000 for _, lag in self._loop_lags)
         p95 = lags_ms[math.ceil(len(lags_ms) * 0.95) - 1] if lags_ms else None
         update_times = list(self._updates)
+        cutoff_300 = now - 300
         update_type_counts = {
-            update_type: sum(
-                timestamp >= now - 300 and recorded_type == update_type
-                for timestamp, recorded_type in self._update_types
-            )
-            for update_type in sorted(_PROFILE_UPDATE_TYPES)
+            update_type: 0 for update_type in sorted(_PROFILE_UPDATE_TYPES)
         }
+        for timestamp, recorded_type in self._update_types:
+            if timestamp >= cutoff_300 and recorded_type in update_type_counts:
+                update_type_counts[recorded_type] += 1
         group_counts: dict[int, int] = {}
         for timestamp, chat_id in self._activity:
             if timestamp >= now - 300:

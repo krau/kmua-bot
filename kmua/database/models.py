@@ -8,8 +8,10 @@ from sqlalchemy import (
     Boolean,
     Date,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -125,12 +127,27 @@ class ChatConfig:
 
 class UserChatAssociation(Base):
     __tablename__ = "user_chat_association"
+    __table_args__ = (
+        sa.Index(
+            "ix_uca_chat_waifu_partial",
+            "chat_id",
+            "waifu_id",
+            postgresql_where=sa.text("waifu_id IS NOT NULL"),
+            sqlite_where=sa.text("waifu_id IS NOT NULL"),
+        ),
+        sa.Index(
+            "ix_uca_chat_bot_admin_partial",
+            "chat_id",
+            "user_id",
+            postgresql_where=sa.text("is_bot_admin IS TRUE"),
+            sqlite_where=sa.text("is_bot_admin = 1"),
+        ),
+    )
 
     user_id: Mapped[int] = mapped_column(
         BigInteger,
         ForeignKey("user_data.id", ondelete="CASCADE"),
         primary_key=True,
-        index=True,
     )
     chat_id: Mapped[int] = mapped_column(
         BigInteger,
@@ -143,7 +160,6 @@ class UserChatAssociation(Base):
         BigInteger,
         ForeignKey("user_data.id", ondelete="SET NULL"),
         nullable=True,
-        index=True,
     )
     is_bot_admin: Mapped[bool] = mapped_column(Boolean, default=False)
     promoted_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -164,12 +180,43 @@ class UserChatAssociation(Base):
 
 class UserData(Base):
     __tablename__ = "user_data"
+    __table_args__ = (
+        sa.Index(
+            "ix_user_data_married_waifu_partial",
+            "married_waifu_id",
+            postgresql_where=sa.text("married_waifu_id IS NOT NULL"),
+            sqlite_where=sa.text("married_waifu_id IS NOT NULL"),
+        ),
+        sa.Index(
+            "ix_user_data_is_bot_partial",
+            "id",
+            postgresql_where=sa.text("is_bot IS TRUE"),
+            sqlite_where=sa.text("is_bot = 1"),
+        ),
+        sa.Index(
+            "ix_user_data_is_married_partial",
+            "id",
+            postgresql_where=sa.text("is_married IS TRUE"),
+            sqlite_where=sa.text("is_married = 1"),
+        ),
+        sa.Index(
+            "ix_user_data_is_global_admin_partial",
+            "id",
+            postgresql_where=sa.text("is_bot_global_admin IS TRUE"),
+            sqlite_where=sa.text("is_bot_global_admin = 1"),
+        ),
+        sa.Index(
+            "ix_user_data_not_real_user_partial",
+            "id",
+            postgresql_where=sa.text("is_real_user IS FALSE"),
+            sqlite_where=sa.text("is_real_user = 0"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(
         BigInteger,
         primary_key=True,
         autoincrement=False,
-        index=True,
     )
 
     username: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -189,7 +236,6 @@ class UserData(Base):
         BigInteger,
         ForeignKey("user_data.id", ondelete="SET NULL"),
         nullable=True,
-        index=True,
     )
     waifu_mention: Mapped[bool] = mapped_column(Boolean, default=False)
 
@@ -254,7 +300,6 @@ class ChatData(Base):
         BigInteger,
         primary_key=True,
         autoincrement=False,
-        index=True,
     )
 
     title: Mapped[str] = mapped_column(String(256), nullable=False)
@@ -270,6 +315,7 @@ class ChatData(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
+        index=True,
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -307,6 +353,10 @@ class ChatData(Base):
 
 class Quote(Base):
     __tablename__ = "quotes"
+    __table_args__ = (
+        sa.Index("ix_quotes_chat_created", "chat_id", "created_at"),
+        sa.Index("ix_quotes_user_created", "user_id", "created_at"),
+    )
 
     link: Mapped[str] = mapped_column(String(256), primary_key=True)
 
@@ -365,7 +415,6 @@ class Bottle(Base):
         Integer,
         primary_key=True,
         autoincrement=True,
-        index=True,
     )
 
     sender_id: Mapped[int] = mapped_column(
@@ -412,7 +461,6 @@ class BottleReply(Base):
         Integer,
         primary_key=True,
         autoincrement=True,
-        index=True,
     )
     bottle_id: Mapped[int] = mapped_column(
         BigInteger,
@@ -509,7 +557,6 @@ class ChatPolicyData(Base):
         BigInteger,
         primary_key=True,
         autoincrement=False,
-        index=True,
     )
     # Nullable: a row added by id alone has no title until the bot sees the chat.
     chat_title: Mapped[str | None] = mapped_column(String(256), nullable=True)
@@ -556,7 +603,7 @@ class VerificationSession(Base):
     )
 
     id: Mapped[int] = mapped_column(
-        Integer, primary_key=True, autoincrement=True, index=True
+        Integer, primary_key=True, autoincrement=True
     )
     chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
     user_id: Mapped[int] = mapped_column(BigInteger, index=True)
@@ -599,7 +646,6 @@ class Gift(Base):
         Integer,
         primary_key=True,
         autoincrement=True,
-        index=True,
     )
     owner_id: Mapped[int] = mapped_column(
         BigInteger,
@@ -637,7 +683,7 @@ class RssFeed(Base):
     __tablename__ = "rss_feeds"
 
     id: Mapped[int] = mapped_column(
-        Integer, primary_key=True, autoincrement=True, index=True
+        Integer, primary_key=True, autoincrement=True
     )
     url: Mapped[str] = mapped_column(String(1024), nullable=False, unique=True)
     # Feed's self-reported title, shown in listings. None until the first fetch.
@@ -679,7 +725,7 @@ class RssSubscription(Base):
     __tablename__ = "rss_subscriptions"
 
     id: Mapped[int] = mapped_column(
-        Integer, primary_key=True, autoincrement=True, index=True
+        Integer, primary_key=True, autoincrement=True
     )
     feed_id: Mapped[int] = mapped_column(
         Integer,
@@ -705,6 +751,7 @@ class RssSubscription(Base):
 
     __table_args__ = (
         sa.UniqueConstraint("chat_id", "feed_id", name="uq_rss_subscription_chat_feed"),
+        sa.Index("ix_rss_subscriptions_paused_feed", "paused", "feed_id"),
     )
 
     def __repr__(self) -> str:
@@ -723,7 +770,7 @@ class AgentPersistentFile(Base):
     __tablename__ = "agent_persistent_files"
 
     id: Mapped[int] = mapped_column(
-        Integer, primary_key=True, autoincrement=True, index=True
+        Integer, primary_key=True, autoincrement=True
     )
     # Scope: group chats share their files, private chats are user-scoped.
     chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
@@ -845,7 +892,7 @@ class AgentCreditLedger(Base):
     __tablename__ = "agent_credit_ledger"
 
     id: Mapped[int] = mapped_column(
-        Integer, primary_key=True, autoincrement=True, index=True
+        Integer, primary_key=True, autoincrement=True
     )
     scope: Mapped[str] = mapped_column(String(16), nullable=False)
     scope_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -863,6 +910,13 @@ class AgentCreditLedger(Base):
             "scope", "scope_id", "ref", name="uq_agent_credit_ledger_scope_ref"
         ),
         sa.Index("ix_agent_credit_ledger_account", "scope", "scope_id"),
+        sa.Index(
+            "ix_agent_credit_ledger_usage_day",
+            "scope",
+            "scope_id",
+            "reason",
+            "created_at",
+        ),
     )
 
 
@@ -878,7 +932,7 @@ class AgentRun(Base):
     __tablename__ = "agent_runs"
 
     id: Mapped[int] = mapped_column(
-        Integer, primary_key=True, autoincrement=True, index=True
+        Integer, primary_key=True, autoincrement=True
     )
     # One of kmua.database.agent_trace.RUN_KINDS.
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -890,9 +944,9 @@ class AgentRun(Base):
     # replaced when that thread starts over (/forget) or the process restarts. Runs
     # with no conversation of their own (RSS work, sticker descriptions) leave it
     # null; nested runs (compaction, transcription) inherit their parent's.
-    # Indexed: cleanup groups by it and the capture side looks it up every turn.
+    # Indexed via ix_agent_runs_session_started: cleanup groups by it and capture looks it up.
     session_id: Mapped[str | None] = mapped_column(
-        String(32), nullable=True, index=True
+        String(32), nullable=True
     )
     chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -950,6 +1004,7 @@ class AgentRun(Base):
 
     __table_args__ = (
         sa.Index("ix_agent_runs_started_at", "started_at"),
+        sa.Index("ix_agent_runs_session_started", "session_id", "started_at"),
         sa.Index("ix_agent_runs_chat_started", "chat_id", "started_at"),
         sa.Index("ix_agent_runs_user_started", "user_id", "started_at"),
         sa.Index("ix_agent_runs_status_started", "status", "started_at"),
@@ -977,7 +1032,7 @@ class AgentRunEvent(Base):
     __tablename__ = "agent_run_events"
 
     id: Mapped[int] = mapped_column(
-        Integer, primary_key=True, autoincrement=True, index=True
+        Integer, primary_key=True, autoincrement=True
     )
     run_id: Mapped[int] = mapped_column(Integer, nullable=False)
     # 1-based, monotonic within the run; a call and its return take one seq each.
@@ -1007,4 +1062,88 @@ class AgentRunEvent(Base):
         return (
             f"<AgentRunEvent(run_id={self.run_id}, seq={self.seq}, "
             f"kind={self.kind!r}, name={self.name!r})>"
+        )
+
+
+class _PgVectorType(sa.types.UserDefinedType):
+    cache_ok = True
+
+    def __init__(self, dims: int = 1024) -> None:
+        self.dims = dims
+
+    def get_col_spec(self, **kw: object) -> str:
+        return f"vector({self.dims})"
+
+
+class GroupMemory(Base):
+    """One long-term factual memory belonging to a Telegram group chat.
+
+    Stored directly in kmua's main database with native ``chat_id`` indexing,
+    pgvector cosine similarity on PostgreSQL (float16 BLOB + numpy on SQLite),
+    and Ebbinghaus forgetting-curve lifecycle columns.
+    """
+
+    __tablename__ = "group_memories"
+
+    id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=False
+    )
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    embedding: Mapped[bytes | str] = mapped_column(
+        LargeBinary().with_variant(_PgVectorType(1024), "postgresql"),
+        nullable=False,
+    )
+    memory_type: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="short_term",
+        server_default=sa.text("'short_term'"),
+    )
+    importance_score: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.5, server_default=sa.text("0.5")
+    )
+    decay_rate: Mapped[float] = mapped_column(
+        Float, nullable=False, default=10.5, server_default=sa.text("10.5")
+    )
+    access_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    review_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_review_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    should_forget: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.text("false")
+    )
+    extra_meta: Mapped[dict | None] = mapped_column("metadata", JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        sa.Index(
+            "ix_group_memories_chat_active",
+            "chat_id",
+            postgresql_where=sa.text("should_forget IS FALSE"),
+            sqlite_where=sa.text("should_forget = 0"),
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<GroupMemory(id={self.id}, chat_id={self.chat_id}, "
+            f"type={self.memory_type!r})>"
         )

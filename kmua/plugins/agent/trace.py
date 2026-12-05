@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+import orjson
+
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 from pydantic_ai.messages import (
@@ -153,16 +155,14 @@ def _truncate(value: Any, limit: int) -> tuple[Any, bool]:
 
 
 def _json_chars(payload: Any) -> int:
-    """Size of the payload as the JSON column will hold it.
-
-    Non-escaped, because that is what the engine's JSON serializer writes: measuring
-    the escaped form instead would charge a payload of CJK text several times the
-    characters it costs on disk.
-    """
+    """Size of the payload as the JSON column will hold it."""
     try:
-        return len(json.dumps(payload, ensure_ascii=False))
+        return len(orjson.dumps(payload).decode("utf-8"))
     except (TypeError, ValueError):
-        return len(str(payload))
+        try:
+            return len(json.dumps(payload, ensure_ascii=False))
+        except (TypeError, ValueError):
+            return len(str(payload))
 
 
 def _binary_marker(value: dict[str, Any]) -> dict[str, Any]:
@@ -259,16 +259,21 @@ def _common_prefix_len(left: list[dict[str, Any]], right: list[dict[str, Any]]) 
 
 def _digest(doc: dict[str, Any]) -> bytes:
     """Identity of one message, insensitive to the order its keys were built in."""
-    return hashlib.blake2b(
-        json.dumps(doc, sort_keys=True).encode(), digest_size=16
-    ).digest()
+    try:
+        raw = orjson.dumps(doc, option=orjson.OPT_SORT_KEYS)
+    except TypeError:
+        raw = json.dumps(doc, sort_keys=True).encode()
+    return hashlib.blake2b(raw, digest_size=16).digest()
 
 
 def _instruction_dump(value: Any) -> str | None:
     """A comparable form of a request's dumped instructions, None when it has none."""
     if value is None or value == []:
         return None
-    return json.dumps(value, sort_keys=True)
+    try:
+        return orjson.dumps(value, option=orjson.OPT_SORT_KEYS).decode("utf-8")
+    except TypeError:
+        return json.dumps(value, sort_keys=True)
 
 
 def _common_prefix_digests(
@@ -298,6 +303,24 @@ class _Baseline:
 # One entry per conversation, oldest first. An entry is only ever an optimisation:
 # a miss (evicted, restarted, first turn) writes the history whole instead.
 _baselines: OrderedDict[str, _Baseline] = OrderedDict()
+# Sessions known to have at least one stored model_request in DB, avoiding a
+# JOIN query on every turn until daily trace cleanup runs.
+_stored_sessions: OrderedDict[str, None] = OrderedDict()
+
+
+def invalidate_stored_sessions() -> None:
+    """Drop cached stored-session flags after trace retention cleanup."""
+    _stored_sessions.clear()
+
+
+def _mark_session_stored(session_id: str | None) -> None:
+    if not session_id:
+        return
+    if session_id in _stored_sessions:
+        _stored_sessions.move_to_end(session_id)
+    elif len(_stored_sessions) >= _MAX_SESSION_BASELINES * 2:
+        _stored_sessions.popitem(last=False)
+    _stored_sessions[session_id] = None
 
 
 def _remember_baseline(session_id: str, baseline: _Baseline) -> None:
@@ -622,11 +645,15 @@ async def start_trace(
         streaming=streaming,
     )
     if parent is None and session_id is not None and _baselines.get(session_id):
-        # What this process remembers is not proof: the records may have been cleaned
-        # up since. A conversation with nothing on record starts over whole.
-        session._starts_conversation = not await session_has_stored_requests(session_id)
-        if session._starts_conversation:
-            _baselines.pop(session_id, None)
+        if session_id not in _stored_sessions:
+            # What this process remembers is not proof: the records may have been
+            # cleaned up since. Verify once and cache until the next cleanup sweep.
+            has_stored = await session_has_stored_requests(session_id)
+            if has_stored:
+                _mark_session_stored(session_id)
+            else:
+                session._starts_conversation = True
+                _baselines.pop(session_id, None)
     if parent is not None:
         parent.children.append(session)
         session.parent = parent
@@ -940,6 +967,10 @@ async def _write_root(session: TraceSession) -> None:
                 )
             return
         await record_trace([_to_draft(session)])
+        if session.session_id and any(
+            ev.kind == "model_request" for ev in session.events
+        ):
+            _mark_session_stored(session.session_id)
     except Exception as e:
         logger.warning(
             f"agent trace not recorded ({kind}, {runs} run(s)): "

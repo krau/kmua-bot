@@ -5,7 +5,6 @@ from typing import Any
 
 import pyrogram
 import pyrogram.errors
-from aiocache import SimpleMemoryCache
 from pydantic_ai import (
     Agent,
     ModelMessage,
@@ -24,7 +23,6 @@ from kmua.services import link_parse, manyacg
 from . import (
     datatype,
     myfilter,
-    powermem_usage,
     provider,
     quota,
     runner,
@@ -55,21 +53,15 @@ multimodal_model = None
 struct_model = None
 memory_agent: Agent[None, datatype.UserMemoryResult] | None = None
 powermemory = None
-# Becomes True only after AsyncMemory.initialize() succeeds. The powermem
-# tools are gated on this so a failed/slow init degrades gracefully (the
-# tools are simply hidden) instead of producing undefined behaviour.
+# Becomes True only after GroupMemoryService.initialize() succeeds. The group
+# memory tools are gated on this so a failed/slow init degrades gracefully.
 powermemory_ready = False
 
-if app_config.agent_powermem_config is not None:
-    # Imported here instead of at module scope: powermem builds a large pydantic
-    # model tree while importing, and that cost lands on every start even when
-    # group memory is not configured at all.
-    from powermem import AsyncMemory
+from .group_memory import GroupMemoryConfig, GroupMemoryService
 
-    # for group memory, the key is f"group_{chat_id}"
-    # The usage hook rides in the config: powermem's model calls are its own, and the
-    # callback is the only place their token usage can be seen.
-    powermemory = AsyncMemory(powermem_usage.install(app_config.agent_powermem_config))
+_group_memory_cfg = GroupMemoryConfig.from_app_config()
+if _group_memory_cfg is not None:
+    powermemory = GroupMemoryService(_group_memory_cfg)
 
     async def _init_powermem():
         global powermemory_ready
@@ -77,14 +69,14 @@ if app_config.agent_powermem_config is not None:
         try:
             await powermemory.initialize()
             powermemory_ready = True
-            logger.info("powermem initialized successfully")
+            logger.info("group memory initialized successfully (main DB)")
         except Exception as e:
             logger.exception(
-                f"Failed to initialize powermem, group memory tools will be "
+                f"Failed to initialize group memory, group memory tools will be "
                 f"disabled: {e.__class__.__name__} - {e}"
             )
 
-    common.spawn(_init_powermem(), name="powermem-init")
+    common.spawn(_init_powermem(), name="group-memory-init")
 
 
 _bot_user_wake_locks: dict[int, asyncio.Lock] = {}
@@ -220,33 +212,24 @@ _BOT_WAKE_DELAY_MIN_SECONDS = 0.721
 _BOT_WAKE_DELAY_MAX_SECONDS = 12.7
 
 
+_BOT_WAKE_LOCKS_MAX = 512
+
+
 def _get_bot_user_wake_lock(user_id: int) -> asyncio.Lock:
     lock = _bot_user_wake_locks.get(user_id)
     if lock is None:
+        if len(_bot_user_wake_locks) >= _BOT_WAKE_LOCKS_MAX:
+            for uid, existing in list(_bot_user_wake_locks.items()):
+                if not existing.locked():
+                    del _bot_user_wake_locks[uid]
         lock = asyncio.Lock()
         _bot_user_wake_locks[user_id] = lock
     return lock
 
 
 async def _clear_memttlcache_prefix(prefix: str) -> int:
-    """Delete every memttlcache key starting with prefix; returns the count.
-
-    The local SimpleMemoryCache exposes its backing dict; the Redis backend
-    is scanned through its client (keys carry the cache namespace), so both
-    setups are cleared.
-    """
-    cache = common.memttlcache.cache
-    if isinstance(cache, SimpleMemoryCache):
-        keys = [key for key in cache._cache if key.startswith(prefix)]
-        for key in keys:
-            await cache.delete(key)
-        return len(keys)
-    namespace = getattr(cache, "namespace", None)
-    pattern = f"{namespace}:{prefix}" if namespace else prefix
-    keys = [key async for key in cache.client.scan_iter(match=f"{pattern}*")]
-    if keys:
-        await cache.client.delete(*keys)
-    return len(keys)
+    """Delete every memttlcache key starting with prefix; returns the count."""
+    return await common.memttlcache.delete_prefix(prefix)
 
 
 async def _clear_conversation_session(

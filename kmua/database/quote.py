@@ -1,3 +1,4 @@
+import random
 from collections.abc import Sequence
 
 import sqlalchemy
@@ -86,11 +87,22 @@ async def get_chat_random_quote(
     if with_text:
         conditions.append(Quote.text.is_not(None))
 
+    total = (
+        await session.execute(
+            sqlalchemy.select(sqlalchemy.func.count())
+            .select_from(Quote)
+            .where(*conditions)
+        )
+    ).scalar_one()
+    if total <= 0:
+        return None
+
+    offset = random.randrange(total)
     stmt = (
         sqlalchemy.select(Quote)
         .options(sqlalchemy.orm.selectinload(Quote.user))
         .where(*conditions)
-        .order_by(sqlalchemy.func.random())
+        .offset(offset)
         .limit(1)
     )
     result = await session.execute(stmt)
@@ -118,10 +130,8 @@ async def take_quotes_user_can_see(
         Quote.text.is_not(None),
         sqlalchemy.or_(
             Quote.chat_id.in_(
-                sqlalchemy.select(ChatData.id).join(
-                    UserChatAssociation,
-                    (UserChatAssociation.chat_id == ChatData.id)
-                    & (UserChatAssociation.user_id == user_id),
+                sqlalchemy.select(UserChatAssociation.chat_id).where(
+                    UserChatAssociation.user_id == user_id
                 )
             ),
             Quote.user_id == user_id,

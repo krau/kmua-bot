@@ -1,4 +1,6 @@
 import asyncio
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from secrets import randbits
 from threading import Lock
@@ -149,8 +151,32 @@ def is_running(chat_id: int, user_id: int) -> bool:
     return lock is not None and lock.locked()
 
 
+_RECENT_BOT_REPLIES_MAX = 2048
+_recent_bot_replies: OrderedDict[int, float] = OrderedDict()
+
+
 def bot_last_reply_key(chat_id: int) -> str:
     return f"bot_last_reply:{chat_id}"
+
+
+def mark_bot_replied(chat_id: int, ttl: float = 300.0) -> None:
+    """Record in-process that the bot recently replied in `chat_id`."""
+    if chat_id in _recent_bot_replies:
+        _recent_bot_replies.move_to_end(chat_id)
+    elif len(_recent_bot_replies) >= _RECENT_BOT_REPLIES_MAX:
+        _recent_bot_replies.popitem(last=False)
+    _recent_bot_replies[chat_id] = time.monotonic() + ttl
+
+
+def has_recent_bot_reply(chat_id: int) -> bool:
+    """Fast O(1) gate so follow-up skips chats without a recent bot reply."""
+    expires_at = _recent_bot_replies.get(chat_id)
+    if expires_at is None:
+        return False
+    if time.monotonic() >= expires_at:
+        _recent_bot_replies.pop(chat_id, None)
+        return False
+    return True
 
 
 def message_follow_up_lock_key(chat_id: int, message_id: int) -> str:

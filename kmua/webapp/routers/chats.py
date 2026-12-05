@@ -242,11 +242,8 @@ async def update_verify_questions(
 async def list_chat_admins(ctx: ChatAdminCtx) -> list[ChatAdminOut]:
     rows = await database.get_chat_bot_admins(ctx.chat.id)
     promoter_ids = {promoted_by for _, promoted_by in rows if promoted_by}
-    promoters = {}
-    for promoter_id in promoter_ids:
-        promoter = await database.get_user_by_id(promoter_id)
-        if promoter:
-            promoters[promoter_id] = promoter.full_name
+    promoter_rows = await database.get_users_by_ids(promoter_ids)
+    promoters = {uid: u.full_name for uid, u in promoter_rows.items()}
 
     return [
         ChatAdminOut(
