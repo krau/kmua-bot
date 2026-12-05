@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 import pyrogram
 from pyrogram.client import Client
 
+from pydantic_ai.usage import RunUsage
+
 from kmua import common, database, enums
 from kmua.common.memory_store import memttlcache
 from kmua.common.utils import GROUP_CHAT_TYPES
@@ -14,7 +16,6 @@ from kmua.logger import logger
 from kmua.plugins.agent import quota, state
 from kmua.plugins.agent.user_memory import update_user_memory
 
-from . import powermem_usage
 from .agent import memory_agent, powermemory
 from .myfilter import (
     base_filter,
@@ -254,44 +255,43 @@ async def _run_group_memory_update(
         f"Updating group memory for chat {chat_id} with "
         f"{len(batch_messages)} messages in {len(chunks)} chunks"
     )
-    # powermem 自己调模型, 用量只在它的回调里看得到: 整段收集起来, 结束后记到
-    # 群账上, 否则这段开销在任何地方都不显示。
-    with powermem_usage.collect() as memory_calls:
-        try:
-            for index, batch_text in enumerate(chunks, start=1):
-                coro = powermemory.add(
-                    batch_text, infer=True, user_id=f"group_{chat_id}"
-                )
-                if app_config.agent_model_timeout > 0:
-                    result = await asyncio.wait_for(
-                        coro, timeout=app_config.agent_model_timeout
-                    )
-                else:
-                    result = await coro
-                logger.debug(
-                    f"Updated group memory chunk {index}/{len(chunks)} for chat "
-                    f"{chat_id}, powermem result: {result}"
-                )
-        except TimeoutError:
-            logger.warning(f"group memory update timed out for chat {chat_id}")
-            buf = _get_buffer(_group_messages_buf, chat_id)
-            if len(buf) < 100:
-                buf[:] = (batch_messages + buf)[-100:]
-        except Exception as e:
-            logger.exception(
-                f"group memory update failed for chat {chat_id}: "
-                f"{e.__class__.__name__}: {e}"
+    total_usage = RunUsage()
+    try:
+        for index, batch_text in enumerate(chunks, start=1):
+            coro = powermemory.add(
+                batch_text, infer=True, user_id=f"group_{chat_id}"
             )
-            buf = _get_buffer(_group_messages_buf, chat_id)
-            if len(buf) < 100:
-                buf[:] = (batch_messages + buf)[-100:]
-        else:
-            await memttlcache.set(last_update_key, True, ttl=3600)
-        finally:
-            _group_memory_inflight_chats.discard(chat_id)
-    memory_usage = powermem_usage.usage_of(memory_calls)
-    if memory_usage is not None:
-        await quota.settle(subject, memory_usage)
+            if app_config.agent_model_timeout > 0:
+                result = await asyncio.wait_for(
+                    coro, timeout=app_config.agent_model_timeout
+                )
+            else:
+                result = await coro
+            if result.usage is not None:
+                total_usage.incr(result.usage)
+            logger.debug(
+                f"Updated group memory chunk {index}/{len(chunks)} for chat "
+                f"{chat_id}, result: {result.results}"
+            )
+    except TimeoutError:
+        logger.warning(f"group memory update timed out for chat {chat_id}")
+        buf = _get_buffer(_group_messages_buf, chat_id)
+        if len(buf) < 100:
+            buf[:] = (batch_messages + buf)[-100:]
+    except Exception as e:
+        logger.exception(
+            f"group memory update failed for chat {chat_id}: "
+            f"{e.__class__.__name__}: {e}"
+        )
+        buf = _get_buffer(_group_messages_buf, chat_id)
+        if len(buf) < 100:
+            buf[:] = (batch_messages + buf)[-100:]
+    else:
+        await memttlcache.set(last_update_key, True, ttl=3600)
+    finally:
+        _group_memory_inflight_chats.discard(chat_id)
+    if total_usage.requests > 0:
+        await quota.settle(subject, total_usage)
 
 
 @Client.on_message(base_memory_filter, group=_MEMORY_HANDLER_GROUP)

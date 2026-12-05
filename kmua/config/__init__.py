@@ -233,6 +233,18 @@ class _AppConfig(pydantic.BaseModel):
     agent_followup_jev_threshold: float = pydantic.Field(default=0.5, ge=0.0, le=1.0)
     agent_cross_group_memory: bool = False
     agent_group_memory: bool = True
+    # Native group memory configuration (PostgreSQL pgvector or SQLite).
+    # Existing deployments using ``agent_powermem_config_path`` continue to work
+    # seamlessly without changing their JSON config files.
+    agent_group_memory_db_url: str | None = None
+    agent_group_memory_collection: str = "kmua"
+    agent_group_memory_model: str | None = None
+    agent_group_memory_embed_model: str | None = None
+    agent_group_memory_embed_dimensions: int = 1024
+    agent_group_memory_decay_enabled: bool = True
+    agent_group_memory_decay_rate: float = 1.5
+    agent_group_memory_custom_fact_extraction_prompt: str | None = None
+    # Legacy powermem.json path (parsed by the native GroupMemoryService).
     agent_powermem_config_path: str | None = None
     agent_powermem_config: dict[str, Any] | None = None
     agent_powermem_custom_fact_extraction_prompt: str | None = None

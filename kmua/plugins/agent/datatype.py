@@ -11,7 +11,7 @@ from pyrogram.types import Message
 from kmua.common.utils import GROUP_CHAT_TYPES
 
 if TYPE_CHECKING:
-    from powermem import AsyncMemory
+    from .group_memory import GroupMemoryService
 
 
 def _memory_text(value: list[str] | str | None) -> str:
@@ -159,7 +159,7 @@ class ContextDeps:
     chat_id: int
     message: Message
     instructions: str = ""
-    powermemory: "AsyncMemory | None" = None
+    powermemory: "GroupMemoryService | None" = None
     multimodal_model: Any | None = None
     history: list[ModelMessage] = field(default_factory=list)
     tools_called_this_turn: set[str] = field(default_factory=set)

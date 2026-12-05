@@ -338,6 +338,17 @@ async def stop_bot(client: Client = client):
         except Exception as e:
             logger.warning(f"Error closing sticker vector DB: {e}")
 
+    # Close native group memory pool/connection
+    if app_config.agent:
+        try:
+            from kmua.plugins.agent import agent as agent_mod
+
+            if agent_mod.powermemory is not None:
+                await agent_mod.powermemory.close()
+                logger.debug("Group memory store closed")
+        except Exception as e:
+            logger.warning(f"Error closing group memory store: {e}")
+
     # Close pooled HTTP clients
     try:
         from kmua.common.http import close_agent_http_clients

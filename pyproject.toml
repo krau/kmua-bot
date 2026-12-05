@@ -31,7 +31,6 @@ dependencies = [
     "orjson>=3.10.18",
     "pillow>=13.0.0",
     "pilmoji>=2.0.4",
-    "powermem>=1.0.0",
     "pyasn1>=0.6.5,<0.7",
     "pydantic>=2.11.4",
     "pydantic-ai>=2.71.0,<3",
@@ -69,8 +68,6 @@ pilmoji = { git = "https://github.com/jay3332/pilmoji.git" }
 kurigram = { git = "https://github.com/KurimuzonAkuma/kurigram.git" }
 
 # Security overrides: force upgrade of transitive deps with known CVEs.
-# openai is also forced past powermem's <3 cap: pydantic-ai requires 3.x and
-# powermem's OpenAI adapter only uses the stable chat/embeddings endpoints.
 # Remove an entry once its parent package allows the patched version on its own.
 [tool.uv]
 override-dependencies = [

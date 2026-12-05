@@ -23,7 +23,6 @@ from kmua.services import link_parse, manyacg
 from . import (
     datatype,
     myfilter,
-    powermem_usage,
     provider,
     quota,
     runner,
@@ -54,39 +53,34 @@ multimodal_model = None
 struct_model = None
 memory_agent: Agent[None, datatype.UserMemoryResult] | None = None
 powermemory = None
-# Becomes True only after AsyncMemory.initialize() succeeds. The powermem
-# tools are gated on this so a failed/slow init degrades gracefully (the
-# tools are simply hidden) instead of producing undefined behaviour.
+# Becomes True only after GroupMemoryService.initialize() succeeds. The group
+# memory tools are gated on this so a failed/slow init degrades gracefully.
 powermemory_ready = False
 
-if app_config.agent_powermem_config is not None:
-    # Imported here instead of at module scope: powermem builds a large pydantic
-    # model tree while importing, and that cost lands on every start even when
-    # group memory is not configured at all.
-    from powermem import AsyncMemory
+from .group_memory import GroupMemoryConfig, GroupMemoryService
 
-    # for group memory, the key is f"group_{chat_id}"
-    # The usage hook rides in the config: powermem's model calls are its own, and the
-    # callback is the only place their token usage can be seen.
-    powermemory = AsyncMemory(powermem_usage.install(app_config.agent_powermem_config))
+_group_memory_cfg = GroupMemoryConfig.from_app_config()
+if _group_memory_cfg is not None:
+    # For group memory, the partition key is f"group_{chat_id}".
+    powermemory = GroupMemoryService(_group_memory_cfg)
 
     async def _init_powermem():
         global powermemory_ready
         assert powermemory is not None
         try:
             await powermemory.initialize()
-            from .powermem_pg_patch import optimize_powermem_pgvector
-
-            await optimize_powermem_pgvector(powermemory)
             powermemory_ready = True
-            logger.info("powermem initialized successfully")
+            logger.info(
+                f"group memory initialized successfully "
+                f"(backend={_group_memory_cfg.backend})"
+            )
         except Exception as e:
             logger.exception(
-                f"Failed to initialize powermem, group memory tools will be "
+                f"Failed to initialize group memory, group memory tools will be "
                 f"disabled: {e.__class__.__name__} - {e}"
             )
 
-    common.spawn(_init_powermem(), name="powermem-init")
+    common.spawn(_init_powermem(), name="group-memory-init")
 
 
 _bot_user_wake_locks: dict[int, asyncio.Lock] = {}
