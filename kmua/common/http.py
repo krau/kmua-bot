@@ -8,6 +8,7 @@ instead of creating and tearing down a new connection pool on every call.
 from __future__ import annotations
 
 import httpx
+import httpx2
 
 from kmua.config import app_config
 
@@ -16,9 +17,15 @@ _POOL_LIMITS = httpx.Limits(
     max_keepalive_connections=30,
     keepalive_expiry=60.0,
 )
+_HTTPX2_POOL_LIMITS = httpx2.Limits(
+    max_connections=100,
+    max_keepalive_connections=30,
+    keepalive_expiry=60.0,
+)
 
-# Cache: proxy URL (or "" for direct agent client) -> httpx.AsyncClient
+# Cache: proxy URL (or "" for direct agent client) -> httpx.AsyncClient / httpx2.AsyncClient
 _clients: dict[str, httpx.AsyncClient] = {}
+_httpx2_clients: dict[str, httpx2.AsyncClient] = {}
 _shared_client: httpx.AsyncClient | None = None
 _no_redirect_client: httpx.AsyncClient | None = None
 
@@ -85,6 +92,28 @@ def get_agent_direct_http_client() -> httpx.AsyncClient:
     return client
 
 
+def get_agent_httpx2_client(
+    provider_proxy: str | None = None,
+) -> httpx2.AsyncClient:
+    """Return a cached pooled ``httpx2.AsyncClient`` for pydantic-ai OpenAI providers."""
+    proxy = _resolve_proxy(provider_proxy)
+    key = proxy or ""
+    cached = _httpx2_clients.get(key)
+    if cached is not None and not cached.is_closed:
+        return cached
+    try:
+        client = httpx2.AsyncClient(
+            proxy=proxy,
+            timeout=httpx2.Timeout(60.0, connect=10.0),
+            limits=_HTTPX2_POOL_LIMITS,
+            trust_env=True,
+        )
+    except Exception as exc:  # pragma: no cover - invalid proxy URL
+        raise ValueError(f"Invalid proxy URL {proxy!r}: {exc}") from exc
+    _httpx2_clients[key] = client
+    return client
+
+
 def get_shared_http_client() -> httpx.AsyncClient:
     """Return a process-wide pooled ``httpx.AsyncClient`` (follows redirects)."""
     global _shared_client
@@ -114,8 +143,12 @@ def get_no_redirect_http_client() -> httpx.AsyncClient:
 async def close_agent_http_clients() -> None:
     """Close all cached pooled HTTP clients (idempotent)."""
     global _shared_client, _no_redirect_client
-    clients = list(_clients.values())
+    clients: list[httpx.AsyncClient | httpx2.AsyncClient] = [
+        *_clients.values(),
+        *_httpx2_clients.values(),
+    ]
     _clients.clear()
+    _httpx2_clients.clear()
     if _shared_client is not None:
         clients.append(_shared_client)
         _shared_client = None
@@ -133,6 +166,7 @@ __all__ = [
     "close_agent_http_clients",
     "get_agent_direct_http_client",
     "get_agent_http_client",
+    "get_agent_httpx2_client",
     "get_no_redirect_http_client",
     "get_shared_http_client",
 ]

@@ -93,8 +93,10 @@ def _openai_base_url(cfg: ProviderConfig) -> str:
 
 
 def _make_openai_provider(provider_name: str) -> OpenAIProvider:
+    from kmua.common.http import get_agent_httpx2_client
+
     cfg = _get_provider(provider_name)
-    http_client = _get_http_client_for_provider(provider_name)
+    http_client = get_agent_httpx2_client(cfg.proxy)
     return OpenAIProvider(
         base_url=_openai_base_url(cfg), api_key=cfg.key, http_client=http_client
     )
