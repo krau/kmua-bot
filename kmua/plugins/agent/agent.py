@@ -5,7 +5,6 @@ from typing import Any
 
 import pyrogram
 import pyrogram.errors
-from aiocache import SimpleMemoryCache
 from pydantic_ai import (
     Agent,
     ModelMessage,
@@ -76,6 +75,9 @@ if app_config.agent_powermem_config is not None:
         assert powermemory is not None
         try:
             await powermemory.initialize()
+            from .powermem_pg_patch import optimize_powermem_pgvector
+
+            await optimize_powermem_pgvector(powermemory)
             powermemory_ready = True
             logger.info("powermem initialized successfully")
         except Exception as e:
@@ -220,33 +222,24 @@ _BOT_WAKE_DELAY_MIN_SECONDS = 0.721
 _BOT_WAKE_DELAY_MAX_SECONDS = 12.7
 
 
+_BOT_WAKE_LOCKS_MAX = 512
+
+
 def _get_bot_user_wake_lock(user_id: int) -> asyncio.Lock:
     lock = _bot_user_wake_locks.get(user_id)
     if lock is None:
+        if len(_bot_user_wake_locks) >= _BOT_WAKE_LOCKS_MAX:
+            for uid, existing in list(_bot_user_wake_locks.items()):
+                if not existing.locked():
+                    del _bot_user_wake_locks[uid]
         lock = asyncio.Lock()
         _bot_user_wake_locks[user_id] = lock
     return lock
 
 
 async def _clear_memttlcache_prefix(prefix: str) -> int:
-    """Delete every memttlcache key starting with prefix; returns the count.
-
-    The local SimpleMemoryCache exposes its backing dict; the Redis backend
-    is scanned through its client (keys carry the cache namespace), so both
-    setups are cleared.
-    """
-    cache = common.memttlcache.cache
-    if isinstance(cache, SimpleMemoryCache):
-        keys = [key for key in cache._cache if key.startswith(prefix)]
-        for key in keys:
-            await cache.delete(key)
-        return len(keys)
-    namespace = getattr(cache, "namespace", None)
-    pattern = f"{namespace}:{prefix}" if namespace else prefix
-    keys = [key async for key in cache.client.scan_iter(match=f"{pattern}*")]
-    if keys:
-        await cache.client.delete(*keys)
-    return len(keys)
+    """Delete every memttlcache key starting with prefix; returns the count."""
+    return await common.memttlcache.delete_prefix(prefix)
 
 
 async def _clear_conversation_session(
