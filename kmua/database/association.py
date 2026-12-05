@@ -283,27 +283,32 @@ async def get_chat_waifu_graph_snapshot(
         participant_ids.add(wid)
         assoc_waifu[uid] = wid
 
-    users = list(
-        (
-            await session.execute(
-                sqlalchemy.select(UserData).where(UserData.id.in_(participant_ids))
+    users: list[UserData] = []
+    participant_id_list = list(participant_ids)
+    for start in range(0, len(participant_id_list), 500):
+        chunk = participant_id_list[start : start + 500]
+        users.extend(
+            (
+                await session.execute(
+                    sqlalchemy.select(UserData).where(UserData.id.in_(chunk))
+                )
             )
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all()
-    )
     users_by_id = {u.id: u for u in users}
 
     # Include married waifus if any participant is married to someone outside assoc_rows.
-    extra_married_ids = {
+    extra_married_ids = [
         u.married_waifu_id
         for u in users
         if u.married_waifu_id is not None and u.married_waifu_id not in users_by_id
-    }
-    if extra_married_ids:
+    ]
+    for start in range(0, len(extra_married_ids), 500):
+        chunk = extra_married_ids[start : start + 500]
         extra_users = (
             await session.execute(
-                sqlalchemy.select(UserData).where(UserData.id.in_(extra_married_ids))
+                sqlalchemy.select(UserData).where(UserData.id.in_(chunk))
             )
         ).scalars().all()
         for u in extra_users:

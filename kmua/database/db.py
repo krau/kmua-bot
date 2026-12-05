@@ -346,18 +346,56 @@ async def manage_quote_text_index() -> None:
                 logger.debug("pg_trgm index already exists for quotes.text")
 
 
+async def _ensure_pgvector_available(conn: sqlalchemy.ext.asyncio.AsyncConnection) -> bool:
+    """Return True if PostgreSQL ``vector`` extension is installed or creatable.
+
+    Deployments with group memory disabled should not fail startup just because
+    the PostgreSQL server lacks ``pgvector`` or the DB role cannot create extensions.
+    """
+    installed = await conn.scalar(
+        sqlalchemy.text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
+    )
+    if installed:
+        return True
+    try:
+        async with conn.begin_nested():
+            await conn.execute(sqlalchemy.text("CREATE EXTENSION IF NOT EXISTS vector"))
+        return True
+    except Exception as e:
+        if app_config.agent and app_config.agent_group_memory:
+            logger.warning(
+                f"pgvector extension is unavailable ({e.__class__.__name__}: {e}); "
+                "install pgvector or disable agent_group_memory"
+            )
+        else:
+            logger.debug(
+                f"pgvector extension not installed ({e.__class__.__name__}), "
+                "skipping group_memories table creation"
+            )
+        return False
+
+
 async def init_db() -> None:
     logger.info(i18n.t("log.db_initing", locale=app_config.lang))
     async with engine.begin() as conn:
+        pgvector_ok = True
         if runtime_config.db_is_postgres:
-            await conn.execute(sqlalchemy.text("CREATE EXTENSION IF NOT EXISTS vector"))
-        await conn.run_sync(Base.metadata.create_all)
-        if runtime_config.db_is_postgres:
-            await conn.execute(
-                sqlalchemy.text(
-                    "CREATE INDEX IF NOT EXISTS ix_group_memories_embedding_hnsw "
-                    "ON group_memories USING hnsw (embedding vector_cosine_ops)"
+            pgvector_ok = await _ensure_pgvector_available(conn)
+        if pgvector_ok:
+            await conn.run_sync(Base.metadata.create_all)
+            if runtime_config.db_is_postgres:
+                await conn.execute(
+                    sqlalchemy.text(
+                        "CREATE INDEX IF NOT EXISTS ix_group_memories_embedding_hnsw "
+                        "ON group_memories USING hnsw (embedding vector_cosine_ops)"
+                    )
                 )
+        else:
+            tables = [
+                t for t in Base.metadata.sorted_tables if t.name != "group_memories"
+            ]
+            await conn.run_sync(
+                lambda sync_conn: Base.metadata.create_all(sync_conn, tables=tables)
             )
 
     from .affection import init_affection_histogram
