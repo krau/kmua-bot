@@ -166,19 +166,22 @@ async def _insert_run(
     session.add(run)
     await session.flush()
 
-    for event in draft.events:
-        session.add(
-            AgentRunEvent(
-                run_id=run.id,
-                seq=event.seq,
-                kind=event.kind,
-                name=event.name,
-                status=event.status,
-                duration_ms=event.duration_ms,
-                payload=event.payload,
-                payload_chars=event.payload_chars,
-                truncated=event.truncated,
-            )
+    if draft.events:
+        session.add_all(
+            [
+                AgentRunEvent(
+                    run_id=run.id,
+                    seq=event.seq,
+                    kind=event.kind,
+                    name=event.name,
+                    status=event.status,
+                    duration_ms=event.duration_ms,
+                    payload=event.payload,
+                    payload_chars=event.payload_chars,
+                    truncated=event.truncated,
+                )
+                for event in draft.events
+            ]
         )
 
     for child in draft.children:

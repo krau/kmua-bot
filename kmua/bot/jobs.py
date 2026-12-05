@@ -70,6 +70,10 @@ async def _cleanup_agent_traces() -> None:
         cutoff = datetime.now(UTC) - timedelta(days=retention)
         removed = await database.delete_runs_before(cutoff)
         if removed:
+            if app_config.agent:
+                from kmua.plugins.agent import trace
+
+                trace.invalidate_stored_sessions()
             logger.info(f"cleaned agent run traces: {removed} run(s)")
     except Exception as e:
         logger.warning(f"agent trace cleanup failed: {e.__class__.__name__} - {e}")
@@ -100,11 +104,13 @@ async def change_bot_avatar():
         picture = artwork.pictures[random.randint(0, len(artwork.pictures) - 1)]
 
         # 下载图片
-        async with httpx.AsyncClient(timeout=30) as http_client:
-            fileresp = await http_client.get(
-                f"{app_config.manyacg_api_url}/picture/file/{picture.id}",
-            )
-            fileresp.raise_for_status()
+        from kmua.common.http import get_shared_http_client
+
+        fileresp = await get_shared_http_client().get(
+            f"{app_config.manyacg_api_url}/picture/file/{picture.id}",
+            timeout=30,
+        )
+        fileresp.raise_for_status()
 
         # 裁切为头像
         avatar = await aniobjcut.aniobjcut_client.cut_avatar(fileresp.content)
@@ -217,25 +223,23 @@ async def rss_push():
 
         chat_ids = await database.get_feed_target_chats(feed.id)
         lang_by_chat: dict[int, str] = {}
-        for chat_id in chat_ids:
-            if chat_id not in lang_by_chat:
-                lang_by_chat[chat_id] = await _chat_lang(chat_id)
-
-        # Per-chat agent switches: summary digests are generated once per
-        # language (a feed usually fans out to several chats), broadcasts once
-        # per broadcast-enabled group chat.
+        # Per-chat agent switches: resolve chat_config once per chat (reusing it
+        # for both language and agent flags instead of double-querying).
         chat_configs: dict[int, ChatConfig] = {}
         summary_langs: set[str] = set()
         broadcast_chats: list[tuple[int, str]] = []
         for chat_id in chat_ids:
             try:
-                chat_configs[chat_id] = await database.get_chat_config(chat_id)
+                cfg = await database.get_chat_config(chat_id)
+                chat_configs[chat_id] = cfg
+                lang_by_chat[chat_id] = cfg.lang
             except ValueError:
+                lang_by_chat[chat_id] = await _chat_lang_fallback(chat_id)
                 continue  # chat row missing; _deliver_entry decides cleanup
-            if chat_configs[chat_id].rss_agent_summary:
-                summary_langs.add(lang_by_chat[chat_id])
-            if chat_configs[chat_id].rss_agent_broadcast:
-                broadcast_chats.append((chat_id, lang_by_chat[chat_id]))
+            if cfg.rss_agent_summary:
+                summary_langs.add(cfg.lang)
+            if cfg.rss_agent_broadcast:
+                broadcast_chats.append((chat_id, cfg.lang))
 
         digest_by_lang: dict[str, dict[str, str]] = {}
         broadcast_by_lang: dict[str, str | None] = {}
@@ -312,31 +316,32 @@ async def rss_push():
                 if text is not None:
                     await _try_broadcast(chat_id, text)
 
-    logger.info(
-        f"rss: {len(feeds)} active feed(s), fetched {fetched}, "
-        f"pushed {pushed} message(s)"
-    )
+    if fetched or pushed:
+        logger.info(
+            f"rss: {len(feeds)} active feed(s), fetched {fetched}, "
+            f"pushed {pushed} message(s)"
+        )
+    else:
+        logger.debug(f"rss: {len(feeds)} active feed(s), none due")
 
 
-async def _chat_lang(chat_id: int) -> str:
-    """Resolve the delivery language for one chat.
-
-    Groups and channels store it in their chat config. A private chat is a user,
-    not a chat, so it has no chat_data row - fall back to the user config, and to
-    the bot-wide language when even that is unavailable. A missing row must never
-    abort the poll or drop the subscription: `_deliver_entry` decides whether the
-    chat is reachable, and permanent delivery failures are the only cleanup path.
-    """
-    try:
-        return (await database.get_chat_config(chat_id)).lang
-    except ValueError:
-        pass
+async def _chat_lang_fallback(chat_id: int) -> str:
+    """Resolve delivery language when chat_data row is missing (e.g. private chat)."""
     if chat_id < 0:
         return app_config.lang
     try:
         return (await database.get_user_config(chat_id)).lang
     except Exception:
         return app_config.lang
+
+
+async def _chat_lang(chat_id: int) -> str:
+    """Resolve the delivery language for one chat."""
+    try:
+        return (await database.get_chat_config(chat_id)).lang
+    except ValueError:
+        pass
+    return await _chat_lang_fallback(chat_id)
 
 
 async def _deliver_entry(chat_id: int, text: str, media_urls: list[str]) -> bool:

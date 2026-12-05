@@ -1,3 +1,4 @@
+import asyncio
 import mimetypes
 import re
 from dataclasses import dataclass
@@ -107,17 +108,12 @@ async def _fetch_http(url: str) -> WebFetchResult:
     media_type = downloaded.media_type
     guessed, _ = mimetypes.guess_type(urlparse(url).path)
     guessed_is_binary = bool(guessed and not _is_text_media_type(guessed))
-    is_binary = bool(
-        (
-            media_type
-            and (
-                not _is_text_media_type(media_type)
-                or not _looks_like_text(downloaded.data)
-            )
-        )
-        or guessed_is_binary
-        or (media_type is None and not _looks_like_text(downloaded.data))
+    is_text = (
+        False
+        if guessed_is_binary or (media_type and not _is_text_media_type(media_type))
+        else await asyncio.to_thread(_looks_like_text, downloaded.data)
     )
+    is_binary = not is_text
     if is_binary:
         return WebFetchResult(
             success=True,
@@ -125,7 +121,7 @@ async def _fetch_http(url: str) -> WebFetchResult:
             binary=downloaded.data,
             media_type=media_type or "application/octet-stream",
         )
-    text = _response_text(downloaded.data)
+    text = await asyncio.to_thread(_response_text, downloaded.data)
     if not text.strip():
         return WebFetchResult(
             success=False,
@@ -136,7 +132,7 @@ async def _fetch_http(url: str) -> WebFetchResult:
 
 
 async def _fetch_crawl_api(url: str) -> WebFetchResult:
-    if not is_safe_web_url(url):
+    if not await asyncio.to_thread(is_safe_web_url, url):
         return WebFetchResult(
             success=False, url=url, error="URL is not a public internet address"
         )
@@ -456,7 +452,7 @@ async def fetch_web_page(
     """
     if not url.startswith(("http://", "https://")):
         raise ModelRetry("URL must start with http:// or https://")
-    if not is_safe_web_url(url):
+    if not await asyncio.to_thread(is_safe_web_url, url):
         raise ModelRetry("URL is not a public internet address")
 
     if _is_telegram_url(url):
