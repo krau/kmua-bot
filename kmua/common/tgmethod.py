@@ -1,5 +1,6 @@
 import datetime
 import html
+from collections import OrderedDict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -16,6 +17,9 @@ from kmua.logger import logger
 from .memory_store import memttlcache
 from .rich_message import message_plain_text
 
+_MAX_TRACKED_CHATS = 4096
+_chat_cached_msg_ids: OrderedDict[int, deque[int]] = OrderedDict()
+
 
 def chat_message_cache_key(chat_id: int, message_id: int) -> str:
     """Generate a cache key for a chat message."""
@@ -28,7 +32,11 @@ def chat_message_object_cache_key(chat_id: int, message_id: int) -> str:
 
 
 async def cache_message_object(message: pyrogram.types.Message) -> None:
-    """Cache a full, non-deleted message object for later retrieval."""
+    """Cache a full, non-deleted message object for later retrieval.
+
+    Enforces `app_config.cache_message_object_per_chat_limit` per chat so busy
+    groups cannot retain tens of thousands of full Pyrogram Message graphs.
+    """
     if getattr(message, "empty", False):
         return
     if not message.chat or not message.chat.id:
@@ -39,6 +47,28 @@ async def cache_message_object(message: pyrogram.types.Message) -> None:
     cache_key = chat_message_object_cache_key(chat_id, message_id)
     ttl = app_config.cachettl_message_object
     await memttlcache.set(cache_key, message, ttl=ttl)
+
+    limit = app_config.cache_message_object_per_chat_limit
+    if limit > 0:
+        ring = _chat_cached_msg_ids.get(chat_id)
+        if ring is None:
+            if len(_chat_cached_msg_ids) >= _MAX_TRACKED_CHATS:
+                evict_chat_id, evict_ring = _chat_cached_msg_ids.popitem(last=False)
+                for old_id in evict_ring:
+                    await memttlcache.delete(
+                        chat_message_object_cache_key(evict_chat_id, old_id)
+                    )
+            ring = deque()
+            _chat_cached_msg_ids[chat_id] = ring
+        else:
+            _chat_cached_msg_ids.move_to_end(chat_id)
+        ring.append(message_id)
+        while len(ring) > limit:
+            evicted_id = ring.popleft()
+            if evicted_id != message_id:
+                await memttlcache.delete(
+                    chat_message_object_cache_key(chat_id, evicted_id)
+                )
 
 
 async def invalidate_cached_message_objects(
@@ -69,12 +99,13 @@ async def get_cached_messages_objects(
     cached_messages: dict[int, pyrogram.types.Message] = {}
     to_fetch_ids: list[int] = []
 
-    for msg_id in message_ids:
-        if msg_id in cached_messages:
-            continue
-        cached = await get_cached_message_object(chat_id, msg_id)
+    unique_ids = list(dict.fromkeys(message_ids))
+    keys = [chat_message_object_cache_key(chat_id, msg_id) for msg_id in unique_ids]
+    cached_values = await memttlcache.get_many(keys)
+
+    for msg_id, key, cached in zip(unique_ids, keys, cached_values):
         if cached is not None and getattr(cached, "empty", False):
-            await memttlcache.delete(chat_message_object_cache_key(chat_id, msg_id))
+            await memttlcache.delete(key)
             cached = None
         if cached is not None:
             cached_messages[msg_id] = cached
@@ -124,8 +155,10 @@ async def get_messages_with_cache(
     logger.debug(f"Fetching {len(message_ids)} messages for {chat_id}")
     to_fetch_ids = []
     cached_messages: dict[int, HistoryMessage] = {}
-    for i in message_ids:
-        cached_msg = await memttlcache.get(chat_message_cache_key(chat_id, i), None)
+    unique_ids = list(dict.fromkeys(message_ids))
+    keys = [chat_message_cache_key(chat_id, i) for i in unique_ids]
+    cached_values = await memttlcache.get_many(keys)
+    for i, cached_msg in zip(unique_ids, cached_values):
         if cached_msg is not None:
             cached_messages[i] = cached_msg
         else:
@@ -143,14 +176,14 @@ async def get_messages_with_cache(
         if isinstance(fetched, pyrogram.types.Message):
             fetched = [fetched]
         fetched_messages.extend(fetched or [])
-    history_messages: list[HistoryMessage] = []
+    new_history_messages: list[HistoryMessage] = []
     for msg in fetched_messages:
         if not (msg.sender_chat or msg.from_user):
             continue
         text = message_plain_text(msg)
         if not text:
             continue
-        history_messages.append(
+        new_history_messages.append(
             HistoryMessage(
                 message_id=msg.id,
                 chat_id=msg.chat.id if msg.chat and msg.chat.id else 0,
@@ -165,13 +198,16 @@ async def get_messages_with_cache(
                 time=msg.date,
             )
         )
-    history_messages.extend(cached_messages.values())
-    for msg in history_messages:
+    for msg in new_history_messages:
         await memttlcache.set(
             chat_message_cache_key(chat_id, msg.message_id),
             msg,
             ttl=app_config.cachettl_history_message,
         )
+    history_messages: list[HistoryMessage] = [
+        *new_history_messages,
+        *cached_messages.values(),
+    ]
     history_messages.sort(key=lambda x: 0 if x.time is None else x.time.timestamp())
     return history_messages
 
