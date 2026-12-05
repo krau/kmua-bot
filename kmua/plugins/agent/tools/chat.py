@@ -29,9 +29,9 @@ async def search_group_memory(
     if not ctx.deps.powermemory:
         return []
     results = await ctx.deps.powermemory.search(
-        query, user_id=f"group_{ctx.deps.chat_id}", limit=10
+        query, chat_id=ctx.deps.chat_id, limit=10
     )
-    return [res.get("memory", "") for res in results.get("results", [])]
+    return [res.get("memory", "") for res in results]
 
 
 async def update_group_memory(
@@ -60,7 +60,7 @@ async def update_group_memory(
         result = await ctx.deps.powermemory.add(
             content,
             infer=True,
-            user_id=f"group_{ctx.deps.chat_id}",
+            chat_id=ctx.deps.chat_id,
             prompt="You are a helpful assistant that stores useful information about the group based on the following content. "
             "Extract any notable facts, relationships, preferences, or significant details that would be worth remembering about the group and its members.",
         )

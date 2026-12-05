@@ -61,7 +61,6 @@ from .group_memory import GroupMemoryConfig, GroupMemoryService
 
 _group_memory_cfg = GroupMemoryConfig.from_app_config()
 if _group_memory_cfg is not None:
-    # For group memory, the partition key is f"group_{chat_id}".
     powermemory = GroupMemoryService(_group_memory_cfg)
 
     async def _init_powermem():
@@ -70,10 +69,7 @@ if _group_memory_cfg is not None:
         try:
             await powermemory.initialize()
             powermemory_ready = True
-            logger.info(
-                f"group memory initialized successfully "
-                f"(backend={_group_memory_cfg.backend})"
-            )
+            logger.info("group memory initialized successfully (main DB)")
         except Exception as e:
             logger.exception(
                 f"Failed to initialize group memory, group memory tools will be "

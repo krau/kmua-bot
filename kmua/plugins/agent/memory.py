@@ -258,9 +258,7 @@ async def _run_group_memory_update(
     total_usage = RunUsage()
     try:
         for index, batch_text in enumerate(chunks, start=1):
-            coro = powermemory.add(
-                batch_text, infer=True, user_id=f"group_{chat_id}"
-            )
+            coro = powermemory.add(batch_text, infer=True, chat_id=chat_id)
             if app_config.agent_model_timeout > 0:
                 result = await asyncio.wait_for(
                     coro, timeout=app_config.agent_model_timeout

@@ -233,21 +233,19 @@ class _AppConfig(pydantic.BaseModel):
     agent_followup_jev_threshold: float = pydantic.Field(default=0.5, ge=0.0, le=1.0)
     agent_cross_group_memory: bool = False
     agent_group_memory: bool = True
-    # Native group memory configuration (PostgreSQL pgvector or SQLite).
-    # Existing deployments using ``agent_powermem_config_path`` continue to work
-    # seamlessly without changing their JSON config files.
-    agent_group_memory_db_url: str | None = None
-    agent_group_memory_collection: str = "kmua"
+    # Group long-term memory settings (stored in kmua's main DB `group_memories` table).
+    # Models reuse `agent_providers` ("provider/model" spec) and fall back to
+    # `agent_model_small` / `agent_model` and `agent_sticker_embed_model`.
     agent_group_memory_model: str | None = None
     agent_group_memory_embed_model: str | None = None
     agent_group_memory_embed_dimensions: int = 1024
     agent_group_memory_decay_enabled: bool = True
     agent_group_memory_decay_rate: float = 1.5
+    agent_group_memory_decay_weight: float = pydantic.Field(
+        default=0.25, ge=0.0, le=1.0
+    )
+    agent_group_memory_reinforcement_factor: float = 0.3
     agent_group_memory_custom_fact_extraction_prompt: str | None = None
-    # Legacy powermem.json path (parsed by the native GroupMemoryService).
-    agent_powermem_config_path: str | None = None
-    agent_powermem_config: dict[str, Any] | None = None
-    agent_powermem_custom_fact_extraction_prompt: str | None = None
     # Named providers: keys are provider names, values are {url, api_key}.
     # The "default" provider is used when a model spec has no explicit provider prefix.
     # Example:
@@ -728,21 +726,6 @@ app_config = _get_typed_config(_AppConfig)
 _legacy_health_keys_used = _apply_legacy_health_aliases(app_config)
 _legacy_quota_keys_used = _apply_legacy_quota_aliases(app_config)
 
-if app_config.agent and app_config.agent_powermem_config_path:
-    try:
-        with open(app_config.agent_powermem_config_path, encoding="utf-8") as f:
-            app_config.agent_powermem_config = json.load(f)
-        if app_config.agent_powermem_config is None:
-            raise ValueError("Loaded powermem_config is None")
-        if app_config.agent_powermem_custom_fact_extraction_prompt is not None:
-            app_config.agent_powermem_config["custom_fact_extraction_prompt"] = (
-                app_config.agent_powermem_custom_fact_extraction_prompt
-            )
-    except Exception as e:
-        raise RuntimeError(
-            f"Failed to load powermem config from {app_config.agent_powermem_config_path}: {e}"
-        ) from e
-
 
 def _get_runtime_config() -> _InternalConfig:
     cfg = _InternalConfig()
@@ -787,19 +770,6 @@ def reload_config() -> tuple[bool, str, list[str]]:
         for field in critical_fields:
             if getattr(new_config, field) != getattr(app_config, field):
                 return False, f"Cannot reload: {field} changed (requires restart)", []
-
-        # Reload powermem config if path is set
-        if new_config.agent and new_config.agent_powermem_config_path:
-            with open(new_config.agent_powermem_config_path, encoding="utf-8") as f:
-                new_config.agent_powermem_config = json.load(f)
-            if new_config.agent_powermem_config is None:
-                return False, "Loaded powermem_config is None", []
-            if new_config.agent_powermem_custom_fact_extraction_prompt is not None:
-                new_config.agent_powermem_config["custom_fact_extraction_prompt"] = (
-                    new_config.agent_powermem_custom_fact_extraction_prompt
-                )
-        elif not new_config.agent:
-            new_config.agent_powermem_config = None
 
         # Diff and update app_config in-place to preserve references
         changed: list[str] = []
