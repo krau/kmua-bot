@@ -110,21 +110,58 @@ async def _send_tweet_media(
     downloaded = await asyncio.gather(
         *(_fetch_one(idx, media) for idx, media in enumerate(media_slice))
     )
-    for media, data in zip(media_slice, downloaded):
-        if data is None:
-            continue
-        upload = data if isinstance(data, str) else io.BytesIO(data)
+    ready: list[tuple[twitter_service.TweetMedia, str | bytes]] = [
+        (media, data) for media, data in zip(media_slice, downloaded) if data is not None
+    ]
+    if not ready:
+        await message.reply_text(
+            twitter_service.build_tweet_text(tweet, lang),
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+            link_preview_options=pyrogram.types.LinkPreviewOptions(is_disabled=True),
+        )
+        return
+
+    # A lone Twitter GIF (silent MP4) renders best as a native looping Telegram
+    # animation; Telegram media groups do not accept InputMediaAnimation, so
+    # GIFs mixed with other media are sent as silent InputMediaVideo items.
+    if len(ready) == 1 and ready[0][0].kind == "gif":
+        media, data = ready[0]
+        upload = _prepare_upload(data, "animation.mp4")
+        await client.send_animation(
+            chat.id,
+            animation=upload,
+            caption=caption,
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+            width=media.width or 0,
+            height=media.height or 0,
+            duration=media.duration or 0,
+            file_name="animation.mp4" if not isinstance(upload, str) else None,
+            reply_parameters=pyrogram.types.ReplyParameters(message_id=message.id),
+            show_caption_above_media=True,
+        )
+        return
+
+    for media, data in ready:
         item_caption = caption if not inputs else ""
-        if media.kind == "video":
+        if media.kind in ("video", "gif"):
+            is_gif = media.kind == "gif"
+            fname = "gif.mp4" if is_gif else "video.mp4"
+            upload = _prepare_upload(data, fname)
             inputs.append(
                 pyrogram.types.InputMediaVideo(
                     media=upload,
                     caption=item_caption,
                     parse_mode=pyrogram.enums.ParseMode.HTML,
+                    width=media.width or 0,
+                    height=media.height or 0,
+                    duration=media.duration or 0,
+                    file_name=fname if not isinstance(upload, str) else None,
                     supports_streaming=True,
+                    no_sound=True if is_gif else None,
                 )
             )
         else:
+            upload = _prepare_upload(data, "photo.jpg")
             inputs.append(
                 pyrogram.types.InputMediaPhoto(
                     media=upload,
@@ -132,19 +169,20 @@ async def _send_tweet_media(
                     parse_mode=pyrogram.enums.ParseMode.HTML,
                 )
             )
-    if not inputs:
-        await message.reply_text(
-            twitter_service.build_tweet_text(tweet, lang),
-            parse_mode=pyrogram.enums.ParseMode.HTML,
-            link_preview_options=pyrogram.types.LinkPreviewOptions(is_disabled=True),
-        )
-        return
     await client.send_media_group(
         chat.id,
         inputs,
         reply_parameters=pyrogram.types.ReplyParameters(message_id=message.id),
         show_caption_above_media=True,
     )
+
+
+def _prepare_upload(data: str | bytes, filename: str) -> str | io.BytesIO:
+    if isinstance(data, str):
+        return data
+    buf = io.BytesIO(data)
+    buf.name = filename
+    return buf
 
 
 async def _download_media(

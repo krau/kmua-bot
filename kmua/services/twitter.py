@@ -35,6 +35,18 @@ _MAX_MEDIA = 10
 class TweetMedia:
     url: str
     kind: str  # "photo" | "video" | "gif"
+    width: int | None = None
+    height: int | None = None
+    duration: int | None = None
+    thumbnail_url: str | None = None
+
+
+def _opt_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    return None
 
 
 @dataclass(slots=True)
@@ -80,6 +92,8 @@ def parse_tweet_response(data: dict[str, Any], tweet_url: str) -> TweetData | No
                 continue
             url = item.get("url")
             kind = item.get("type")
+            if kind == "animated_gif":
+                kind = "gif"
             if (
                 isinstance(url, str)
                 and url.startswith("http")
@@ -90,7 +104,21 @@ def parse_tweet_response(data: dict[str, Any], tweet_url: str) -> TweetData | No
                     "gif",
                 )
             ):
-                media_items.append(TweetMedia(url=url, kind=kind))
+                thumb = item.get("thumbnail_url")
+                media_items.append(
+                    TweetMedia(
+                        url=url,
+                        kind=kind,
+                        width=_opt_int(item.get("width")),
+                        height=_opt_int(item.get("height")),
+                        duration=_opt_int(item.get("duration")),
+                        thumbnail_url=(
+                            thumb
+                            if isinstance(thumb, str) and thumb.startswith("http")
+                            else None
+                        ),
+                    )
+                )
     quote = status.get("quote")
     quote_text = None
     if isinstance(quote, dict):
