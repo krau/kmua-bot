@@ -1,5 +1,6 @@
 import asyncio
 import io
+from functools import lru_cache
 
 import pyrogram
 from PIL import Image, ImageFont
@@ -7,6 +8,17 @@ from pilmoji import Pilmoji
 from pyrogram.client import Client
 
 from kmua import common, consts
+
+
+@lru_cache(maxsize=4)
+def _get_quote_font(size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(consts.QUOTE_FONT_PATH, size)
+
+
+@lru_cache(maxsize=1)
+def _get_quote_base_img() -> Image.Image:
+    with Image.open(consts.QUOTE_BASE_IMG_PATH) as img:
+        return img.convert("RGBA")
 
 
 async def send_quote(
@@ -51,9 +63,9 @@ def _gen_quote_img(avatar: bytes, text: str, name: str) -> bytes:
     font_size = 42
     name_font_size = 24
 
-    font = ImageFont.truetype(consts.QUOTE_FONT_PATH, font_size)
-    name_font = ImageFont.truetype(consts.QUOTE_FONT_PATH, name_font_size)
-    base_img = Image.open(consts.QUOTE_BASE_IMG_PATH)
+    font = _get_quote_font(font_size)
+    name_font = _get_quote_font(name_font_size)
+    base_img = _get_quote_base_img()
     avatar_img = Image.open(io.BytesIO(avatar))
 
     img = Image.new("RGBA", (img_width, img_height), (255, 255, 255, 0))
@@ -66,6 +78,12 @@ def _gen_quote_img(avatar: bytes, text: str, name: str) -> bytes:
     text_x = 540 + int((560 - new_text_width) / 2)
     text_y = int((img_height - new_text_height) / 2)
 
+    left, top, right, bottom = name_font.getbbox(name)
+    name_width = right - left
+    name_height = bottom - top
+    name_x = 600 + int((560 - name_width) / 2)
+    name_y = int(img_height - name_height - 20)
+
     with Pilmoji(img) as pilmoji:
         for i, v in enumerate(text_list):
             pilmoji.text(
@@ -74,14 +92,6 @@ def _gen_quote_img(avatar: bytes, text: str, name: str) -> bytes:
                 font=font,
                 align="center",
             )
-
-    left, top, right, bottom = name_font.getbbox(name)
-    name_width = right - left
-    name_height = bottom - top
-    name_x = 600 + int((560 - name_width) / 2)
-    name_y = int(img_height - name_height - 20)
-
-    with Pilmoji(img) as pilmoji:
         pilmoji.text(
             (name_x, name_y),
             text=f"{name}",

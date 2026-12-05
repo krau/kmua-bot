@@ -2,11 +2,13 @@ import asyncio
 import datetime
 import shutil
 import weakref
+from collections import OrderedDict
 from io import BytesIO
 from pathlib import Path
 
 import aiofiles
 import aiofiles.os
+import pyrogram.errors
 
 from kmua import consts, database, enums
 from kmua.bot import client
@@ -34,7 +36,28 @@ def _get_avatar_path(user_id: int, big: bool = True) -> Path:
 _avatar_refresh_semaphore = asyncio.Semaphore(
     max(1, app_config.avatar_refresh_concurrency)
 )
-_avatar_refresh_failed_at: dict[int, float] = {}
+_AVATAR_BACKOFF_MAX = 10_000
+_PERMANENT_PEER_BACKOFF_SECONDS = 6 * 3600.0
+_NO_PHOTO_BACKOFF_SECONDS = 3600.0
+# Maps chat_id -> monotonic deadline until which refresh attempts are skipped.
+_avatar_refresh_backoff_until: OrderedDict[int, float] = OrderedDict()
+_default_avatar_cache: dict[bool, bytes] = {}
+
+_PERMANENT_PEER_ERRORS = (
+    pyrogram.errors.PeerIdInvalid,
+    pyrogram.errors.ChannelInvalid,
+    pyrogram.errors.UserIdInvalid,
+    pyrogram.errors.UsernameInvalid,
+    pyrogram.errors.UserDeactivated,
+)
+
+
+def _set_avatar_backoff(chat_id: int, until: float) -> None:
+    if chat_id in _avatar_refresh_backoff_until:
+        _avatar_refresh_backoff_until.move_to_end(chat_id)
+    elif len(_avatar_refresh_backoff_until) >= _AVATAR_BACKOFF_MAX:
+        _avatar_refresh_backoff_until.popitem(last=False)
+    _avatar_refresh_backoff_until[chat_id] = until
 
 
 async def _get_avatar_bytes(
@@ -55,18 +78,16 @@ async def _get_avatar_bytes(
         async with aiofiles.open(avatar_path, "rb") as avatar_file:
             return (await avatar_file.read(), False)
     loop = asyncio.get_running_loop()
-    if (
-        not ignore_backoff
-        and loop.time() - _avatar_refresh_failed_at.get(chat_id, 0.0)
-        < app_config.avatar_refresh_retry_after
-    ):
-        # A recent refresh attempt failed; don't hammer the session again.
+    now = loop.time()
+    if not ignore_backoff and now < _avatar_refresh_backoff_until.get(chat_id, 0.0):
+        # A recent refresh attempt failed (or peer has no avatar); skip API call.
         return None, False
     try:
         async with _avatar_refresh_semaphore:
             async with asyncio.timeout(app_config.avatar_refresh_timeout):
                 chat_full = await client.get_chat(chat_id, True)
                 if not chat_full.photo:
+                    _set_avatar_backoff(chat_id, loop.time() + _NO_PHOTO_BACKOFF_SECONDS)
                     return None, False
                 photo_id = (
                     chat_full.photo.big_file_id
@@ -81,10 +102,16 @@ async def _get_avatar_bytes(
                 await aiofiles.os.makedirs(avatar_path.parent, exist_ok=True)
                 async with aiofiles.open(avatar_path, "wb") as avatar_file:
                     await avatar_file.write(avatar)
-                _avatar_refresh_failed_at.pop(chat_id, None)
+                _avatar_refresh_backoff_until.pop(chat_id, None)
                 return avatar, True
+    except _PERMANENT_PEER_ERRORS as e:
+        _set_avatar_backoff(chat_id, loop.time() + _PERMANENT_PEER_BACKOFF_SECONDS)
+        logger.debug(f"Avatar peer unavailable for {chat_id}: {e}")
+        return None, False
     except Exception:
-        _avatar_refresh_failed_at[chat_id] = loop.time()
+        _set_avatar_backoff(
+            chat_id, loop.time() + float(app_config.avatar_refresh_retry_after)
+        )
         raise
 
 
@@ -162,11 +189,16 @@ class ChatAvatar:
         avatar = await self.get_bytes(big)
         if avatar is not None:
             return avatar
+        cached = _default_avatar_cache.get(big)
+        if cached is not None:
+            return cached
         default_path = (
             consts.DEFAULT_BIG_AVATAR_PATH if big else consts.DEFAULT_SMALL_AVATAR_PATH
         )
         async with aiofiles.open(default_path, "rb") as default_file:
-            return await default_file.read()
+            data = await default_file.read()
+        _default_avatar_cache[big] = data
+        return data
 
     async def get_big_photo(self) -> bytes | str | None:
         """Get the big size photo to send of the chat.

@@ -6,7 +6,6 @@ from io import BytesIO
 from math import ceil, sqrt
 
 import aiofiles
-import graphviz
 import pyrogram
 from pyrogram.client import Client
 
@@ -171,6 +170,8 @@ async def render_waifu_graph(
         - bytes: The rendered graph as bytes.
         - str: The format of the rendered graph (e.g., "webp", "jpg", "pdf").
     """
+    import graphviz
+
     dpi = max(150, ceil(5 * sqrt(length / 3)) * 20)
     format = "webp" if length <= 4 else "jpg" if length <= 8 else "pdf"
     dot = graphviz.Digraph(
@@ -237,9 +238,9 @@ async def send_waifu_graph(chat_id: int, reply_to_msg_id: int, client: Client):
     chat_config = await database.get_chat_config(chat_id)
     if not chat_config.waifu_enabled:
         return
-    participate_users = database.get_chat_user_participated_waifu(chat_id)
-    participate_user_count = await database.count_chat_waifu_participants(chat_id)
-    if participate_user_count < 2 or not participate_users:
+    edges, participants = await database.get_chat_waifu_graph_snapshot(chat_id)
+    participate_user_count = len(participants)
+    if participate_user_count < 2:
         if reply_to_msg_id:
             await client.send_message(
                 chat_id=chat_id,
@@ -249,12 +250,29 @@ async def send_waifu_graph(chat_id: int, reply_to_msg_id: int, client: Client):
                 ),
             )
         return
-    relationships, user_info = await get_graph_data(
-        chat_id, participate_users1=participate_users
-    )
-    file, ext = await render_waifu_graph(
-        relationships, user_info, participate_user_count
-    )
+
+    sem = asyncio.Semaphore(4)
+
+    async def _load_user_entry(user: UserData) -> dict[str, int | str | bytes]:
+        async with sem:
+            avatar = await common.ChatAvatar(user.id).get_or_default_bytes(big=False)
+        return {
+            "id": user.id,
+            "username": user.username or f"{user.id}",
+            "avatar": avatar,
+        }
+
+    loaded_users = await asyncio.gather(*(_load_user_entry(u) for u in participants))
+
+    async def _gen_rel() -> AsyncGenerator[tuple[int, int]]:
+        for pair in edges:
+            yield pair
+
+    async def _gen_users() -> AsyncGenerator[dict[str, int | str | bytes]]:
+        for entry in loaded_users:
+            yield entry
+
+    file, ext = await render_waifu_graph(_gen_rel(), _gen_users(), participate_user_count)
     await client.send_document(
         chat_id=chat_id,
         document=BytesIO(file),
