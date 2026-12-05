@@ -122,9 +122,13 @@ async def fetch_tweet(url: str) -> TweetData | None:
     cached = await common.memttlcache.get(cache_key)
     if cached is not None:
         return cached
+    from kmua.common.http import get_shared_http_client
+
     api_url = f"{app_config.fxembed_api_url.rstrip('/')}/2/status/{tweet_id}"
     try:
-        async with httpx.AsyncClient(
+        client = get_shared_http_client()
+        resp = await client.get(
+            api_url,
             timeout=_TIMEOUT,
             headers={
                 "User-Agent": (
@@ -133,12 +137,11 @@ async def fetch_tweet(url: str) -> TweetData | None:
                     "Chrome/120.0 Safari/537.36"
                 )
             },
-        ) as client:
-            resp = await client.get(api_url)
-            if resp.status_code != 200:
-                logger.debug(f"twitter: api {resp.status_code} for tweet {tweet_id}")
-                return None
-            data = resp.json()
+        )
+        if resp.status_code != 200:
+            logger.debug(f"twitter: api {resp.status_code} for tweet {tweet_id}")
+            return None
+        data = resp.json()
     except Exception as e:
         logger.warning(f"twitter: fetch failed for {url}: {e.__class__.__name__}: {e}")
         return None

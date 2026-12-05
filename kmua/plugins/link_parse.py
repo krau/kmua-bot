@@ -35,6 +35,7 @@ from pyrogram.types import Message
 
 from kmua import database, i18n
 from kmua.common.download import download_capped
+from kmua.common.http import get_shared_http_client
 from kmua.common.rich_message import send_rich_message
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.logger import logger
@@ -285,9 +286,11 @@ async def _upload_rich_photos(
         return []
     peer = await client.resolve_peer(chat_id)
     assert peer is not None
-    photos: list[Any] = []
-    async with httpx.AsyncClient(timeout=_RICH_DOWNLOAD_TIMEOUT) as http_client:
-        for idx, image_url in enumerate(image_urls):
+    http_client = get_shared_http_client()
+    sem = asyncio.Semaphore(4)
+
+    async def _upload_one(idx: int, image_url: str) -> Any:
+        async with sem:
             try:
                 data = await wechat_service.download_image(http_client, image_url)
                 uploaded = await client.save_file(io.BytesIO(data))
@@ -301,20 +304,23 @@ async def _upload_rich_photos(
                 photo = getattr(media, "photo", None)
                 if photo is None or not getattr(photo, "id", None):
                     raise ValueError("upload returned no photo")
-                photos.append(
-                    _RawInputPhoto(
-                        id=photo.id,
-                        access_hash=photo.access_hash,
-                        file_reference=photo.file_reference,
-                    )
+                return _RawInputPhoto(
+                    id=photo.id,
+                    access_hash=photo.access_hash,
+                    file_reference=photo.file_reference,
                 )
             except Exception as e:
                 logger.warning(
                     f"link_parse: wechat rich photo {idx} upload failed for "
                     f"{article.url}: {e.__class__.__name__}: {e}"
                 )
-                photos.append(None)
-    return photos
+                return None
+
+    return list(
+        await asyncio.gather(
+            *(_upload_one(idx, url) for idx, url in enumerate(image_urls))
+        )
+    )
 
 
 async def _send_wechat_media_group(
@@ -339,23 +345,33 @@ async def _send_wechat_media_group(
         | pyrogram.types.InputMediaAudio
         | pyrogram.types.InputMediaDocument
     ] = []
-    async with httpx.AsyncClient(timeout=_RICH_DOWNLOAD_TIMEOUT) as http_client:
-        for idx, image_url in enumerate(article.images[:10]):
+    http_client = get_shared_http_client()
+    sem = asyncio.Semaphore(4)
+
+    async def _download_one(idx: int, image_url: str) -> bytes | None:
+        async with sem:
             try:
-                data = await wechat_service.download_image(http_client, image_url)
+                return await wechat_service.download_image(http_client, image_url)
             except Exception as e:
                 logger.warning(
                     f"link_parse: wechat image {idx} download failed for "
                     f"{article.url}: {e.__class__.__name__}: {e}"
                 )
-                continue
-            inputs.append(
-                pyrogram.types.InputMediaPhoto(
-                    media=io.BytesIO(data),
-                    caption=caption if idx == 0 else "",
-                    parse_mode=ParseMode.HTML,
-                )
+                return None
+
+    downloaded = await asyncio.gather(
+        *(_download_one(idx, url) for idx, url in enumerate(article.images[:10]))
+    )
+    for data in downloaded:
+        if data is None:
+            continue
+        inputs.append(
+            pyrogram.types.InputMediaPhoto(
+                media=io.BytesIO(data),
+                caption=caption if not inputs else "",
+                parse_mode=ParseMode.HTML,
             )
+        )
     if not inputs:
         # All downloads failed: fall back to a rich text message.
         await _send_rich_reply(
@@ -397,18 +413,21 @@ async def _send_wechat_media_group(
 
 
 async def _download_images(urls: list[str]) -> list[bytes]:
-    """Download up to _MAX_IMAGES images; failed downloads are skipped."""
-    results: list[bytes] = []
-    async with httpx.AsyncClient(timeout=_DOWNLOAD_TIMEOUT) as http_client:
-        for url in urls[:_MAX_IMAGES]:
+    """Download up to _MAX_IMAGES images concurrently; failed downloads are skipped."""
+    http_client = get_shared_http_client()
+    sem = asyncio.Semaphore(4)
+
+    async def _fetch_one(url: str) -> bytes | None:
+        async with sem:
             try:
-                data = await download_capped(
+                return await download_capped(
                     http_client, url, _MAX_DOWNLOAD_BYTES, timeout=_DOWNLOAD_TIMEOUT
                 )
-                results.append(data)
             except Exception:
-                continue
-    return results
+                return None
+
+    fetched = await asyncio.gather(*(_fetch_one(u) for u in urls[:_MAX_IMAGES]))
+    return [data for data in fetched if data is not None]
 
 
 def _build_caption(post: link_parse.SocialPost, lang: str) -> str:

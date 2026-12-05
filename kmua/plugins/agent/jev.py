@@ -19,7 +19,7 @@ import httpx
 from pydantic import BaseModel
 from pydantic_ai.usage import RunUsage
 
-from kmua.common.http import get_agent_http_client
+from kmua.common.http import get_agent_direct_http_client, get_agent_http_client
 from kmua.plugins.agent import provider
 
 _URL_PATH = "/systemone"
@@ -90,19 +90,10 @@ async def check_relevance(
         "questions": {"relevance": _RELEVANCE_QUESTION},
     }
 
-    # Reuse the cached proxied client when a proxy is configured; otherwise the
-    # check owns a short-lived client (at most one request per check).
-    client = get_agent_http_client(cfg.proxy)
-    owns_client = client is None
-    if client is None:
-        client = httpx.AsyncClient()
-    try:
-        response = await client.post(
-            url, json=payload, headers=headers, timeout=timeout
-        )
-    finally:
-        if owns_client:
-            await client.aclose()
+    client = get_agent_http_client(cfg.proxy) or get_agent_direct_http_client()
+    response = await client.post(
+        url, json=payload, headers=headers, timeout=timeout
+    )
 
     if response.status_code >= 400:
         raise RuntimeError(

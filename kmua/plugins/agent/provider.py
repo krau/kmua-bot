@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any
 
@@ -25,12 +26,16 @@ from .video_model import VideoCapableOpenAIChatModel
 _EMBED_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
 
 
-def _get_http_client_for_provider(provider_name: str):  # type: ignore[no-untyped-def]
-    """Return a proxied httpx.AsyncClient for *provider_name* if configured."""
-    from kmua.common.http import get_agent_http_client
+_MODEL_CACHE_MAX = 64
+_chat_model_cache: OrderedDict[tuple[Any, ...], VideoCapableOpenAIChatModel | OpenAIResponsesModel] = OrderedDict()
+
+
+def _get_http_client_for_provider(provider_name: str) -> httpx.AsyncClient:
+    """Return a pooled httpx.AsyncClient for *provider_name* (proxied or direct)."""
+    from kmua.common.http import get_agent_direct_http_client, get_agent_http_client
 
     cfg = _get_provider(provider_name)
-    return get_agent_http_client(cfg.proxy)
+    return get_agent_http_client(cfg.proxy) or get_agent_direct_http_client()
 
 
 def make_model_settings(
@@ -90,11 +95,9 @@ def _openai_base_url(cfg: ProviderConfig) -> str:
 def _make_openai_provider(provider_name: str) -> OpenAIProvider:
     cfg = _get_provider(provider_name)
     http_client = _get_http_client_for_provider(provider_name)
-    if http_client is not None:
-        return OpenAIProvider(
-            base_url=_openai_base_url(cfg), api_key=cfg.key, http_client=http_client
-        )
-    return OpenAIProvider(base_url=_openai_base_url(cfg), api_key=cfg.key)
+    return OpenAIProvider(
+        base_url=_openai_base_url(cfg), api_key=cfg.key, http_client=http_client
+    )
 
 
 def resolve_spec(spec: str) -> tuple[ProviderConfig, str]:
@@ -110,24 +113,42 @@ def resolve_spec(spec: str) -> tuple[ProviderConfig, str]:
 def make_chat_model(
     spec: str,
 ) -> VideoCapableOpenAIChatModel | OpenAIResponsesModel:
-    """Build a chat model from a 'provider/model' spec.
+    """Build (or reuse cached) chat model from a 'provider/model' spec.
 
-    The model type is determined by the provider's type field:
-    - "chat_completions" (default): returns VideoCapableOpenAIChatModel
-    - "responses": returns OpenAIResponsesModel
+    Caching prevents per-chat overrides from creating a new OpenAIProvider /
+    AsyncOpenAI client on every turn and leaking connections.
     """
     provider_name, model_name = _parse_spec(spec)
     cfg = _get_provider(provider_name)
+    cache_key = (
+        provider_name,
+        model_name,
+        cfg.url,
+        cfg.key,
+        cfg.type,
+        cfg.api_type,
+        cfg.proxy,
+        app_config.agent_proxy,
+    )
+    cached = _chat_model_cache.get(cache_key)
+    if cached is not None:
+        _chat_model_cache.move_to_end(cache_key)
+        return cached
     openai_provider = _make_openai_provider(provider_name)
     if cfg.type == "responses":
-        return OpenAIResponsesModel(
+        built: VideoCapableOpenAIChatModel | OpenAIResponsesModel = OpenAIResponsesModel(
             model_name=model_name,
             provider=openai_provider,
         )
-    return VideoCapableOpenAIChatModel(
-        model_name=model_name,
-        provider=openai_provider,
-    )
+    else:
+        built = VideoCapableOpenAIChatModel(
+            model_name=model_name,
+            provider=openai_provider,
+        )
+    if len(_chat_model_cache) >= _MODEL_CACHE_MAX:
+        _chat_model_cache.popitem(last=False)
+    _chat_model_cache[cache_key] = built
+    return built
 
 
 class OllamaEmbeddingModel(EmbeddingModel):
@@ -152,7 +173,9 @@ class OllamaEmbeddingModel(EmbeddingModel):
         self._model_name = model_name
         self._base_url = _ollama_root(base_url)
         self._api_key = api_key
-        self._http_client = http_client or httpx.AsyncClient(timeout=_EMBED_TIMEOUT)
+        from kmua.common.http import get_agent_direct_http_client
+
+        self._http_client = http_client or get_agent_direct_http_client()
         super().__init__(settings=settings)
 
     @property

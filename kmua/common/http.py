@@ -1,13 +1,8 @@
-"""Proxied HTTP client factory for agent model requests.
+"""Shared pooled HTTP client factories for agent and general bot requests.
 
-Centralises the ``httpx`` proxy wiring used by :mod:`kmua.plugins.agent.provider`
-and :mod:`kmua.services.image_gen`. The factory reuses a small cache keyed by
-the resolved proxy URL so that repeated ``make_chat_model`` calls (per-chat
-overrides, streaming loops) do not leak ``AsyncClient`` instances.
-
-``httpx`` handles ``http://``, ``https://`` and ``socks5://`` proxy URLs when
-``httpx[socks]`` is installed (already pulled transitively via ``ddgs``; an
-explicit extra is added in ``pyproject.toml`` for stability).
+Centralises ``httpx.AsyncClient`` pooling so repeated requests (model calls,
+per-chat overrides, RSS polling, media/link fetching) reuse TCP/TLS connections
+instead of creating and tearing down a new connection pool on every call.
 """
 
 from __future__ import annotations
@@ -16,8 +11,16 @@ import httpx
 
 from kmua.config import app_config
 
-# Cache: proxy URL (or "" for direct) -> httpx.AsyncClient
+_POOL_LIMITS = httpx.Limits(
+    max_connections=100,
+    max_keepalive_connections=30,
+    keepalive_expiry=60.0,
+)
+
+# Cache: proxy URL (or "" for direct agent client) -> httpx.AsyncClient
 _clients: dict[str, httpx.AsyncClient] = {}
+_shared_client: httpx.AsyncClient | None = None
+_no_redirect_client: httpx.AsyncClient | None = None
 
 
 def _resolve_proxy(provider_proxy: str | None) -> str | None:
@@ -43,44 +46,82 @@ def get_agent_http_client(
 ) -> httpx.AsyncClient | None:
     """Return a cached ``httpx.AsyncClient`` configured for the resolved proxy.
 
-    Returns ``None`` when no proxy is configured (the caller should let
-    ``pydantic-ai``/``openai`` create its own default client). Otherwise
-    returns a shared client with ``proxy`` set and ``trust_env=True`` so that
-    ``NO_PROXY`` / ``no_proxy`` from the environment is still honoured.
-
-    The client is cached for the lifetime of the process and closed via
-    :func:`close_agent_http_clients` (called from ``__main__.stop_bot``).
+    Returns ``None`` when no proxy is configured (callers that still want a
+    shared direct pool can use :func:`get_agent_direct_http_client`).
     """
     proxy = _resolve_proxy(provider_proxy)
     if proxy is None:
         return None
 
-    # Normalise empty string already handled; use proxy as cache key directly
-    # so that distinct proxies get distinct pools.
     cached = _clients.get(proxy)
     if cached is not None and not cached.is_closed:
         return cached
 
-    # ``httpx.AsyncClient(proxy=...)`` is supported since httpx 0.24.
-    # ``trust_env=True`` (default) preserves NO_PROXY handling.
     try:
         client = httpx.AsyncClient(
             proxy=proxy,
             timeout=httpx.Timeout(60.0, connect=10.0),
+            limits=_POOL_LIMITS,
             trust_env=True,
         )
     except Exception as exc:  # pragma: no cover - invalid proxy URL
-        # Let the caller surface the error; do not cache a broken entry.
         raise ValueError(f"Invalid proxy URL {proxy!r}: {exc}") from exc
 
     _clients[proxy] = client
     return client
 
 
+def get_agent_direct_http_client() -> httpx.AsyncClient:
+    """Return a process-wide pooled direct ``httpx.AsyncClient`` for agent calls."""
+    cached = _clients.get("")
+    if cached is not None and not cached.is_closed:
+        return cached
+    client = httpx.AsyncClient(
+        timeout=httpx.Timeout(60.0, connect=10.0),
+        limits=_POOL_LIMITS,
+        trust_env=True,
+    )
+    _clients[""] = client
+    return client
+
+
+def get_shared_http_client() -> httpx.AsyncClient:
+    """Return a process-wide pooled ``httpx.AsyncClient`` (follows redirects)."""
+    global _shared_client
+    if _shared_client is not None and not _shared_client.is_closed:
+        return _shared_client
+    _shared_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0, connect=10.0),
+        limits=_POOL_LIMITS,
+        follow_redirects=True,
+    )
+    return _shared_client
+
+
+def get_no_redirect_http_client() -> httpx.AsyncClient:
+    """Return a process-wide pooled ``httpx.AsyncClient`` with follow_redirects=False."""
+    global _no_redirect_client
+    if _no_redirect_client is not None and not _no_redirect_client.is_closed:
+        return _no_redirect_client
+    _no_redirect_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0, connect=10.0),
+        limits=_POOL_LIMITS,
+        follow_redirects=False,
+    )
+    return _no_redirect_client
+
+
 async def close_agent_http_clients() -> None:
-    """Close all cached proxied clients (idempotent)."""
+    """Close all cached pooled HTTP clients (idempotent)."""
+    global _shared_client, _no_redirect_client
     clients = list(_clients.values())
     _clients.clear()
+    if _shared_client is not None:
+        clients.append(_shared_client)
+        _shared_client = None
+    if _no_redirect_client is not None:
+        clients.append(_no_redirect_client)
+        _no_redirect_client = None
     for client in clients:
         try:
             await client.aclose()
@@ -88,4 +129,10 @@ async def close_agent_http_clients() -> None:
             pass
 
 
-__all__ = ["close_agent_http_clients", "get_agent_http_client"]
+__all__ = [
+    "close_agent_http_clients",
+    "get_agent_direct_http_client",
+    "get_agent_http_client",
+    "get_no_redirect_http_client",
+    "get_shared_http_client",
+]

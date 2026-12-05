@@ -8,12 +8,15 @@ are rejected, and redirects are re-checked hop by hop.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
 
 import httpx
+
+from kmua.common.http import get_no_redirect_http_client
 
 MAX_REDIRECTS = 5
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024  # 20 MB
@@ -69,46 +72,46 @@ async def safe_download(
 ) -> SafeDownloadResult:
     """Download *url* safely and retain the final response MIME type."""
     current = url
-    async with httpx.AsyncClient(follow_redirects=False) as client:
-        for _ in range(MAX_REDIRECTS + 1):
-            if not is_safe_web_url(current):
-                raise UnsafeUrlError(f"Unsafe URL: {current}")
-            async with client.stream("GET", current, timeout=timeout) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("location")
-                    if not location:
-                        raise httpx.HTTPError(f"Redirect without Location: {current}")
-                    current = urljoin(current, location)
-                    continue
-                if resp.status_code != 200:
-                    raise httpx.HTTPStatusError(
-                        f"GET {current} -> {resp.status_code}",
-                        request=resp.request,
-                        response=resp,
+    client = get_no_redirect_http_client()
+    for _ in range(MAX_REDIRECTS + 1):
+        if not await asyncio.to_thread(is_safe_web_url, current):
+            raise UnsafeUrlError(f"Unsafe URL: {current}")
+        async with client.stream("GET", current, timeout=timeout) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location")
+                if not location:
+                    raise httpx.HTTPError(f"Redirect without Location: {current}")
+                current = urljoin(current, location)
+                continue
+            if resp.status_code != 200:
+                raise httpx.HTTPStatusError(
+                    f"GET {current} -> {resp.status_code}",
+                    request=resp.request,
+                    response=resp,
+                )
+            # First layer: the declared Content-Length, when present.
+            content_length = resp.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    declared = int(content_length)
+                except ValueError:
+                    declared = None
+                if declared is not None and declared > max_bytes:
+                    raise httpx.HTTPError(
+                        f"Content exceeds {max_bytes} bytes: {current}"
                     )
-                # First layer: the declared Content-Length, when present.
-                content_length = resp.headers.get("content-length")
-                if content_length is not None:
-                    try:
-                        declared = int(content_length)
-                    except ValueError:
-                        declared = None
-                    if declared is not None and declared > max_bytes:
-                        raise httpx.HTTPError(
-                            f"Content exceeds {max_bytes} bytes: {current}"
-                        )
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in resp.aiter_bytes():
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise httpx.HTTPError(
-                            f"Content exceeds {max_bytes} bytes: {current}"
-                        )
-                    chunks.append(chunk)
-                media_type = resp.headers.get("content-type", "")
-                media_type = media_type.split(";", 1)[0].strip().lower() or None
-                return SafeDownloadResult(b"".join(chunks), media_type)
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise httpx.HTTPError(
+                        f"Content exceeds {max_bytes} bytes: {current}"
+                    )
+                chunks.append(chunk)
+            media_type = resp.headers.get("content-type", "")
+            media_type = media_type.split(";", 1)[0].strip().lower() or None
+            return SafeDownloadResult(b"".join(chunks), media_type)
     raise httpx.HTTPError(f"Too many redirects: {url}")
 
 
@@ -121,6 +124,18 @@ async def safe_download_bytes(
     return (await safe_download(url, max_bytes=max_bytes, timeout=timeout)).data
 
 
+def _extract_html_text(raw: bytes) -> str:
+    try:
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(raw, "html.parser")
+        for tag in soup(["script", "style", "nav", "footer", "aside"]):
+            tag.decompose()
+        return soup.get_text("\n", strip=True)
+    except Exception:
+        return raw.decode("utf-8", errors="replace")
+
+
 async def safe_fetch_text(
     url: str,
     max_bytes: int = DEFAULT_MAX_BYTES,
@@ -128,13 +143,4 @@ async def safe_fetch_text(
 ) -> str:
     """Fetch *url* and return its text content (HTML stripped to text)."""
     raw = await safe_download_bytes(url, max_bytes=max_bytes, timeout=timeout)
-    try:
-        from bs4 import BeautifulSoup
-
-        soup = BeautifulSoup(raw, "html.parser")
-        for tag in soup(["script", "style", "nav", "footer", "aside"]):
-            tag.decompose()
-        text = soup.get_text("\n", strip=True)
-        return text
-    except Exception:
-        return raw.decode("utf-8", errors="replace")
+    return await asyncio.to_thread(_extract_html_text, raw)

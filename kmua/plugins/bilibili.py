@@ -1,12 +1,12 @@
 import re
 
-import httpx
 from pyrogram import filters
 from pyrogram.client import Client
 from pyrogram.enums import ParseMode
 from pyrogram.types import Message
 
 from kmua import common, database, i18n
+from kmua.common.http import get_no_redirect_http_client
 from kmua.common.utils import GROUP_CHAT_TYPES
 
 
@@ -32,14 +32,14 @@ async def bililink_convert(client: Client, message: Message):
     b23code = b23link.group().split("/")[-1]
     if not b23code or len(b23code) != 7:
         return
-    async with httpx.AsyncClient() as http_client:
-        resp = await http_client.get(
-            f"https://b23.tv/{b23link.group().split('/')[-1]}",
-        )
-        real_url = resp.headers.get("location")
-        if not real_url:
-            return
-        real_url = real_url.split("?")[0]
+    http_client = get_no_redirect_http_client()
+    resp = await http_client.get(
+        f"https://b23.tv/{b23code}",
+    )
+    real_url = resp.headers.get("location")
+    if not real_url:
+        return
+    real_url = real_url.split("?")[0]
     if in_group:
         user = message.sender_chat or message.from_user
         if not user:

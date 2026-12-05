@@ -1,3 +1,4 @@
+import asyncio
 import html
 import io
 import random
@@ -8,6 +9,7 @@ import pyrogram
 from pyrogram.client import Client as PyrogramClient
 
 from kmua import common, database, i18n
+from kmua.common.http import get_shared_http_client
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.logger import logger
@@ -99,31 +101,40 @@ async def parse_artwork(client: PyrogramClient, message: pyrogram.types.Message)
             if artwork.cache_id:
                 caption += f" <a href='https://t.me/{app_config.manyacg_bot}/?start=info_{artwork.cache_id}'>{i18n.t('bot.msg.manyacg.seefull', locale=lang)}</a>"
         async with aiofiles.tempfile.TemporaryDirectory() as tmpdir:
-            async with httpx.AsyncClient(timeout=60) as http_client:
-                inputs = []
-                for idx, media in enumerate(medias[:10]):
-                    im = await utils.prepare_media(
+            http_client = get_shared_http_client()
+            sem = asyncio.Semaphore(4)
+            media_slice = medias[:10]
+
+            async def _prep(idx: int, media: FetchedVideo | FetchedPicture):
+                async with sem:
+                    return await utils.prepare_media(
                         http_client, media, tmpdir + f"/media_{idx}"
                     )
-                    if isinstance(media, (FetchedVideo, FetchedUgoira)):
-                        input_media = pyrogram.types.InputMediaVideo(
-                            media=im,
-                            caption=caption if idx == 0 else "",
-                            parse_mode=pyrogram.enums.ParseMode.HTML,
-                            supports_streaming=True,
-                            has_spoiler=artwork.r18,
-                        )
-                    else:
-                        input_media = pyrogram.types.InputMediaPhoto(
-                            media=im,
-                            caption=caption if idx == 0 else "",
-                            parse_mode=pyrogram.enums.ParseMode.HTML,
-                            has_spoiler=artwork.r18,
-                        )
-                    inputs.append(input_media)
-                msgs = await message.reply_media_group(
-                    inputs,
-                )
+
+            prepared = await asyncio.gather(
+                *(_prep(idx, media) for idx, media in enumerate(media_slice))
+            )
+            inputs = []
+            for idx, (media, im) in enumerate(zip(media_slice, prepared)):
+                if isinstance(media, (FetchedVideo, FetchedUgoira)):
+                    input_media = pyrogram.types.InputMediaVideo(
+                        media=im,
+                        caption=caption if idx == 0 else "",
+                        parse_mode=pyrogram.enums.ParseMode.HTML,
+                        supports_streaming=True,
+                        has_spoiler=artwork.r18,
+                    )
+                else:
+                    input_media = pyrogram.types.InputMediaPhoto(
+                        media=im,
+                        caption=caption if idx == 0 else "",
+                        parse_mode=pyrogram.enums.ParseMode.HTML,
+                        has_spoiler=artwork.r18,
+                    )
+                inputs.append(input_media)
+            msgs = await message.reply_media_group(
+                inputs,
+            )
         for idx, msg in enumerate(msgs):
             media_url = ""
             file_id = ""
@@ -266,11 +277,11 @@ async def randavatar_command(client: PyrogramClient, message: pyrogram.types.Mes
         artwork = resp.data[0]
         picture = artwork.pictures[random.randint(0, len(artwork.pictures) - 1)]
         detail_link = artwork.source_url
-        async with httpx.AsyncClient(timeout=30) as http_client:
-            fileresp = await http_client.get(
-                f"{app_config.manyacg_api_url}/picture/file/{picture.id}",
-            )
-            fileresp.raise_for_status()
+        fileresp = await get_shared_http_client().get(
+            f"{app_config.manyacg_api_url}/picture/file/{picture.id}",
+            timeout=30,
+        )
+        fileresp.raise_for_status()
         avatar = await aniobjcut.aniobjcut_client.cut_avatar(fileresp.content)
         await message.reply_photo(
             photo=io.BytesIO(avatar),
