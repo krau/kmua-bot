@@ -9,6 +9,8 @@ from datetime import UTC, datetime, timedelta
 import sqlalchemy
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from kmua.config import runtime_config
+
 from .affection import AffectionHistogram
 from .db import with_session
 from .models import Bottle, BottleReply, ChatData, Quote, UserChatAssociation, UserData
@@ -63,7 +65,9 @@ async def _get_panel_stats_db(session: AsyncSession | None = None) -> dict[str, 
     bucket_count, min_bucket, max_bucket, hist_users = histogram.one()
     hist_users = int(hist_users or 0)
 
-    if hist_users > 0:
+    # Only PostgreSQL installs the trigger that keeps affection_histogram in sync
+    # with user_data; SQLite/MySQL only build the histogram once when empty.
+    if runtime_config.db_is_postgres and hist_users > 0:
         # Each predicate matches a dedicated tiny partial index on user_data.
         users = hist_users
         bots = int(

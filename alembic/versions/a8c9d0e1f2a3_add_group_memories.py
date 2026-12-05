@@ -47,7 +47,22 @@ def upgrade() -> None:
     dims = max(1, int(getattr(app_config, "agent_group_memory_embed_dimensions", 1024) or 1024))
 
     if dialect == "postgresql":
-        op.execute(sa.text("CREATE EXTENSION IF NOT EXISTS vector"))
+        installed = bind.execute(
+            sa.text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
+        ).scalar()
+        if not installed:
+            try:
+                with bind.begin_nested():
+                    op.execute(sa.text("CREATE EXTENSION IF NOT EXISTS vector"))
+            except Exception:
+                # PostgreSQL instance lacks pgvector or role cannot install extensions.
+                # Skip creating group_memories when group memory is not enabled so
+                # deployments without pgvector can still upgrade cleanly.
+                if getattr(app_config, "agent", False) and getattr(
+                    app_config, "agent_group_memory", False
+                ):
+                    raise
+                return
 
     if not insp.has_table("group_memories"):
         embedding_type: sa.types.TypeEngine[Any] = (
