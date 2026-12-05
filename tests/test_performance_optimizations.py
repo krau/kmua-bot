@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -304,9 +307,8 @@ def test_zero_powermem_imports_and_migration_row_parser():
     import importlib.util
     import re
     import sys
-    from pathlib import Path
 
-    for py_file in Path("/root/workdir/kmua-bot/kmua").rglob("*.py"):
+    for py_file in (_REPO_ROOT / "kmua").rglob("*.py"):
         src = py_file.read_text(encoding="utf-8")
         assert not re.search(r"^\s*(?:from|import)\s+powermem\b", src, re.MULTILINE), (
             f"Unexpected powermem import in {py_file}"
@@ -314,7 +316,7 @@ def test_zero_powermem_imports_and_migration_row_parser():
 
     spec = importlib.util.spec_from_file_location(
         "migrate_powermem_to_kmua",
-        "/root/workdir/kmua-bot/scripts/migrate_powermem_to_kmua.py",
+        str(_REPO_ROOT / "scripts" / "migrate_powermem_to_kmua.py"),
     )
     assert spec and spec.loader
     mig = importlib.util.module_from_spec(spec)
@@ -352,7 +354,7 @@ def test_zero_powermem_imports_and_migration_row_parser():
 
 
 async def test_native_group_memory_service_end_to_end(temp_db, monkeypatch):
-    from pydantic_ai.usage import RunUsage
+    from pydantic_ai.usage import RequestUsage, RunUsage
     from kmua.config import runtime_config
     from kmua.plugins.agent.group_memory import (
         GroupMemoryConfig,
@@ -376,7 +378,10 @@ async def test_native_group_memory_service_end_to_end(temp_db, monkeypatch):
                     vecs.append([0.0, 1.0, 0.0, 0.0])
                 else:
                     vecs.append([0.0, 0.0, 1.0, 0.0])
-            return SimpleNamespace(embeddings=vecs)
+            return SimpleNamespace(
+                embeddings=vecs,
+                usage=RequestUsage(input_tokens=10 * len(texts)),
+            )
 
         async def embed_query(self, query):
             return await self.embed_documents([query])
@@ -421,28 +426,29 @@ async def test_native_group_memory_service_end_to_end(temp_db, monkeypatch):
     )
     await svc.initialize()
 
-    # First add: empty store fast path (skips consolidator LLM call)
+    # First add: empty store fast path (skips consolidator LLM call, includes embed usage)
     r1 = await svc.add("Alice likes cats and Bob walks his dog", chat_id=-1001)
     assert len(r1.results) == 2
-    assert r1.usage is not None and r1.usage.requests == 1 and r1.usage.input_tokens == 50
+    assert r1.usage is not None and r1.usage.input_tokens == 70  # 50 extract + 20 embed
 
-    # Search hits cat memory first
+    # Search hits cat memory first and returns embedding usage
     hits = await svc.search("cat", chat_id=-1001, limit=5)
-    assert hits[0]["memory"] == "Alice likes cats"
+    assert hits.results[0]["memory"] == "Alice likes cats"
+    assert hits.usage is not None and hits.usage.input_tokens == 10
     await asyncio.sleep(0.05)
 
-    # Second add: triggers consolidator UPDATE and accumulates usage from both calls
+    # Second add: triggers consolidator UPDATE and accumulates LLM + embed usage
     r2 = await svc.add("update: Alice owns two cats", chat_id=-1001)
     assert r2.results[0]["event"] == "UPDATE"
-    assert r2.usage is not None and r2.usage.requests == 2 and r2.usage.input_tokens == 130
+    assert r2.usage is not None and r2.usage.input_tokens == 140  # 50 + 80 + 10 embed
 
     hits2 = await svc.search("cat", chat_id=-1001, limit=5)
-    assert hits2[0]["memory"] == "Alice owns two cats"
+    assert hits2.results[0]["memory"] == "Alice owns two cats"
     await asyncio.sleep(0.05)
 
 
-async def test_affection_histogram_and_panel_stats_fast_path(temp_db):
-    import sqlalchemy as sa
+async def test_affection_histogram_and_panel_stats_fast_path(temp_db, monkeypatch):
+    from kmua.config import runtime_config
     from kmua.database import affection as aff_db, stats as stats_db
     from kmua.database.affection import AffectionHistogram
 
@@ -453,14 +459,13 @@ async def test_affection_histogram_and_panel_stats_fast_path(temp_db):
                     UserData(id=1, username="u1", full_name="U1", is_bot=False, is_real_user=True, is_married=True),
                     UserData(id=2, username="u2", full_name="U2", is_bot=True, is_real_user=False, is_married=False),
                     UserData(id=3, username="u3", full_name="U3", is_bot=False, is_real_user=True, is_bot_global_admin=True),
+                    # Deliberately stale histogram (only 1 row vs 3 real users) to verify SQLite ignores stale histogram
                     AffectionHistogram(bucket=0, cnt=1),
-                    AffectionHistogram(bucket=10, cnt=2),
                 ]
             )
 
-    pct = await aff_db._get_affection_percentile_fast(20)  # bucket 10
-    assert abs(pct - ((1 + 2 * 0.5) / 3)) < 1e-6
-
+    # On SQLite (no trigger), get_panel_stats must read exact user_data counts, not stale histogram!
+    monkeypatch.setattr(runtime_config, "db_is_postgres", False)
     stats_db._stats_cache = None
     st = await stats_db.get_panel_stats()
     assert st["users"] == 3
@@ -468,6 +473,20 @@ async def test_affection_histogram_and_panel_stats_fast_path(temp_db):
     assert st["dashboard"]["user_structure"]["married_users"] == 1
     assert st["dashboard"]["user_structure"]["global_admins"] == 1
     assert st["dashboard"]["user_structure"]["real_users"] == 2
+
+    # Populate full histogram and test percentile + Postgres fast path
+    async with temp_db() as s:
+        async with s.begin():
+            s.add(AffectionHistogram(bucket=10, cnt=2))
+
+    pct = await aff_db._get_affection_percentile_fast(20)  # bucket 10
+    assert abs(pct - ((1 + 2 * 0.5) / 3)) < 1e-6
+
+    monkeypatch.setattr(runtime_config, "db_is_postgres", True)
+    stats_db._stats_cache = None
+    st_pg = await stats_db.get_panel_stats()
+    assert st_pg["users"] == 3
+    assert st_pg["dashboard"]["user_structure"]["real_users"] == 2
 
 
 async def test_large_chat_waifu_window_and_random_quote(temp_db):
@@ -554,7 +573,5 @@ async def test_avatar_permanent_error_and_no_photo_backoff(monkeypatch):
 
 
 def test_uvloop_not_installed_in_main():
-    from pathlib import Path
-
-    main_src = Path("/root/workdir/kmua-bot/kmua/__main__.py").read_text(encoding="utf-8")
+    main_src = (_REPO_ROOT / "kmua" / "__main__.py").read_text(encoding="utf-8")
     assert "uvloop" not in main_src
