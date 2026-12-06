@@ -1,5 +1,6 @@
 import asyncio
 import random
+import re
 import shutil
 
 import pyrogram
@@ -64,6 +65,20 @@ def get_msg_link(message: pyrogram.types.Message) -> str:
         return link
     except Exception:
         return ""
+
+
+_BUTTON_URL_RE = re.compile(r"^https://t\.me/(?:c/\d{1,15}|[A-Za-z0-9_]{4,32})/\d+$")
+
+
+def is_usable_button_url(url: str | None) -> bool:
+    """Inline keyboard 的 url 按钮能否接受这个地址。
+
+    Telegram 的要求比普通超链接严：空串会让按钮退化成纯文字按钮从而拒绝整批
+    inline results；只有 t.me 的消息链接（超级群 https://t.me/c/<正数>/<id> 或
+    公开用户名 https://t.me/<name>/<id>）才稳定可用。普通群导出的
+    https://t.me/c/-100.../<id> 是无效的（见 issue #71）。
+    """
+    return bool(url) and bool(_BUTTON_URL_RE.match(url))
 
 
 def parse_msg_link(link: str) -> tuple[int, int] | None:

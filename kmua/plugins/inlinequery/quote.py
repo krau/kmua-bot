@@ -2,6 +2,7 @@ import pyrogram
 from pyrogram.client import Client
 
 from kmua import database
+from kmua.common.utils import is_usable_button_url
 from kmua.logger import logger
 
 
@@ -44,9 +45,15 @@ async def query_quote(
             # )
 
             # https://github.com/krau/kmua-bot/issues/71
-            markup = pyrogram.types.InlineKeyboardMarkup(
-                [[pyrogram.types.InlineKeyboardButton(text="↗️", url=quote.link)]]
-            )
+            # 空 url 会让按钮退化成纯文字按钮，Telegram 直接拒掉整批 inline
+            # results（REPLY_MARKUP_INVALID）。普通群的消息链接形如
+            # https://t.me/c/-123456789/42，Telegram 也不认（t.me/c/ 后面必须是
+            # 正的超级群 id）。所以先校验，不合法就不带按钮。
+            markup = None
+            if is_usable_button_url(quote.link):
+                markup = pyrogram.types.InlineKeyboardMarkup(
+                    [[pyrogram.types.InlineKeyboardButton(text="↗️", url=quote.link)]]
+                )
             if quote.img:
                 results.append(
                     pyrogram.types.InlineQueryResultCachedPhoto(

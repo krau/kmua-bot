@@ -103,8 +103,18 @@ async def random_quote_cmd(client: PyrogramClient, message: pyrogram.types.Messa
         from_chat_id=quote.chat_id,
         message_id=quote.message_id,
         message_thread_id=message.message_thread_id,
-        reply_markup=pyrogram.types.InlineKeyboardMarkup(
-            [[pyrogram.types.InlineKeyboardButton(user_button_text, url=quote.link)]]
+        reply_markup=(
+            pyrogram.types.InlineKeyboardMarkup(
+                [
+                    [
+                        pyrogram.types.InlineKeyboardButton(
+                            user_button_text, url=quote.link
+                        )
+                    ]
+                ]
+            )
+            if common.is_usable_button_url(quote.link)
+            else None
         ),
     )
 
@@ -318,8 +328,18 @@ async def random_quote(client: PyrogramClient, message: pyrogram.types.Message):
         from_chat_id=quote.chat_id,
         message_id=quote.message_id,
         message_thread_id=message.message_thread_id,
-        reply_markup=pyrogram.types.InlineKeyboardMarkup(
-            [[pyrogram.types.InlineKeyboardButton(user_button_text, url=quote.link)]]
+        reply_markup=(
+            pyrogram.types.InlineKeyboardMarkup(
+                [
+                    [
+                        pyrogram.types.InlineKeyboardButton(
+                            user_button_text, url=quote.link
+                        )
+                    ]
+                ]
+            )
+            if common.is_usable_button_url(quote.link)
+            else None
         ),
     )
     if pb <= app_config.coin_add_on_randquote_max_pb and common.random_chance(
