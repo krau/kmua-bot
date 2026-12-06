@@ -1,5 +1,6 @@
 import asyncio
 import random
+import re
 import shutil
 
 import pyrogram
@@ -55,6 +56,19 @@ def spawn(coro, *, name: str | None = None) -> asyncio.Task:
     return task
 
 
+_TELEGRAM_MSG_URL_RE = re.compile(
+    r"^https?://t\.me/(?:c/[1-9]\d*|(?!c/)[A-Za-z0-9_]+)/[1-9]\d*(?:/[1-9]\d*)?(?:\?thread=[1-9]\d*)?\Z",
+    re.IGNORECASE,
+)
+
+
+def is_valid_telegram_url(url: str | None) -> bool:
+    """Return True if ``url`` is a valid Telegram message link for URL buttons."""
+    if not url:
+        return False
+    return bool(_TELEGRAM_MSG_URL_RE.match(url))
+
+
 def get_msg_link(message: pyrogram.types.Message) -> str:
     try:
         chat = message.chat
@@ -67,9 +81,20 @@ def get_msg_link(message: pyrogram.types.Message) -> str:
 
 
 def parse_msg_link(link: str) -> tuple[int, int] | None:
-    split_link = link.split("/")
+    clean_link = link.split("?", 1)[0].rstrip("/")
+    split_link = clean_link.split("/")
+    if len(split_link) < 2:
+        return None
     try:
-        chat_id = int("-100" + split_link[-2])
+        if len(split_link) >= 4 and split_link[-4] == "c":
+            raw_chat_id = split_link[-3]
+        else:
+            raw_chat_id = split_link[-2]
+        chat_id = (
+            int(raw_chat_id)
+            if raw_chat_id.startswith("-")
+            else int("-100" + raw_chat_id)
+        )
         message_id = int(split_link[-1])
     except ValueError:
         return None

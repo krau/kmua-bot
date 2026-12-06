@@ -91,21 +91,12 @@ async def random_quote_cmd(client: PyrogramClient, message: pyrogram.types.Messa
             i18n.t("bot.msg.quote.chat_no_quote", locale=chat_config.lang)
         )
         return
-    user_button_text = (
-        quote.user.full_name
-        if len(quote.user.full_name) <= 16
-        else quote.user.full_name[:16] + "..."
-        if quote.user.full_name
-        else str(quote.user_id)
-    )
     await client.copy_message(
         chat_id=chat.id,
         from_chat_id=quote.chat_id,
         message_id=quote.message_id,
         message_thread_id=message.message_thread_id,
-        reply_markup=pyrogram.types.InlineKeyboardMarkup(
-            [[pyrogram.types.InlineKeyboardButton(user_button_text, url=quote.link)]]
-        ),
+        reply_markup=utils.build_quote_reply_markup(quote),
     )
 
 
@@ -306,21 +297,12 @@ async def random_quote(client: PyrogramClient, message: pyrogram.types.Message):
     quote = await database.get_chat_random_quote(chat.id)
     if not quote:
         return
-    user_button_text = (
-        quote.user.full_name
-        if len(quote.user.full_name) <= 16
-        else quote.user.full_name[:16] + "..."
-        if quote.user.full_name
-        else str(quote.user_id)
-    )
     await client.copy_message(
         chat_id=chat.id,
         from_chat_id=quote.chat_id,
         message_id=quote.message_id,
         message_thread_id=message.message_thread_id,
-        reply_markup=pyrogram.types.InlineKeyboardMarkup(
-            [[pyrogram.types.InlineKeyboardButton(user_button_text, url=quote.link)]]
-        ),
+        reply_markup=utils.build_quote_reply_markup(quote),
     )
     if pb <= app_config.coin_add_on_randquote_max_pb and common.random_chance(
         app_config.coin_add_chance_on_randquote
