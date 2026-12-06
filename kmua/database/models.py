@@ -1,3 +1,4 @@
+import json
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 
@@ -89,13 +90,26 @@ class ChatConfig:
     def from_dict(cls, data: dict | None) -> "ChatConfig":
         if data is None:
             return cls()
+        raw_perms = data.get("title_permissions", {})
+        if isinstance(raw_perms, str):
+            try:
+                parsed = json.loads(raw_perms)
+                raw_perms = parsed if isinstance(parsed, dict) else {}
+            except json.JSONDecodeError:
+                raw_perms = {}
+        elif raw_perms is not None and not isinstance(raw_perms, dict):
+            raw_perms = {}
+        raw_sites = data.get("parse_sites_enabled")
+        parse_sites = raw_sites if isinstance(raw_sites, dict) else {}
+        raw_questions = data.get("verify_questions")
+        verify_questions = raw_questions if isinstance(raw_questions, list) else []
         return cls(
             waifu_enabled=data.get("waifu_enabled", True),
             delete_events_enabled=data.get("delete_events_enabled", False),
             unpin_channel_pin_enabled=data.get("unpin_channel_pin_enabled", False),
             quote_probability=data.get("quote_probability", 0.001),
             quote_pin_message=data.get("quote_pin_message", False),
-            title_permissions=data.get("title_permissions", {}),
+            title_permissions=raw_perms,
             greeting=data.get("greeting", None),
             ai_reply=data.get("ai_reply", True),
             ai_reply_other_bots_enabled=data.get("ai_reply_other_bots_enabled", False),
@@ -103,7 +117,7 @@ class ChatConfig:
             convert_b23_enabled=data.get("convert_b23_enabled", False),
             parse_links_enabled=data.get("parse_links_enabled", True),
             parse_artwork_enabled=data.get("parse_artwork_enabled", True),
-            parse_sites_enabled=data.get("parse_sites_enabled") or {},
+            parse_sites_enabled=parse_sites,
             pick_bottle_enabled=data.get("pick_bottle_enabled", True),
             ai_comment=data.get("ai_comment", False),
             group_memory_enabled=data.get("group_memory_enabled", True),
@@ -117,7 +131,7 @@ class ChatConfig:
             verify_max_attempts=data.get("verify_max_attempts", 3),
             verify_timeout_seconds=data.get("verify_timeout_seconds", 120),
             verify_fail_action=data.get("verify_fail_action", "kick"),
-            verify_questions=data.get("verify_questions") or [],
+            verify_questions=verify_questions,
             lang=data.get("lang", "zh-CN"),
         )
 

@@ -1,3 +1,4 @@
+import json
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -29,14 +30,34 @@ _CHAT_CONFIG_CACHE_PREFIX = "chat_config:"
 _chat_config_l1: OrderedDict[int, tuple[float, ChatConfig]] = OrderedDict()
 
 
+def _clone_title_permissions(raw: dict | str | None) -> dict | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            return dict(parsed) if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
 def _clone_chat_config(cfg: ChatConfig) -> ChatConfig:
     return replace(
         cfg,
-        title_permissions=(
-            dict(cfg.title_permissions) if cfg.title_permissions is not None else None
+        title_permissions=_clone_title_permissions(cfg.title_permissions),
+        parse_sites_enabled=(
+            dict(cfg.parse_sites_enabled)
+            if isinstance(cfg.parse_sites_enabled, dict)
+            else {}
         ),
-        parse_sites_enabled=dict(cfg.parse_sites_enabled),
-        verify_questions=list(cfg.verify_questions),
+        verify_questions=(
+            list(cfg.verify_questions)
+            if isinstance(cfg.verify_questions, list)
+            else []
+        ),
     )
 
 

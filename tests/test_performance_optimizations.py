@@ -99,6 +99,32 @@ async def test_chat_config_l1_isolation_and_invalidation(temp_db):
     updated = await database.get_chat_config(-100999)
     assert updated.ai_reply is False
 
+    # Legacy rows storing title_permissions as a JSON string must not crash L1 cloning
+    from kmua.database.models import ChatConfig, ChatData
+
+    async with temp_db() as s:
+        async with s.begin():
+            s.add(
+                ChatData(
+                    id=-1002167504606,
+                    title="Legacy Group",
+                    config={
+                        "title_permissions": '{"can_change_info": false, "can_pin_messages": true}',
+                        "lang": "zh-CN",
+                    },
+                )
+            )
+    chat_db._chat_config_l1.clear()
+    legacy_cfg = await database.get_chat_config(-1002167504606)
+    assert legacy_cfg.title_permissions == {
+        "can_change_info": False,
+        "can_pin_messages": True,
+    }
+    # Even a pre-cached ChatConfig with string title_permissions clones safely
+    raw_legacy = ChatConfig(title_permissions='{"can_pin_messages": true}')  # type: ignore[arg-type]
+    cloned = chat_db._clone_chat_config(raw_legacy)
+    assert cloned.title_permissions == {"can_pin_messages": True}
+
 
 async def test_bulk_association_removal_and_waifu_graph_snapshot(temp_db):
     u1 = await database.upsert_user(UserData(id=1, username="u1", full_name="U1", is_bot=False, is_real_user=True))
