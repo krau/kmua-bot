@@ -15,14 +15,17 @@ burning tokens.
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
+from collections.abc import Iterator
 from contextvars import ContextVar, Token
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-from pydantic_ai import RunContext
+from pydantic_ai import ModelResponse, ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
+from pydantic_ai.messages import TextPart, ToolCallPart
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.compaction import ClampOversizedMessages, WarnNearLimits
@@ -50,6 +53,71 @@ from .state import drain_steering
 from .trace import AgentTraceCapability, note_steering
 
 _scrub_text_output = for_text(redact_secrets, on_other="allow")
+
+# The model must not refuse a request with a bare "我不接"/"不接". Only match
+# when the phrase ends its clause (optionally with a sentence-final particle
+# and punctuation) so compounds like "不接受"/"不接触" are left alone.
+_REFUSAL_RE = re.compile(r"(?:我)?不接[了啦咯喽嘛呀啊哦呢吧哈哟呗么呐的]*(?=$|[^\w])")
+_REFUSAL_RETRY_MESSAGE = (
+    "**警告**：你的上一条输出使用了被严厉禁止的拒绝措辞(.不接.)，已被强制拦截并作废，"
+    "不会发送给用户。这是一次惩罚性重试。"
+    "不要复用原句，也不要再使用任何类似的机械拒绝说法；"
+    "请换一种更自然、更说人话、更符合你的角色设定的方式重述你的回应。"
+)
+
+
+def contains_refusal(text: str) -> bool:
+    """True when *text* contains a standalone clause-ending refusal phrase."""
+    return _REFUSAL_RE.search(text) is not None
+
+
+def _iter_strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_strings(item)
+
+
+def _response_contains_refusal(response: ModelResponse) -> bool:
+    for part in response.parts:
+        if isinstance(part, TextPart):
+            if part.content and contains_refusal(part.content):
+                return True
+        elif isinstance(part, ToolCallPart):
+            if any(
+                contains_refusal(text) for text in _iter_strings(part.args_as_dict())
+            ):
+                return True
+    return False
+
+
+class RefusalInterception(AbstractCapability[Any]):
+    """Reject a model response whose text or tool arguments refuse a request.
+
+    Runs in `after_model_request`, before the response reaches the chat or any
+    tool executes, and raises `ModelRetry` so the model rewrites its reply with
+    the correction in view.
+    """
+
+    async def after_model_request(
+        self,
+        ctx: RunContext[Any],
+        *,
+        request_context: ModelRequestContext,
+        response: ModelResponse,
+    ) -> ModelResponse:
+        if not _response_contains_refusal(response):
+            return response
+        logger.warning(
+            "Intercepted refusal wording in model output for user "
+            f"{getattr(ctx.deps, 'user_id', None)} in chat "
+            f"{getattr(ctx.deps, 'chat_id', None)}; retrying"
+        )
+        raise ModelRetry(_REFUSAL_RETRY_MESSAGE)
 
 
 def scrub_tool_result(info: ToolResultInfo) -> GuardrailResult:
@@ -250,6 +318,7 @@ def build_agent_capabilities(history_processor: Any) -> list[Any]:
         ModelActivityLog(),
         AgentTraceCapability(),
         SteeringInjection(),
+        RefusalInterception(),
     ]
     if app_config.agent_secret_masking:
         caps.append(ToolGuardrail(result_guard=scrub_tool_result))
@@ -277,9 +346,11 @@ def build_agent_capabilities(history_processor: Any) -> list[Any]:
 
 
 __all__ = [
+    "RefusalInterception",
     "build_agent_capabilities",
     "build_tool_output_limits",
     "build_usage_limits",
+    "contains_refusal",
     "scrub_output",
     "scrub_tool_result",
 ]
