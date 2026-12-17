@@ -10,7 +10,6 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import sqlalchemy
 import sqlalchemy as sa
 from apscheduler.triggers.cron import CronTrigger
 from sqlalchemy import BigInteger, Boolean, DateTime, Integer, String, Text, func
@@ -156,14 +155,18 @@ def validate_cron_expression(
     if first is None:
         raise ValueError(f"Cron expression {expr!r} has no upcoming fire time.")
     if min_interval_minutes > 0:
-        second = trigger.get_next_fire_time(first, first + timedelta(seconds=1))
-        if second is not None:
-            gap_minutes = (second - first).total_seconds() / 60.0
+        prev = first
+        for _ in range(12):
+            nxt = trigger.get_next_fire_time(prev, prev + timedelta(seconds=1))
+            if nxt is None:
+                break
+            gap_minutes = (nxt - prev).total_seconds() / 60.0
             if gap_minutes < min_interval_minutes:
                 raise ValueError(
                     f"Cron interval ({gap_minutes:.1f} min) is shorter than the "
                     f"minimum allowed interval ({min_interval_minutes} min)."
                 )
+            prev = nxt
     return trigger
 
 
@@ -263,7 +266,7 @@ async def list_scheduled_tasks(
 ) -> list[AgentScheduledTask]:
     """List scheduled tasks owned by `user_id`, optionally scoped to `chat_id`."""
     assert session is not None
-    stmt = sqlalchemy.select(AgentScheduledTask).where(
+    stmt = sa.select(AgentScheduledTask).where(
         AgentScheduledTask.user_id == user_id
     )
     if chat_id is not None:
@@ -281,7 +284,7 @@ async def count_active_scheduled_tasks(
     """Count active + paused (non-terminal) tasks owned by `user_id`."""
     assert session is not None
     stmt = (
-        sqlalchemy.select(sqlalchemy.func.count())
+        sa.select(sa.func.count())
         .select_from(AgentScheduledTask)
         .where(
             AgentScheduledTask.user_id == user_id,
@@ -328,6 +331,8 @@ async def update_scheduled_task(
         task.timezone = timezone
     if next_run_at is not None:
         task.next_run_at = ensure_utc(next_run_at)
+        if task.status in (STATUS_COMPLETED, STATUS_FAILED):
+            task.status = STATUS_ACTIVE
     if clear_max_runs:
         task.max_runs = None
     elif max_runs is not None:
@@ -355,6 +360,8 @@ async def set_scheduled_task_status(
     task.status = status
     if next_run_at is not None:
         task.next_run_at = ensure_utc(next_run_at)
+        if task.status in (STATUS_COMPLETED, STATUS_FAILED):
+            task.status = STATUS_ACTIVE
     if status == STATUS_ACTIVE:
         task.fail_count = 0
         task.last_error = None
@@ -384,7 +391,7 @@ async def get_due_scheduled_tasks(
     assert session is not None
     cutoff = ensure_utc(now)
     stmt = (
-        sqlalchemy.select(AgentScheduledTask)
+        sa.select(AgentScheduledTask)
         .where(
             AgentScheduledTask.status == STATUS_ACTIVE,
             AgentScheduledTask.next_run_at.is_not(None),

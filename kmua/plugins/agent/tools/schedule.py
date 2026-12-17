@@ -19,6 +19,8 @@ from kmua.database.agent_schedule import (
     SCHEDULE_TYPE_CRON,
     SCHEDULE_TYPE_ONCE,
     STATUS_ACTIVE,
+    STATUS_COMPLETED,
+    STATUS_FAILED,
     STATUS_PAUSED,
     compute_next_cron_run,
     ensure_utc,
@@ -61,6 +63,23 @@ def _format_task_summary(task: AgentScheduledTask) -> str:
     if task.last_error:
         line += f" | last_error: {task.last_error}"
     return line
+
+
+def _check_group_mode_allowed(is_group: bool, target_mode: str) -> str | None:
+    """Return an error message if `target_mode` is disallowed for this chat type."""
+    if not is_group:
+        return None
+    if target_mode == MODE_AGENT and not app_config.agent_schedule_allow_groups:
+        return (
+            "Error: AI-executed scheduled tasks (mode='agent') are disabled "
+            "in group chats. Use mode='message' for static reminders."
+        )
+    if (
+        target_mode == MODE_MESSAGE
+        and not app_config.agent_schedule_allow_group_messages
+    ):
+        return "Error: Scheduled reminders are disabled in group chats."
+    return None
 
 
 async def prepare_schedule_tools(
@@ -153,14 +172,8 @@ async def manage_scheduled_tasks(
         target_mode = mode or MODE_AGENT
         if target_mode not in (MODE_AGENT, MODE_MESSAGE):
             return "Error: 'mode' must be 'agent' or 'message'."
-        if ctx.deps.is_group_chat:
-            if target_mode == MODE_AGENT and not app_config.agent_schedule_allow_groups:
-                return (
-                    "Error: AI-executed scheduled tasks (mode='agent') are disabled "
-                    "in group chats. Use mode='message' for static reminders."
-                )
-            if target_mode == MODE_MESSAGE and not app_config.agent_schedule_allow_group_messages:
-                return "Error: Scheduled reminders are disabled in group chats."
+        if group_err := _check_group_mode_allowed(ctx.deps.is_group_chat, target_mode):
+            return group_err
 
         limit = app_config.agent_schedule_max_per_user
         if limit > 0:
@@ -243,6 +256,23 @@ async def manage_scheduled_tasks(
         return f"Paused scheduled task:\n{_format_task_summary(updated)}"
 
     if operation == "resume":
+        if group_err := _check_group_mode_allowed(existing.is_group, existing.mode):
+            return group_err
+        if existing.max_runs is not None and existing.run_count >= existing.max_runs:
+            return (
+                f"Error: Task #{task_id} has already reached its max_runs limit "
+                f"({existing.run_count}/{existing.max_runs}). "
+                "Use operation='update' to raise 'max_runs' first."
+            )
+        if existing.status in (STATUS_COMPLETED, STATUS_FAILED):
+            limit = app_config.agent_schedule_max_per_user
+            if limit > 0:
+                active_count = await database.count_active_scheduled_tasks(user_id)
+                if active_count >= limit:
+                    return (
+                        f"Error: Scheduled task limit reached ({active_count}/{limit}). "
+                        "Delete or complete an existing task first."
+                    )
         now = datetime.now(UTC)
         next_run: datetime | None = existing.next_run_at
         if existing.schedule_type == SCHEDULE_TYPE_CRON:
@@ -270,14 +300,8 @@ async def manage_scheduled_tasks(
     target_mode = mode or existing.mode
     if target_mode not in (MODE_AGENT, MODE_MESSAGE):
         return "Error: 'mode' must be 'agent' or 'message'."
-    if ctx.deps.is_group_chat:
-        if target_mode == MODE_AGENT and not app_config.agent_schedule_allow_groups:
-            return (
-                "Error: AI-executed scheduled tasks (mode='agent') are disabled "
-                "in group chats. Use mode='message' for static reminders."
-            )
-        if target_mode == MODE_MESSAGE and not app_config.agent_schedule_allow_group_messages:
-            return "Error: Scheduled reminders are disabled in group chats."
+    if group_err := _check_group_mode_allowed(existing.is_group, target_mode):
+        return group_err
     target_type = schedule_type or existing.schedule_type
     target_tz = (timezone or existing.timezone).strip()
     try:
@@ -320,6 +344,19 @@ async def manage_scheduled_tasks(
 
     if max_runs is not None and max_runs < 1:
         return "Error: 'max_runs' must be at least 1."
+
+    if new_next_run is not None and existing.status in (
+        STATUS_COMPLETED,
+        STATUS_FAILED,
+    ):
+        limit = app_config.agent_schedule_max_per_user
+        if limit > 0:
+            active_count = await database.count_active_scheduled_tasks(user_id)
+            if active_count >= limit:
+                return (
+                    f"Error: Scheduled task limit reached ({active_count}/{limit}). "
+                    "Delete or complete an existing task first."
+                )
 
     updated = await database.update_scheduled_task(
         task_id,

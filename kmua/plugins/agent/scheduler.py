@@ -17,10 +17,11 @@ import pyrogram
 import pyrogram.enums
 import pyrogram.errors
 from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai_harness.guardrails import OutputGuardrail, ToolGuardrail
 from pyrogram.client import Client as PyrogramClient
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from kmua import database
+from kmua import common, database
 from kmua.common.safe_http import is_safe_web_url
 from kmua.config import app_config
 from kmua.database.agent_schedule import (
@@ -43,8 +44,10 @@ from kmua.plugins.agent.websearch import SearchError, search_web
 from kmua.plugins.agent.whitelist import is_chat_allowed
 
 NO_NOTIFY_TOKEN = "[NO_NOTIFY]"
+_MAX_TERMINAL_TASKS_SHOWN = 5
 
 _schedule_agent: Agent[None, str] | None = None
+_schedule_agent_key: tuple[Any, ...] | None = None
 _inflight_task_ids: set[int] = set()
 _concurrency_sem: asyncio.Semaphore | None = None
 _concurrency_limit: int = 0
@@ -114,16 +117,39 @@ async def _tool_web_fetch(_ctx: RunContext[None], url: str) -> str:
     return res.content or "(empty page)"
 
 
+def _schedule_agent_config_key() -> tuple[Any, ...]:
+    return (
+        app_config.agent_model,
+        repr(app_config.agent_model_options),
+        app_config.agent_secret_masking,
+    )
+
+
 def _make_schedule_agent() -> Agent[None, str]:
     assert app_config.agent_model is not None, "agent_model must be set"
+    caps: list[Any] = [trace.AgentTraceCapability()]
+    if app_config.agent_secret_masking:
+        caps.append(ToolGuardrail(result_guard=safety.scrub_tool_result))
+        caps.append(OutputGuardrail(guard=safety.scrub_output))
     return Agent(
         model=provider.make_chat_model(app_config.agent_model),
         model_settings=provider.make_model_settings(app_config.agent_model_options),
         output_type=str,
         tools=[_tool_time_info, _tool_web_search, _tool_web_fetch],
-        capabilities=[trace.AgentTraceCapability()],
+        capabilities=caps,
         retries=2,
     )
+
+
+def _get_schedule_agent() -> Agent[None, str]:
+    global _schedule_agent, _schedule_agent_key
+    key = _schedule_agent_config_key()
+    if _schedule_agent is None or (
+        _schedule_agent_key is not None and _schedule_agent_key != key
+    ):
+        _schedule_agent = _make_schedule_agent()
+        _schedule_agent_key = key
+    return _schedule_agent
 
 
 def build_scheduled_prompt(task: AgentScheduledTask, now: datetime) -> str:
@@ -226,8 +252,6 @@ async def execute_scheduled_task(
     task: AgentScheduledTask, *, now: datetime | None = None
 ) -> None:
     """Run one due scheduled task under concurrency, quota, and failure guards."""
-    global _schedule_agent
-
     ran_at = ensure_utc(now or datetime.now(UTC))
     grace_minutes = app_config.agent_schedule_misfire_grace_minutes
     if (
@@ -258,6 +282,29 @@ async def execute_scheduled_task(
             force_status=STATUS_PAUSED,
         )
         return
+
+    if task.is_group:
+        if (
+            task.mode == MODE_MESSAGE
+            and not app_config.agent_schedule_allow_group_messages
+        ):
+            await database.record_scheduled_task_failure(
+                task.id,
+                error="group_messages_disabled",
+                max_failures=1,
+                next_run_at=None,
+                force_status=STATUS_PAUSED,
+            )
+            return
+        if task.mode != MODE_MESSAGE and not app_config.agent_schedule_allow_groups:
+            await database.record_scheduled_task_failure(
+                task.id,
+                error="group_agent_disabled",
+                max_failures=1,
+                next_run_at=None,
+                force_status=STATUS_PAUSED,
+            )
+            return
 
     if task.mode == MODE_MESSAGE:
         try:
@@ -312,7 +359,7 @@ async def execute_scheduled_task(
         return
 
     subject = quota.Subject(
-        user_id=task.user_id,
+        user_id=None if task.user_id in quota.PSEUDO_USER_IDS else task.user_id,
         chat_id=task.chat_id,
         in_group=task.is_group,
     )
@@ -340,8 +387,7 @@ async def execute_scheduled_task(
             user_id=task.user_id,
         )
         try:
-            if _schedule_agent is None:
-                _schedule_agent = _make_schedule_agent()
+            sched_agent = _get_schedule_agent()
 
             instructions = (
                 app_config.agent_group_prompt
@@ -351,7 +397,7 @@ async def execute_scheduled_task(
             prompt = build_scheduled_prompt(task, ran_at)
             try:
                 result = await asyncio.wait_for(
-                    _schedule_agent.run(
+                    sched_agent.run(
                         user_prompt=prompt,
                         instructions=instructions or None,
                         usage_limits=safety.build_usage_limits(),
@@ -457,7 +503,8 @@ async def poll_scheduled_tasks() -> None:
         finally:
             _inflight_task_ids.discard(t.id)
 
-    await asyncio.gather(*(_run_and_release(t) for t in to_run), return_exceptions=True)
+    for t in to_run:
+        common.spawn(_run_and_release(t), name=f"agent-schedule-{t.id}")
 
 
 def _render_schedules_panel(
@@ -478,9 +525,16 @@ def _render_schedules_panel(
         "completed": "✅",
         "failed": "❌",
     }
+    live_tasks = [t for t in tasks if t.status in (STATUS_ACTIVE, STATUS_PAUSED)]
+    terminal_tasks = [
+        t for t in tasks if t.status not in (STATUS_ACTIVE, STATUS_PAUSED)
+    ]
+    hidden_count = max(0, len(terminal_tasks) - _MAX_TERMINAL_TASKS_SHOWN)
+    visible_tasks = live_tasks + terminal_tasks[-_MAX_TERMINAL_TASKS_SHOWN:]
+
     lines = ["<b>定时任务列表</b>\n"]
     buttons: list[list[InlineKeyboardButton]] = []
-    for task in tasks:
+    for task in visible_tasks:
         icon = status_icon.get(task.status, "•")
         if task.schedule_type == SCHEDULE_TYPE_CRON:
             sched = f"<code>{html.escape(task.cron_expr or '')}</code>"
@@ -525,6 +579,9 @@ def _render_schedules_panel(
             )
         )
         buttons.append(row)
+
+    if hidden_count > 0:
+        lines.append(f"\n<i>另有 {hidden_count} 条历史已完成/失败任务已折叠。</i>")
 
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
@@ -575,6 +632,28 @@ async def on_schedule_callback(
         await database.set_scheduled_task_status(task_id, caller.id, STATUS_PAUSED)
         notice = f"已暂停任务 #{task_id}"
     elif action == "resume":
+        if task.is_group:
+            if (
+                task.mode == MODE_MESSAGE
+                and not app_config.agent_schedule_allow_group_messages
+            ):
+                await callback_query.answer(
+                    "当前群聊已禁用定时提醒，无法恢复。",
+                    show_alert=True,
+                )
+                return
+            if task.mode != MODE_MESSAGE and not app_config.agent_schedule_allow_groups:
+                await callback_query.answer(
+                    "当前群聊已禁用 AI 定时任务，无法恢复。",
+                    show_alert=True,
+                )
+                return
+        if task.max_runs is not None and task.run_count >= task.max_runs:
+            await callback_query.answer(
+                f"任务已达到最大执行次数（{task.run_count}/{task.max_runs}），无法恢复。",
+                show_alert=True,
+            )
+            return
         now = datetime.now(UTC)
         next_run = task.next_run_at
         if task.schedule_type == SCHEDULE_TYPE_CRON and task.cron_expr:
@@ -607,8 +686,6 @@ async def on_schedule_callback(
             )
         except Exception:
             pass
-
-
 
 
 _tool_registered = False
