@@ -381,6 +381,11 @@ class _AppConfig(pydantic.BaseModel):
     # including all tool calls and streaming). Prevents a stuck model/tool call
     # from blocking a dispatcher worker indefinitely. 0 = no timeout.
     agent_run_timeout: int = 600
+
+    # Scheduled tasks (Gemini-style "every morning at 8" prompts the agent can
+    # create for a chat and run later through the same agent). Default timezone
+    # for cron evaluation and naive one-shot datetimes.
+    agent_scheduled_task_timezone: str = "Asia/Shanghai"
     # Timeout for a single webfetch (_fetch_http via crawl4ai). 0 = no timeout.
     agent_webfetch_timeout: int = 45
     # Image generation/editing: "provider/model" spec.

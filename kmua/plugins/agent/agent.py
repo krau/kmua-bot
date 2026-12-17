@@ -330,6 +330,18 @@ if app_config.agent and app_config.agent_model:
                 tools.time_info
             ),  # Unified IO tools (protocol prefixes: kmua://, work://, telegram://, http(s)://)
             Tool(
+                tools.schedule_task
+            ),  # Scheduled tasks: run a prompt later or repeatedly in this chat
+            Tool(
+                tools.list_scheduled_tasks
+            ),
+            Tool(
+                tools.cancel_scheduled_task
+            ),
+            Tool(
+                tools.set_scheduled_task_enabled
+            ),
+            Tool(
                 tools.read,
                 prepare=tools.prepare_read,
             ),

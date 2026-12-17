@@ -239,6 +239,15 @@ async def init_bot(client: Client = client):
 
     common.jobqueue.add_daily_job("cleanup", jobs.cleanup, hour=4)
 
+    if app_config.agent:
+        # Agent scheduled tasks (prompts a chat asked to run later or repeatedly)
+        # tick every half minute; due tasks are claimed and run in the background.
+        common.jobqueue.add_interval_job(
+            "agent_scheduled_tasks",
+            jobs.agent_scheduled_tasks_tick,
+            seconds=30,
+        )
+
     if app_config.agent and app_config.agent_sticker_memory:
         from kmua.plugins.agent import sticker_memory, sticker_vec
 

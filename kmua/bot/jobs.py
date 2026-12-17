@@ -24,6 +24,7 @@ async def cleanup():
         # common.cleanup_avatar_cache()
         if app_config.agent:
             await _cleanup_agent_workspaces()
+            await _cleanup_agent_scheduled_tasks()
         # Outside the agent switch: recorded runs must still expire after the agent
         # is turned off, or the last transcripts stay forever.
         await _cleanup_agent_traces()
@@ -52,6 +53,19 @@ async def _cleanup_agent_workspaces() -> None:
             )
     except Exception as e:
         logger.warning(f"agent workspace cleanup failed: {e.__class__.__name__} - {e}")
+
+
+async def _cleanup_agent_scheduled_tasks() -> None:
+    """Delete one-time scheduled tasks that finished more than 7 days ago."""
+    cutoff = datetime.now(UTC) - timedelta(days=7)
+    try:
+        removed = await database.delete_finished_scheduled_tasks(cutoff)
+        if removed:
+            logger.info(f"cleaned finished agent scheduled tasks: {removed}")
+    except Exception as e:
+        logger.warning(
+            f"agent scheduled task cleanup failed: {e.__class__.__name__} - {e}"
+        )
 
 
 async def _cleanup_agent_traces() -> None:
@@ -462,3 +476,15 @@ async def _try_broadcast(chat_id: int, text: str | None) -> None:
         logger.warning(
             f"rss: broadcast to chat {chat_id} failed: {e.__class__.__name__}: {e}"
         )
+
+
+async def agent_scheduled_tasks_tick() -> None:
+    """Fire agent scheduled tasks that are due (see kmua.plugins.agent.scheduled_task)."""
+    if not app_config.agent:
+        return
+    try:
+        from kmua.plugins.agent import scheduled_task
+
+        await scheduled_task.run_due_tasks()
+    except Exception as e:
+        logger.error(f"agent scheduled tasks tick failed: {e.__class__.__name__} - {e}")

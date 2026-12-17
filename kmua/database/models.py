@@ -1079,6 +1079,53 @@ class AgentRunEvent(Base):
         )
 
 
+class AgentScheduledTask(Base):
+    """One prompt the agent runs for a chat on a schedule.
+
+    `schedule_kind` is "once" (`schedule_value` is an ISO 8601 datetime) or
+    "cron" (a 5-field crontab expression evaluated in `timezone`).
+    `next_run_at` is UTC (a naive value read from SQLite is UTC); NULL means
+    no pending run (paused, or a one-time task that already fired).
+    """
+
+    __tablename__ = "agent_scheduled_tasks"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    creator_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    title: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    schedule_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    schedule_value: Mapped[str] = mapped_column(String(256), nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=sa.text("true")
+    )
+    next_run_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_run_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # ok | quota | skipped | error | running
+    last_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (
+        sa.Index("ix_agent_scheduled_tasks_due", "enabled", "next_run_at"),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<AgentScheduledTask(id={self.id}, chat_id={self.chat_id}, "
+            f"kind={self.schedule_kind!r}, value={self.schedule_value!r}, "
+            f"enabled={self.enabled})>"
+        )
+
+
 class _PgVectorType(sa.types.UserDefinedType):
     cache_ok = True
 
