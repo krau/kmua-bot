@@ -156,6 +156,13 @@ async def init_bot(client: Client = client):
         common_commands.append(
             BotCommand("forget", i18n.t("bot.cmd.forget", locale=app_config.lang))
         )
+        if app_config.agent_schedules_enabled:
+            common_commands.append(
+                BotCommand(
+                    "schedules",
+                    i18n.t("bot.cmd.schedules", locale=app_config.lang),
+                )
+            )
     group_common_commands = [
         BotCommand("waifu", i18n.t("bot.cmd.waifu", locale=app_config.lang)),
         BotCommand(
@@ -267,6 +274,16 @@ async def init_bot(client: Client = client):
             "rss_push",
             jobs.rss_push,
             minutes=1,
+        )
+
+    if app_config.agent and app_config.agent_schedules_enabled:
+        from kmua.plugins.agent.scheduler import register_schedule_tool
+
+        register_schedule_tool()
+        common.jobqueue.add_interval_job(
+            "agent_schedules",
+            jobs.agent_schedules_tick,
+            seconds=30,
         )
 
     # 新成员验证: 重启后恢复进行中的会话; 周期 sweep 处理超时/停用/聊天删除

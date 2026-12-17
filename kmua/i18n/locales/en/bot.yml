@@ -486,6 +486,7 @@ bot:
     help: Help|More features
     infographic: Render infographic
     rss: Manage RSS subscriptions
+    schedules: Manage scheduled AI tasks
   button:
     back: Back
     repo: Source Code
