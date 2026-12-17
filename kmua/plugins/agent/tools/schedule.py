@@ -26,6 +26,7 @@ from kmua.database.agent_schedule import (
     ensure_utc,
     parse_run_at,
     validate_cron_expression,
+    validate_prompt_length,
     validate_timezone,
 )
 from kmua.database.agent_schedule import AgentScheduledTask
@@ -79,6 +80,31 @@ def _check_group_mode_allowed(is_group: bool, target_mode: str) -> str | None:
         and not app_config.agent_schedule_allow_group_messages
     ):
         return "Error: Scheduled reminders are disabled in group chats."
+    return None
+
+
+async def _check_task_limits(
+    user_id: int, chat_id: int, is_group: bool
+) -> str | None:
+    """Enforce per-user and (for groups) per-chat active scheduled task caps."""
+    user_limit = app_config.agent_schedule_max_per_user
+    if user_limit > 0:
+        active_count = await database.count_active_scheduled_tasks(user_id)
+        if active_count >= user_limit:
+            return (
+                f"Error: Scheduled task limit reached ({active_count}/{user_limit}). "
+                "Delete or complete an existing task first."
+            )
+    if is_group:
+        chat_limit = app_config.agent_schedule_max_per_chat
+        if chat_limit > 0:
+            chat_count = await database.count_active_scheduled_tasks_in_chat(chat_id)
+            if chat_count >= chat_limit:
+                return (
+                    f"Error: Group scheduled task limit reached "
+                    f"({chat_count}/{chat_limit}). "
+                    "Delete or complete an existing task in this group first."
+                )
     return None
 
 
@@ -174,15 +200,15 @@ async def manage_scheduled_tasks(
             return "Error: 'mode' must be 'agent' or 'message'."
         if group_err := _check_group_mode_allowed(ctx.deps.is_group_chat, target_mode):
             return group_err
+        try:
+            prompt = validate_prompt_length(prompt, target_mode)
+        except ValueError as e:
+            return f"Error: {e}"
 
-        limit = app_config.agent_schedule_max_per_user
-        if limit > 0:
-            active_count = await database.count_active_scheduled_tasks(user_id)
-            if active_count >= limit:
-                return (
-                    f"Error: Scheduled task limit reached ({active_count}/{limit}). "
-                    "Delete or complete an existing task first."
-                )
+        if limit_err := await _check_task_limits(
+            user_id, chat_id, ctx.deps.is_group_chat
+        ):
+            return limit_err
 
         tz_name = (timezone or default_tz).strip()
         try:
@@ -265,14 +291,10 @@ async def manage_scheduled_tasks(
                 "Use operation='update' to raise 'max_runs' first."
             )
         if existing.status in (STATUS_COMPLETED, STATUS_FAILED):
-            limit = app_config.agent_schedule_max_per_user
-            if limit > 0:
-                active_count = await database.count_active_scheduled_tasks(user_id)
-                if active_count >= limit:
-                    return (
-                        f"Error: Scheduled task limit reached ({active_count}/{limit}). "
-                        "Delete or complete an existing task first."
-                    )
+            if limit_err := await _check_task_limits(
+                user_id, existing.chat_id, existing.is_group
+            ):
+                return limit_err
         now = datetime.now(UTC)
         next_run: datetime | None = existing.next_run_at
         if existing.schedule_type == SCHEDULE_TYPE_CRON:
@@ -302,6 +324,13 @@ async def manage_scheduled_tasks(
         return "Error: 'mode' must be 'agent' or 'message'."
     if group_err := _check_group_mode_allowed(existing.is_group, target_mode):
         return group_err
+    effective_prompt = prompt if prompt is not None else existing.prompt
+    try:
+        validated_prompt = validate_prompt_length(effective_prompt, target_mode)
+    except ValueError as e:
+        return f"Error: {e}"
+    if prompt is not None:
+        prompt = validated_prompt
     target_type = schedule_type or existing.schedule_type
     target_tz = (timezone or existing.timezone).strip()
     try:
@@ -349,14 +378,10 @@ async def manage_scheduled_tasks(
         STATUS_COMPLETED,
         STATUS_FAILED,
     ):
-        limit = app_config.agent_schedule_max_per_user
-        if limit > 0:
-            active_count = await database.count_active_scheduled_tasks(user_id)
-            if active_count >= limit:
-                return (
-                    f"Error: Scheduled task limit reached ({active_count}/{limit}). "
-                    "Delete or complete an existing task first."
-                )
+        if limit_err := await _check_task_limits(
+            user_id, existing.chat_id, existing.is_group
+        ):
+            return limit_err
 
     updated = await database.update_scheduled_task(
         task_id,

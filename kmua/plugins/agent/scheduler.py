@@ -23,6 +23,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from kmua import common, database
 from kmua.common.safe_http import is_safe_web_url
+from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.database.agent_schedule import (
     MODE_MESSAGE,
@@ -180,12 +181,50 @@ def is_silent_output(text: str) -> bool:
     return not cleaned or cleaned in (NO_NOTIFY_TOKEN, "NO_NOTIFY")
 
 
+async def _format_creator_attribution(user_id: int) -> str | None:
+    """Format a safe Markdown attribution link for group scheduled task outputs."""
+    if user_id in quota.PSEUDO_USER_IDS:
+        return None
+    name = f"User {user_id}"
+    try:
+        db_user = await database.get_user_by_id(user_id)
+        if db_user is not None and db_user.full_name:
+            cleaned = (
+                db_user.full_name.replace("[", "(")
+                .replace("]", ")")
+                .replace("\n", " ")
+                .strip()
+            )
+            if cleaned:
+                name = cleaned[:64]
+    except Exception:
+        pass
+    return f"[{name}](tg://user?id={user_id})"
+
+
+async def _is_group_admin(
+    client: PyrogramClient, chat_id: int, user_id: int
+) -> bool:
+    """Return True if `user_id` is a bot owner or an administrator of `chat_id`."""
+    if user_id in app_config.owners:
+        return True
+    try:
+        member = await common.get_chat_member(client, chat_id, user_id)
+        return member.status in (
+            pyrogram.enums.ChatMemberStatus.ADMINISTRATOR,
+            pyrogram.enums.ChatMemberStatus.OWNER,
+        )
+    except Exception:
+        return False
+
+
 async def _deliver_scheduled_output(
     chat_id: int,
     text: str,
     *,
     title: str,
     thread_id: int | None = None,
+    creator_label: str | None = None,
 ) -> bool:
     """Send scheduled task output to Telegram; returns False on permanent unreachability."""
     from kmua.bot.client import client
@@ -195,6 +234,8 @@ async def _deliver_scheduled_output(
         full_md = f"⏰ {body}"
     else:
         full_md = f"⏰ **{title}**\n\n{body}"
+    if creator_label:
+        full_md += f"\n\n_由 {creator_label} 设定_"
     kwargs: dict[str, Any] = {}
     if thread_id is not None:
         kwargs["message_thread_id"] = thread_id
@@ -306,6 +347,10 @@ async def execute_scheduled_task(
             )
             return
 
+    creator_label = (
+        await _format_creator_attribution(task.user_id) if task.is_group else None
+    )
+
     if task.mode == MODE_MESSAGE:
         try:
             delivered = await _deliver_scheduled_output(
@@ -313,6 +358,7 @@ async def execute_scheduled_task(
                 task.prompt,
                 title=task.title,
                 thread_id=task.thread_id,
+                creator_label=creator_label,
             )
             if not delivered:
                 await database.record_scheduled_task_failure(
@@ -419,6 +465,7 @@ async def execute_scheduled_task(
                     output,
                     title=task.title,
                     thread_id=task.thread_id,
+                    creator_label=creator_label,
                 )
                 if not delivered:
                     await database.record_scheduled_task_failure(
@@ -507,8 +554,31 @@ async def poll_scheduled_tasks() -> None:
         common.spawn(_run_and_release(t), name=f"agent-schedule-{t.id}")
 
 
+async def _resolve_owner_names(
+    tasks: list[AgentScheduledTask],
+) -> dict[int, str]:
+    """Best-effort map of user_id -> display name for admin /schedules view."""
+    names: dict[int, str] = {}
+    for uid in {t.user_id for t in tasks}:
+        if uid in quota.PSEUDO_USER_IDS:
+            names[uid] = "群管理员"
+            continue
+        try:
+            db_user = await database.get_user_by_id(uid)
+            if db_user is not None and db_user.full_name:
+                names[uid] = db_user.full_name.strip()[:64]
+                continue
+        except Exception:
+            pass
+        names[uid] = f"User {uid}"
+    return names
+
+
 def _render_schedules_panel(
     tasks: list[AgentScheduledTask],
+    *,
+    show_owner: bool = False,
+    owner_names: dict[int, str] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     """Render HTML summary and Pause/Resume/Delete inline buttons for /schedules."""
     if not tasks:
@@ -532,7 +602,12 @@ def _render_schedules_panel(
     hidden_count = max(0, len(terminal_tasks) - _MAX_TERMINAL_TASKS_SHOWN)
     visible_tasks = live_tasks + terminal_tasks[-_MAX_TERMINAL_TASKS_SHOWN:]
 
-    lines = ["<b>定时任务列表</b>\n"]
+    header = (
+        "<b>本群定时任务列表（管理员视图）</b>\n"
+        if show_owner
+        else "<b>定时任务列表</b>\n"
+    )
+    lines = [header]
     buttons: list[list[InlineKeyboardButton]] = []
     for task in visible_tasks:
         icon = status_icon.get(task.status, "•")
@@ -553,9 +628,21 @@ def _render_schedules_panel(
         else:
             next_str = "-"
         mode_badge = "💬 提醒" if task.mode == MODE_MESSAGE else "🤖 AI"
+        owner_suffix = ""
+        if show_owner:
+            display = html.escape(
+                (owner_names or {}).get(task.user_id, f"User {task.user_id}")
+            )
+            if task.user_id in quota.PSEUDO_USER_IDS:
+                owner_suffix = f" | 创建者: {display}"
+            else:
+                owner_suffix = (
+                    f' | 创建者: <a href="tg://user?id={task.user_id}">{display}</a>'
+                )
         lines.append(
             f"{icon} <b>#{task.id} {html.escape(task.title)}</b> ({mode_badge})\n"
             f"   调度: {sched} | 下次: <code>{next_str}</code> | 已跑: {task.run_count}"
+            f"{owner_suffix}"
         )
         row: list[InlineKeyboardButton] = []
         if task.status == STATUS_ACTIVE:
@@ -588,9 +675,9 @@ def _render_schedules_panel(
 
 @PyrogramClient.on_message(pyrogram.filters.command("schedules"), group=0)
 async def schedules_command(
-    _client: PyrogramClient, message: pyrogram.types.Message
+    client: PyrogramClient, message: pyrogram.types.Message
 ) -> None:
-    """List and manage the caller's scheduled agent tasks in this chat."""
+    """List and manage scheduled tasks in this chat (group admins see all group tasks)."""
     if not (app_config.agent and app_config.agent_schedules_enabled):
         return
     user = message.from_user
@@ -599,8 +686,17 @@ async def schedules_command(
         return
     if not is_chat_allowed(chat.id):
         return
-    tasks = await database.list_scheduled_tasks(user.id, chat_id=chat.id)
-    text, markup = _render_schedules_panel(tasks)
+    is_group = chat.type in GROUP_CHAT_TYPES
+    admin_view = is_group and await _is_group_admin(client, chat.id, user.id)
+    if admin_view:
+        tasks = await database.list_chat_scheduled_tasks(chat.id)
+        owner_names = await _resolve_owner_names(tasks)
+        text, markup = _render_schedules_panel(
+            tasks, show_owner=True, owner_names=owner_names
+        )
+    else:
+        tasks = await database.list_scheduled_tasks(user.id, chat_id=chat.id)
+        text, markup = _render_schedules_panel(tasks)
     await message.reply_text(
         text,
         parse_mode=pyrogram.enums.ParseMode.HTML,
@@ -612,7 +708,7 @@ async def schedules_command(
     pyrogram.filters.regex(r"^agent_sched:(pause|resume|delete):(\d+)$"), group=0
 )
 async def on_schedule_callback(
-    _client: PyrogramClient, callback_query: pyrogram.types.CallbackQuery
+    client: PyrogramClient, callback_query: pyrogram.types.CallbackQuery
 ) -> None:
     """Handle Pause / Resume / Delete button clicks on /schedules."""
     if not (app_config.agent and app_config.agent_schedules_enabled):
@@ -624,12 +720,25 @@ async def on_schedule_callback(
     action, task_id = parts[1], int(parts[2])
 
     task = await database.get_scheduled_task(task_id)
-    if task is None or task.user_id != caller.id:
+    msg_chat = callback_query.message.chat if callback_query.message else None
+    is_owner = task is not None and task.user_id == caller.id
+    is_group_admin = False
+    if (
+        task is not None
+        and task.is_group
+        and msg_chat is not None
+        and msg_chat.id == task.chat_id
+    ):
+        is_group_admin = await _is_group_admin(client, task.chat_id, caller.id)
+
+    if task is None or not (is_owner or is_group_admin):
         await callback_query.answer("任务不存在或无权操作。", show_alert=True)
         return
 
     if action == "pause":
-        await database.set_scheduled_task_status(task_id, caller.id, STATUS_PAUSED)
+        await database.set_scheduled_task_status(
+            task_id, task.user_id, STATUS_PAUSED
+        )
         notice = f"已暂停任务 #{task_id}"
     elif action == "resume":
         if task.is_group:
@@ -665,19 +774,26 @@ async def on_schedule_callback(
             )
             return
         await database.set_scheduled_task_status(
-            task_id, caller.id, STATUS_ACTIVE, next_run_at=next_run
+            task_id, task.user_id, STATUS_ACTIVE, next_run_at=next_run
         )
         notice = f"已恢复任务 #{task_id}"
     else:
-        await database.delete_scheduled_task(task_id, caller.id)
+        await database.delete_scheduled_task(task_id, task.user_id)
         notice = f"已删除任务 #{task_id}"
 
     await callback_query.answer(notice, show_alert=False)
-    if callback_query.message and callback_query.message.chat:
-        tasks = await database.list_scheduled_tasks(
-            caller.id, chat_id=callback_query.message.chat.id
-        )
-        text, markup = _render_schedules_panel(tasks)
+    if callback_query.message and msg_chat is not None:
+        if msg_chat.type in GROUP_CHAT_TYPES and is_group_admin:
+            tasks = await database.list_chat_scheduled_tasks(msg_chat.id)
+            owner_names = await _resolve_owner_names(tasks)
+            text, markup = _render_schedules_panel(
+                tasks, show_owner=True, owner_names=owner_names
+            )
+        else:
+            tasks = await database.list_scheduled_tasks(
+                caller.id, chat_id=msg_chat.id
+            )
+            text, markup = _render_schedules_panel(tasks)
         try:
             await callback_query.message.edit_text(
                 text,

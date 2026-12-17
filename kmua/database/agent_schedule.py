@@ -98,6 +98,9 @@ MODE_AGENT = "agent"
 MODE_MESSAGE = "message"
 VALID_MODES = frozenset((MODE_AGENT, MODE_MESSAGE))
 
+MAX_PROMPT_LEN_MESSAGE = 1000
+MAX_PROMPT_LEN_AGENT = 2000
+
 SCHEDULE_TYPE_ONCE = "once"
 SCHEDULE_TYPE_CRON = "cron"
 VALID_SCHEDULE_TYPES = frozenset((SCHEDULE_TYPE_ONCE, SCHEDULE_TYPE_CRON))
@@ -116,6 +119,22 @@ def ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
+
+
+def validate_prompt_length(prompt: str, mode: str) -> str:
+    """Validate that `prompt` is non-empty and within the per-mode length cap."""
+    cleaned = (prompt or "").strip()
+    if not cleaned:
+        raise ValueError("Prompt must not be empty.")
+    limit = (
+        MAX_PROMPT_LEN_MESSAGE if mode == MODE_MESSAGE else MAX_PROMPT_LEN_AGENT
+    )
+    if len(cleaned) > limit:
+        raise ValueError(
+            f"Prompt length ({len(cleaned)}) exceeds the maximum allowed "
+            f"({limit} chars) for mode='{mode}'."
+        )
+    return cleaned
 
 
 def validate_timezone(tz_name: str) -> ZoneInfo:
@@ -278,6 +297,24 @@ async def list_scheduled_tasks(
 
 
 @with_session
+async def list_chat_scheduled_tasks(
+    chat_id: int,
+    *,
+    include_inactive: bool = True,
+    session: AsyncSession | None = None,
+) -> list[AgentScheduledTask]:
+    """List all scheduled tasks in `chat_id` across all users (for group admins)."""
+    assert session is not None
+    stmt = sa.select(AgentScheduledTask).where(
+        AgentScheduledTask.chat_id == chat_id
+    )
+    if not include_inactive:
+        stmt = stmt.where(AgentScheduledTask.status == STATUS_ACTIVE)
+    stmt = stmt.order_by(AgentScheduledTask.id.asc())
+    return list((await session.execute(stmt)).scalars().all())
+
+
+@with_session
 async def count_active_scheduled_tasks(
     user_id: int, session: AsyncSession | None = None
 ) -> int:
@@ -288,6 +325,23 @@ async def count_active_scheduled_tasks(
         .select_from(AgentScheduledTask)
         .where(
             AgentScheduledTask.user_id == user_id,
+            AgentScheduledTask.status.in_((STATUS_ACTIVE, STATUS_PAUSED)),
+        )
+    )
+    return int((await session.execute(stmt)).scalar_one() or 0)
+
+
+@with_session
+async def count_active_scheduled_tasks_in_chat(
+    chat_id: int, session: AsyncSession | None = None
+) -> int:
+    """Count active + paused (non-terminal) tasks in `chat_id` across all users."""
+    assert session is not None
+    stmt = (
+        sa.select(sa.func.count())
+        .select_from(AgentScheduledTask)
+        .where(
+            AgentScheduledTask.chat_id == chat_id,
             AgentScheduledTask.status.in_((STATUS_ACTIVE, STATUS_PAUSED)),
         )
     )
@@ -486,6 +540,8 @@ async def advance_misfired_task(
 
 __all__ = [
     "AgentScheduledTask",
+    "MAX_PROMPT_LEN_AGENT",
+    "MAX_PROMPT_LEN_MESSAGE",
     "MODE_AGENT",
     "MODE_MESSAGE",
     "VALID_MODES",
@@ -500,11 +556,13 @@ __all__ = [
     "advance_misfired_task",
     "compute_next_cron_run",
     "count_active_scheduled_tasks",
+    "count_active_scheduled_tasks_in_chat",
     "create_scheduled_task",
     "delete_scheduled_task",
     "ensure_utc",
     "get_due_scheduled_tasks",
     "get_scheduled_task",
+    "list_chat_scheduled_tasks",
     "list_scheduled_tasks",
     "parse_run_at",
     "record_scheduled_task_failure",
@@ -512,5 +570,6 @@ __all__ = [
     "set_scheduled_task_status",
     "update_scheduled_task",
     "validate_cron_expression",
+    "validate_prompt_length",
     "validate_timezone",
 ]
