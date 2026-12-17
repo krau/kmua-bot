@@ -1,7 +1,7 @@
 """add_agent_scheduled_tasks
 
 Revision ID: a9b0c1d2e3f4
-Revises: f7b8c9d0e1f2
+Revises: a8c9d0e1f2a3
 Create Date: 2026-12-17 00:00:00.000000
 
 Add the `agent_scheduled_tasks` table backing Agent-driven scheduled actions
@@ -15,7 +15,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "a9b0c1d2e3f4"
-down_revision: str | None = "f7b8c9d0e1f2"
+down_revision: str | None = "a8c9d0e1f2a3"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
