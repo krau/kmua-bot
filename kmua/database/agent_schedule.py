@@ -33,6 +33,12 @@ class AgentScheduledTask(Base):
     is_group: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa.text("false")
     )
+    mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="agent",
+        server_default=sa.text("'agent'"),
+    )
     title: Mapped[str] = mapped_column(String(128), nullable=False)
     prompt: Mapped[str] = mapped_column(Text, nullable=False)
     schedule_type: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -89,6 +95,9 @@ class AgentScheduledTask(Base):
             f"status={self.status!r}, title={self.title!r})>"
         )
 
+MODE_AGENT = "agent"
+MODE_MESSAGE = "message"
+VALID_MODES = frozenset((MODE_AGENT, MODE_MESSAGE))
 
 SCHEDULE_TYPE_ONCE = "once"
 SCHEDULE_TYPE_CRON = "cron"
@@ -205,6 +214,7 @@ async def create_scheduled_task(
     prompt: str,
     schedule_type: str,
     next_run_at: datetime,
+    mode: str = MODE_AGENT,
     cron_expr: str | None = None,
     timezone: str = "Asia/Shanghai",
     thread_id: int | None = None,
@@ -219,6 +229,7 @@ async def create_scheduled_task(
         chat_id=chat_id,
         thread_id=thread_id,
         is_group=is_group,
+        mode=mode,
         title=title.strip()[:128],
         prompt=prompt.strip(),
         schedule_type=schedule_type,
@@ -285,6 +296,7 @@ async def update_scheduled_task(
     task_id: int,
     user_id: int,
     *,
+    mode: str | None = None,
     title: str | None = None,
     prompt: str | None = None,
     schedule_type: str | None = None,
@@ -300,6 +312,8 @@ async def update_scheduled_task(
     task = await session.get(AgentScheduledTask, task_id)
     if task is None or task.user_id != user_id:
         return None
+    if mode is not None:
+        task.mode = mode
     if title is not None:
         task.title = title.strip()[:128]
     if prompt is not None:
@@ -465,6 +479,9 @@ async def advance_misfired_task(
 
 __all__ = [
     "AgentScheduledTask",
+    "MODE_AGENT",
+    "MODE_MESSAGE",
+    "VALID_MODES",
     "SCHEDULE_TYPE_CRON",
     "SCHEDULE_TYPE_ONCE",
     "STATUS_ACTIVE",

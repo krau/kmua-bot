@@ -235,6 +235,8 @@ def test_alembic_migration_upgrade_and_downgrade() -> None:
             migration.upgrade()
         insp = sa.inspect(conn)
         assert insp.has_table(AgentScheduledTask.__tablename__)
+        col_names = {c["name"] for c in insp.get_columns(AgentScheduledTask.__tablename__)}
+        assert "mode" in col_names
         idx_names = {i["name"] for i in insp.get_indexes(AgentScheduledTask.__tablename__)}
         assert "ix_agent_scheduled_tasks_user_chat" in idx_names
         assert "ix_agent_scheduled_tasks_due_active" in idx_names
@@ -242,3 +244,41 @@ def test_alembic_migration_upgrade_and_downgrade() -> None:
         with Operations.context(MigrationContext.configure(conn)):
             migration.downgrade()
         assert not sa.inspect(conn).has_table(AgentScheduledTask.__tablename__)
+
+
+async def test_static_message_mode_skips_llm_and_quota(
+    schedule_db, monkeypatch
+) -> None:
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
+    task = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=-100123456,
+        is_group=True,
+        mode=agent_schedule.MODE_MESSAGE,
+        title="开会提醒",
+        prompt="半小时到了，准备开会",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_ONCE,
+        next_run_at=now,
+    )
+
+    sent: list[tuple[int, str, str]] = []
+
+    async def fake_deliver(chat_id: int, text: str, *, title: str, **_kw) -> bool:
+        sent.append((chat_id, title, text))
+        return True
+
+    async def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("LLM / quota must not be invoked for mode='message'")
+
+    monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
+    monkeypatch.setattr(quota, "can_start", fail_if_called)
+    monkeypatch.setattr(quota, "settle", fail_if_called)
+    monkeypatch.setattr(scheduler, "_deliver_scheduled_output", fake_deliver)
+
+    await scheduler.execute_scheduled_task(task, now=now)
+
+    assert sent == [(-100123456, "开会提醒", "半小时到了，准备开会")]
+    refreshed = await agent_schedule.get_scheduled_task(task.id)
+    assert refreshed is not None
+    assert refreshed.status == agent_schedule.STATUS_COMPLETED
+    assert refreshed.run_count == 1

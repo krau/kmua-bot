@@ -19,7 +19,7 @@ from kmua.common.safe_http import DEFAULT_MAX_BYTES, UnsafeUrlError, safe_downlo
 from kmua.logger import logger
 
 from .. import datatype
-from . import block, code_repo, io, send_ops, workspace
+from . import block, code_repo, io, workspace
 
 # method -> (pyrogram client method, allowed params, required params)
 _METHODS: dict[str, tuple[str, set[str], set[str]]] = {
@@ -94,7 +94,6 @@ def _session_key(ctx: RunContext[datatype.ContextDeps]) -> str:
 
 
 _KMUA_EXTENSIONS = {
-    "scheduleMessage",
     "blockUser",
 }
 
@@ -111,14 +110,6 @@ async def _call_kmua_extension(
     params: dict[str, Any],
     chat_id: int,
 ) -> str:
-    if method == "scheduleMessage":
-        text = params.get("text")
-        schedule_time = params.get("schedule_time")
-        if not text or not schedule_time:
-            return "Error: scheduleMessage requires text and schedule_time."
-        return await send_ops.schedule_message(
-            ctx, str(schedule_time), text=str(text), chat_id=chat_id
-        )
     if method == "blockUser":
         try:
             duration = int(params.get("duration_minutes") or 0)
@@ -398,7 +389,6 @@ async def tg(
     Media fields accept a public http(s) URL, a work:// file reference from this chat's workspace, or a kmua:// codebase file.
 
     kmua extensions:
-    - scheduleMessage: text, schedule_time (ISO 8601, must be in the future).
     - blockUser: duration_minutes (1-10080), reason (optional).
 
     Note: your text output is automatically sent as a reply to the current user --

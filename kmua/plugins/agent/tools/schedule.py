@@ -14,17 +14,19 @@ from pydantic_ai.tools import ToolDefinition
 
 from kmua import database
 from kmua.database.agent_schedule import (
+    MODE_AGENT,
+    MODE_MESSAGE,
     SCHEDULE_TYPE_CRON,
     SCHEDULE_TYPE_ONCE,
     STATUS_ACTIVE,
     STATUS_PAUSED,
-    AgentScheduledTask,
     compute_next_cron_run,
     ensure_utc,
     parse_run_at,
     validate_cron_expression,
     validate_timezone,
 )
+from kmua.database.agent_schedule import AgentScheduledTask
 from kmua.plugins.agent.schedule_config import get_schedule_config
 
 from .. import datatype
@@ -53,7 +55,7 @@ def _format_task_summary(task: AgentScheduledTask) -> str:
         else str(task.run_count)
     )
     line = (
-        f"- #{task.id} [{task.status}] {task.title} | {sched} | "
+        f"- #{task.id} [{task.status}|{task.mode}] {task.title} | {sched} | "
         f"next: {next_str} | runs: {runs}"
     )
     if task.last_error:
@@ -68,7 +70,7 @@ async def prepare_schedule_tools(
     cfg = get_schedule_config()
     if not cfg.enabled:
         return None
-    if ctx.deps.is_group_chat and not cfg.allow_groups:
+    if ctx.deps.is_group_chat and not (cfg.allow_groups or cfg.allow_group_messages):
         return None
     return tool_def
 
@@ -77,6 +79,7 @@ async def manage_scheduled_tasks(
     ctx: RunContext[datatype.ContextDeps],
     operation: Literal["create", "list", "update", "pause", "resume", "delete"],
     task_id: int | None = None,
+    mode: Literal["agent", "message"] | None = None,
     title: str | None = None,
     prompt: str | None = None,
     schedule_type: Literal["once", "cron"] | None = None,
@@ -85,28 +88,39 @@ async def manage_scheduled_tasks(
     timezone: str | None = None,
     max_runs: int | None = None,
 ) -> str:
-    """Create, list, update, pause, resume, or delete scheduled AI tasks.
+    """Create, list, update, pause, resume, or delete scheduled tasks and reminders.
 
-    Scheduled tasks run the AI agent automatically at the scheduled time and
-    send the result back to this chat (similar to Gemini Scheduled Actions).
+    Supports two execution modes:
+    - `mode="message"` (static reminder, 0 token cost): sends `prompt` verbatim
+      to this chat at the scheduled time without invoking the LLM. Use this for
+      simple one-shot or recurring reminders (e.g. "remind me in 30 minutes to
+      join the meeting" or "remind me every night at 23:00 to sleep").
+    - `mode="agent"` (AI task): wakes the background AI agent at the scheduled
+      time to search the web, fetch pages, or synthesize an answer and send the
+      result back to this chat (similar to Gemini Scheduled Actions).
 
     IMPORTANT guidelines when creating or updating a task:
+    - Always pick `mode="message"` when no live data or AI reasoning is needed
+      at trigger time; pick `mode="agent"` when the task needs web search,
+      live status checks, or dynamic summarization.
     - Always resolve relative times (like "tomorrow at 8am" or "in 2 hours")
       against the current time first (call `time_info` if unsure).
-    - Rewrite `prompt` into a completely self-contained instruction that makes
-      sense without prior conversation history (expand pronouns like "it" or
-      "that repo" into explicit names/URLs).
-    - If the user only wants to be notified when a condition is met (e.g.
-      "tell me only if there's a new release"), instruct the future run in
-      `prompt` to reply with `[NO_NOTIFY]` when there is nothing to report.
+    - For `mode="agent"`, rewrite `prompt` into a completely self-contained
+      instruction that makes sense without prior conversation history (expand
+      pronouns like "it" or "that repo" into explicit names/URLs).
+    - For `mode="agent"`, if the user only wants to be notified when a condition
+      is met (e.g. "tell me only if there's a new release"), instruct the future
+      run in `prompt` to reply with `[NO_NOTIFY]` when there is nothing to report.
 
     Args:
         operation: Action to perform: "create", "list", "update", "pause",
             "resume", or "delete".
         task_id: Required for "update", "pause", "resume", and "delete".
+        mode: "message" for static text reminders (0 token cost) or "agent" for
+            AI-executed tasks (defaults to "agent" on create if omitted).
         title: Short human-readable title (required for "create").
-        prompt: Self-contained instruction executed by the agent when due
-            (required for "create").
+        prompt: Exact reminder text (for mode="message") or self-contained AI
+            instruction (for mode="agent"). Required for "create".
         schedule_type: "once" for a one-time run, or "cron" for recurring
             (required for "create").
         run_at: ISO-8601 datetime string for "once" tasks, e.g.
@@ -135,6 +149,17 @@ async def manage_scheduled_tasks(
             return "Error: 'prompt' is required to create a scheduled task."
         if schedule_type not in (SCHEDULE_TYPE_ONCE, SCHEDULE_TYPE_CRON):
             return "Error: 'schedule_type' must be 'once' or 'cron'."
+        target_mode = mode or MODE_AGENT
+        if target_mode not in (MODE_AGENT, MODE_MESSAGE):
+            return "Error: 'mode' must be 'agent' or 'message'."
+        if ctx.deps.is_group_chat:
+            if target_mode == MODE_AGENT and not cfg.allow_groups:
+                return (
+                    "Error: AI-executed scheduled tasks (mode='agent') are disabled "
+                    "in group chats. Use mode='message' for static reminders."
+                )
+            if target_mode == MODE_MESSAGE and not cfg.allow_group_messages:
+                return "Error: Scheduled reminders are disabled in group chats."
 
         limit = cfg.max_per_user
         if limit > 0:
@@ -187,6 +212,7 @@ async def manage_scheduled_tasks(
             chat_id=chat_id,
             thread_id=thread_id,
             is_group=ctx.deps.is_group_chat,
+            mode=target_mode,
             title=title,
             prompt=prompt,
             schedule_type=schedule_type,
@@ -240,6 +266,17 @@ async def manage_scheduled_tasks(
         return f"Resumed scheduled task:\n{_format_task_summary(updated)}"
 
     # operation == "update"
+    target_mode = mode or existing.mode
+    if target_mode not in (MODE_AGENT, MODE_MESSAGE):
+        return "Error: 'mode' must be 'agent' or 'message'."
+    if ctx.deps.is_group_chat:
+        if target_mode == MODE_AGENT and not cfg.allow_groups:
+            return (
+                "Error: AI-executed scheduled tasks (mode='agent') are disabled "
+                "in group chats. Use mode='message' for static reminders."
+            )
+        if target_mode == MODE_MESSAGE and not cfg.allow_group_messages:
+            return "Error: Scheduled reminders are disabled in group chats."
     target_type = schedule_type or existing.schedule_type
     target_tz = (timezone or existing.timezone).strip()
     try:
@@ -286,6 +323,7 @@ async def manage_scheduled_tasks(
     updated = await database.update_scheduled_task(
         task_id,
         user_id,
+        mode=target_mode,
         title=title,
         prompt=prompt,
         schedule_type=target_type,

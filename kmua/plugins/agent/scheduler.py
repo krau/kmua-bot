@@ -24,15 +24,16 @@ from kmua import database
 from kmua.common.safe_http import is_safe_web_url
 from kmua.config import app_config
 from kmua.database.agent_schedule import (
+    MODE_MESSAGE,
     SCHEDULE_TYPE_CRON,
     SCHEDULE_TYPE_ONCE,
     STATUS_ACTIVE,
     STATUS_PAUSED,
-    AgentScheduledTask,
     compute_next_cron_run,
     ensure_utc,
     validate_timezone,
 )
+from kmua.database.agent_schedule import AgentScheduledTask
 from kmua.logger import logger
 from kmua.plugins.agent import provider, quota, safety, trace
 from kmua.plugins.agent.schedule_config import get_schedule_config
@@ -164,8 +165,11 @@ async def _deliver_scheduled_output(
     """Send scheduled task output to Telegram; returns False on permanent unreachability."""
     from kmua.bot.client import client
 
-    header = f"⏰ **{title}**\n\n"
-    full_md = header + text.strip()
+    body = text.strip()
+    if body == title.strip():
+        full_md = f"⏰ {body}"
+    else:
+        full_md = f"⏰ **{title}**\n\n{body}"
     kwargs: dict[str, Any] = {}
     if thread_id is not None:
         kwargs["message_thread_id"] = thread_id
@@ -255,6 +259,58 @@ async def execute_scheduled_task(
             next_run_at=None,
             force_status=STATUS_PAUSED,
         )
+        return
+
+    if task.mode == MODE_MESSAGE:
+        try:
+            delivered = await _deliver_scheduled_output(
+                task.chat_id,
+                task.prompt,
+                title=task.title,
+                thread_id=task.thread_id,
+            )
+            if not delivered:
+                await database.record_scheduled_task_failure(
+                    task.id,
+                    error="chat_unreachable",
+                    max_failures=1,
+                    next_run_at=None,
+                    force_status=STATUS_PAUSED,
+                )
+                logger.info(
+                    f"schedule: message task #{task.id} paused because chat "
+                    f"{task.chat_id} is unreachable"
+                )
+                return
+            next_run = _next_cron_after(task, ran_at)
+            completed = (
+                task.schedule_type == SCHEDULE_TYPE_ONCE or next_run is None
+            )
+            await database.record_scheduled_task_success(
+                task.id,
+                ran_at=ran_at,
+                next_run_at=next_run,
+                completed=completed,
+            )
+            logger.info(
+                f"schedule: sent static reminder #{task.id} ({task.title!r}) "
+                f"for user {task.user_id}"
+            )
+        except Exception as e:
+            logger.warning(
+                f"schedule: message task #{task.id} failed: {e.__class__.__name__}: {e}"
+            )
+            next_retry = (
+                compute_next_cron_run(task.cron_expr, task.timezone, after=ran_at)
+                if task.schedule_type == SCHEDULE_TYPE_CRON and task.cron_expr
+                else None
+            )
+            await database.record_scheduled_task_failure(
+                task.id,
+                error=f"{e.__class__.__name__}: {e}",
+                max_failures=cfg.max_failures,
+                next_run_at=next_retry,
+            )
         return
 
     subject = quota.Subject(
@@ -414,7 +470,7 @@ def _render_schedules_panel(
         return (
             "当前会话还没有定时任务。\n\n"
             "你可以直接用自然语言告诉我，例如：\n"
-            "「每天早上 8 点帮我搜一下 GitHub Trending 并总结」",
+            "「半小时后提醒我开会」或「每天早上 8 点帮我搜一下 GitHub Trending 并总结」",
             None,
         )
 
@@ -444,8 +500,9 @@ def _render_schedules_panel(
                 next_str = ensure_utc(task.next_run_at).strftime("%m-%d %H:%M UTC")
         else:
             next_str = "-"
+        mode_badge = "💬 提醒" if task.mode == MODE_MESSAGE else "🤖 AI"
         lines.append(
-            f"{icon} <b>#{task.id} {html.escape(task.title)}</b>\n"
+            f"{icon} <b>#{task.id} {html.escape(task.title)}</b> ({mode_badge})\n"
             f"   调度: {sched} | 下次: <code>{next_str}</code> | 已跑: {task.run_count}"
         )
         row: list[InlineKeyboardButton] = []
@@ -552,6 +609,8 @@ async def on_schedule_callback(
             )
         except Exception:
             pass
+
+
 
 
 _tool_registered = False

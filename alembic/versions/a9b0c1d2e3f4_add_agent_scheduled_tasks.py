@@ -39,6 +39,12 @@ def upgrade() -> None:
                 nullable=False,
                 server_default=sa.text("false"),
             ),
+            sa.Column(
+                "mode",
+                sa.String(length=16),
+                nullable=False,
+                server_default=sa.text("'agent'"),
+            ),
             sa.Column("title", sa.String(length=128), nullable=False),
             sa.Column("prompt", sa.Text(), nullable=False),
             sa.Column("schedule_type", sa.String(length=16), nullable=False),

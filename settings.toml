@@ -113,6 +113,7 @@ manyacg_setu_cd = 1
 # Agent 定时任务 (类似 Gemini Scheduled Actions)
 # agent_schedules_enabled = true
 # agent_schedule_allow_groups = false
+# agent_schedule_allow_group_messages = true
 # agent_schedule_max_per_user = 10
 # agent_schedule_min_interval_minutes = 30
 # agent_schedule_default_timezone = "Asia/Shanghai"

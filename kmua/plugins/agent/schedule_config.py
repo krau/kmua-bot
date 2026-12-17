@@ -29,6 +29,7 @@ def _raw(key: str, default: Any) -> Any:
 class ScheduleConfig:
     enabled: bool
     allow_groups: bool
+    allow_group_messages: bool
     max_per_user: int
     min_interval_minutes: int
     concurrency: int
@@ -43,6 +44,7 @@ def get_schedule_config() -> ScheduleConfig:
     return ScheduleConfig(
         enabled=bool(_raw("agent_schedules_enabled", True)),
         allow_groups=bool(_raw("agent_schedule_allow_groups", False)),
+        allow_group_messages=bool(_raw("agent_schedule_allow_group_messages", True)),
         max_per_user=int(_raw("agent_schedule_max_per_user", 10)),
         min_interval_minutes=int(_raw("agent_schedule_min_interval_minutes", 30)),
         concurrency=max(1, int(_raw("agent_schedule_concurrency", 3))),
