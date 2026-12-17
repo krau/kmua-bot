@@ -36,7 +36,6 @@ from kmua.database.agent_schedule import (
 from kmua.database.agent_schedule import AgentScheduledTask
 from kmua.logger import logger
 from kmua.plugins.agent import provider, quota, safety, trace
-from kmua.plugins.agent.schedule_config import get_schedule_config
 from kmua.plugins.agent.styling import convert_md_chunks
 from kmua.plugins.agent.tools.time import _difference, _now
 from kmua.plugins.agent.tools.web import _fetch_crawl_api, _fetch_http
@@ -53,7 +52,7 @@ _concurrency_limit: int = 0
 
 def _get_concurrency_semaphore() -> asyncio.Semaphore:
     global _concurrency_sem, _concurrency_limit
-    limit = get_schedule_config().concurrency
+    limit = app_config.agent_schedule_concurrency
     if _concurrency_sem is None or _concurrency_limit != limit:
         _concurrency_sem = asyncio.Semaphore(limit)
         _concurrency_limit = limit
@@ -230,8 +229,7 @@ async def execute_scheduled_task(
     global _schedule_agent
 
     ran_at = ensure_utc(now or datetime.now(UTC))
-    cfg = get_schedule_config()
-    grace_minutes = cfg.misfire_grace_minutes
+    grace_minutes = app_config.agent_schedule_misfire_grace_minutes
     if (
         grace_minutes > 0
         and task.next_run_at is not None
@@ -308,7 +306,7 @@ async def execute_scheduled_task(
             await database.record_scheduled_task_failure(
                 task.id,
                 error=f"{e.__class__.__name__}: {e}",
-                max_failures=cfg.max_failures,
+                max_failures=app_config.agent_schedule_max_failures,
                 next_run_at=next_retry,
             )
         return
@@ -358,7 +356,7 @@ async def execute_scheduled_task(
                         instructions=instructions or None,
                         usage_limits=safety.build_usage_limits(),
                     ),
-                    timeout=cfg.timeout,
+                    timeout=app_config.agent_schedule_timeout,
                 )
             except TimeoutError as e:
                 trace.mark_trace(session, status="timeout", error=e)
@@ -415,7 +413,7 @@ async def execute_scheduled_task(
             updated = await database.record_scheduled_task_failure(
                 task.id,
                 error=f"{e.__class__.__name__}: {e}",
-                max_failures=cfg.max_failures,
+                max_failures=app_config.agent_schedule_max_failures,
                 next_run_at=next_retry,
             )
             if updated is not None and updated.status == STATUS_PAUSED:
@@ -434,7 +432,7 @@ async def poll_scheduled_tasks() -> None:
     if not (
         app_config.agent
         and app_config.agent_model
-        and get_schedule_config().enabled
+        and app_config.agent_schedules_enabled
     ):
         return
 
@@ -536,7 +534,7 @@ async def schedules_command(
     _client: PyrogramClient, message: pyrogram.types.Message
 ) -> None:
     """List and manage the caller's scheduled agent tasks in this chat."""
-    if not (app_config.agent and get_schedule_config().enabled):
+    if not (app_config.agent and app_config.agent_schedules_enabled):
         return
     user = message.from_user
     chat = message.chat
@@ -560,7 +558,7 @@ async def on_schedule_callback(
     _client: PyrogramClient, callback_query: pyrogram.types.CallbackQuery
 ) -> None:
     """Handle Pause / Resume / Delete button clicks on /schedules."""
-    if not (app_config.agent and get_schedule_config().enabled):
+    if not (app_config.agent and app_config.agent_schedules_enabled):
         return
     caller = callback_query.from_user
     if not caller or not caller.id:
@@ -621,7 +619,7 @@ def register_schedule_tool() -> bool:
     global _tool_registered
     if _tool_registered:
         return True
-    if not (app_config.agent and get_schedule_config().enabled):
+    if not (app_config.agent and app_config.agent_schedules_enabled):
         return False
     from kmua.plugins.agent import agent as agent_module
     from kmua.plugins.agent.tools import manage_scheduled_tasks, prepare_schedule_tools

@@ -608,6 +608,18 @@ class _AppConfig(pydantic.BaseModel):
     # (default: public FxTwitter instance; self-hosted workers can replace it).
     fxembed_api_url: str = "https://api.fxtwitter.com"
 
+    # Agent scheduled tasks & reminders (Gemini Scheduled Actions style).
+    agent_schedules_enabled: bool = True
+    agent_schedule_allow_groups: bool = False
+    agent_schedule_allow_group_messages: bool = True
+    agent_schedule_max_per_user: int = pydantic.Field(default=10, ge=0)
+    agent_schedule_min_interval_minutes: int = pydantic.Field(default=30, ge=0)
+    agent_schedule_concurrency: int = pydantic.Field(default=3, ge=1)
+    agent_schedule_timeout: float = pydantic.Field(default=120.0, gt=0)
+    agent_schedule_misfire_grace_minutes: int = pydantic.Field(default=15, ge=0)
+    agent_schedule_max_failures: int = pydantic.Field(default=3, ge=1)
+    agent_schedule_default_timezone: str = "Asia/Shanghai"
+
 
 class _InternalConfig(pydantic.BaseModel):
     db_is_sqlite: bool = False

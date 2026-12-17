@@ -466,11 +466,12 @@ async def _try_broadcast(chat_id: int, text: str | None) -> None:
 
 async def agent_schedules_tick() -> None:
     """Poll due agent scheduled tasks and dispatch them."""
-    if not (app_config.agent and app_config.agent_model):
+    if not (
+        app_config.agent
+        and app_config.agent_model
+        and app_config.agent_schedules_enabled
+    ):
         return
-    from kmua.plugins.agent.schedule_config import get_schedule_config
     from kmua.plugins.agent.scheduler import poll_scheduled_tasks
 
-    if not get_schedule_config().enabled:
-        return
     await poll_scheduled_tasks()

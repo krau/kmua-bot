@@ -156,9 +156,7 @@ async def init_bot(client: Client = client):
         common_commands.append(
             BotCommand("forget", i18n.t("bot.cmd.forget", locale=app_config.lang))
         )
-        from kmua.plugins.agent.schedule_config import get_schedule_config
-
-        if get_schedule_config().enabled:
+        if app_config.agent_schedules_enabled:
             common_commands.append(
                 BotCommand(
                     "schedules",
@@ -278,17 +276,15 @@ async def init_bot(client: Client = client):
             minutes=1,
         )
 
-    if app_config.agent:
-        from kmua.plugins.agent.schedule_config import get_schedule_config
+    if app_config.agent and app_config.agent_schedules_enabled:
         from kmua.plugins.agent.scheduler import register_schedule_tool
 
-        if get_schedule_config().enabled:
-            register_schedule_tool()
-            common.jobqueue.add_interval_job(
-                "agent_schedules",
-                jobs.agent_schedules_tick,
-                seconds=30,
-            )
+        register_schedule_tool()
+        common.jobqueue.add_interval_job(
+            "agent_schedules",
+            jobs.agent_schedules_tick,
+            seconds=30,
+        )
 
     # 新成员验证: 重启后恢复进行中的会话; 周期 sweep 处理超时/停用/聊天删除
     await verify_plugin.load_active_sessions()

@@ -27,7 +27,7 @@ from kmua.database.agent_schedule import (
     validate_timezone,
 )
 from kmua.database.agent_schedule import AgentScheduledTask
-from kmua.plugins.agent.schedule_config import get_schedule_config
+from kmua.config import app_config
 
 from .. import datatype
 
@@ -67,10 +67,12 @@ async def prepare_schedule_tools(
     ctx: RunContext[datatype.ContextDeps], tool_def: ToolDefinition
 ) -> ToolDefinition | None:
     """Expose scheduled-task management only when enabled and allowed in this chat."""
-    cfg = get_schedule_config()
-    if not cfg.enabled:
+    if not app_config.agent_schedules_enabled:
         return None
-    if ctx.deps.is_group_chat and not (cfg.allow_groups or cfg.allow_group_messages):
+    if ctx.deps.is_group_chat and not (
+        app_config.agent_schedule_allow_groups
+        or app_config.agent_schedule_allow_group_messages
+    ):
         return None
     return tool_def
 
@@ -132,9 +134,8 @@ async def manage_scheduled_tasks(
     """
     user_id = ctx.deps.user_id
     chat_id = ctx.deps.chat_id
-    cfg = get_schedule_config()
-    default_tz = cfg.default_timezone
-    min_interval = cfg.min_interval_minutes
+    default_tz = app_config.agent_schedule_default_timezone
+    min_interval = app_config.agent_schedule_min_interval_minutes
 
     if operation == "list":
         tasks = await database.list_scheduled_tasks(user_id, chat_id=chat_id)
@@ -153,15 +154,15 @@ async def manage_scheduled_tasks(
         if target_mode not in (MODE_AGENT, MODE_MESSAGE):
             return "Error: 'mode' must be 'agent' or 'message'."
         if ctx.deps.is_group_chat:
-            if target_mode == MODE_AGENT and not cfg.allow_groups:
+            if target_mode == MODE_AGENT and not app_config.agent_schedule_allow_groups:
                 return (
                     "Error: AI-executed scheduled tasks (mode='agent') are disabled "
                     "in group chats. Use mode='message' for static reminders."
                 )
-            if target_mode == MODE_MESSAGE and not cfg.allow_group_messages:
+            if target_mode == MODE_MESSAGE and not app_config.agent_schedule_allow_group_messages:
                 return "Error: Scheduled reminders are disabled in group chats."
 
-        limit = cfg.max_per_user
+        limit = app_config.agent_schedule_max_per_user
         if limit > 0:
             active_count = await database.count_active_scheduled_tasks(user_id)
             if active_count >= limit:
@@ -270,12 +271,12 @@ async def manage_scheduled_tasks(
     if target_mode not in (MODE_AGENT, MODE_MESSAGE):
         return "Error: 'mode' must be 'agent' or 'message'."
     if ctx.deps.is_group_chat:
-        if target_mode == MODE_AGENT and not cfg.allow_groups:
+        if target_mode == MODE_AGENT and not app_config.agent_schedule_allow_groups:
             return (
                 "Error: AI-executed scheduled tasks (mode='agent') are disabled "
                 "in group chats. Use mode='message' for static reminders."
             )
-        if target_mode == MODE_MESSAGE and not cfg.allow_group_messages:
+        if target_mode == MODE_MESSAGE and not app_config.agent_schedule_allow_group_messages:
             return "Error: Scheduled reminders are disabled in group chats."
     target_type = schedule_type or existing.schedule_type
     target_tz = (timezone or existing.timezone).strip()
