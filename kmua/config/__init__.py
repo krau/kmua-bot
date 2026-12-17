@@ -275,15 +275,11 @@ class _AppConfig(pydantic.BaseModel):
     agent_model_multimodal_options: dict[str, Any] = {}
     agent_model_small_options: dict[str, Any] = {}
     agent_struct_model_options: dict[str, Any] = {}
-    # Conversation compaction: cheap passes first (clear old tool results),
-    # an LLM summary only if the history still does not fit. The threshold is
-    # the model's context window times the trigger ratio; 0 window disables
-    # compaction.
+    # Conversation compaction: in-place handoff summary on the conversation's
+    # own model and prompt prefix once estimated tokens exceed window * ratio.
+    # Setting window <= 0 disables compaction.
     agent_context_window_tokens: int = 128_000
     agent_context_compress_ratio: float = 0.8
-    agent_compaction_keep_messages: int = 20
-    agent_compaction_clear_tool_results: bool = True
-    agent_compaction_keep_pairs: int = 3
     agent_compaction_summarize: bool = True
     # Single-part clamp threshold as a fraction of the context window; scales
     # with the window so the guard stays correct when the model changes.

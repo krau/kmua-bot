@@ -1,12 +1,16 @@
-"""Conversation-history compaction.
+"""Conversation-history compaction via in-place handoff summary.
 
-Compaction delegates to pydantic-ai-harness's TieredCompaction: cheap
-zero-LLM passes first, an LLM summary last, stopping once the history fits
-the compression threshold (window x ratio). Two kmua invariants on top:
-- the pair-complete prefix before the last deferred (unresolved) tool call
-  is the only part compaction may touch (a pending ask_user answer must
-  still resolve);
-- multimodal content is trimmed to agent_multimodal_max_items afterwards.
+When the conversation exceeds ``agent_context_window_tokens`` x
+``agent_context_compress_ratio``, the main agent summarizes the entire prior
+history in place (same model, system prompt, tool schemas, and verbatim message
+prefix for prompt-cache hits) into a single handoff ``CompactionPart`` message.
+
+Two kmua invariants stay intact:
+- only the pair-complete prefix before the last deferred (unresolved) tool call
+  is compacted (a pending ask_user answer must still resolve);
+- on a fresh user turn, the current user prompt is kept verbatim after the
+  handoff summary so the model answers it immediately without re-asking;
+- multimodal content is trimmed to ``agent_multimodal_max_items`` afterwards.
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic_ai import Agent, ModelMessage
@@ -21,6 +26,7 @@ from pydantic_ai.messages import (
     MULTI_MODAL_CONTENT_TYPES,
     ModelRequest,
     RetryPromptPart,
+    SystemPromptPart,
     ToolCallPart,
     ToolReturnPart,
     UserContent,
@@ -29,12 +35,11 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RunUsage
-from pydantic_ai_harness.compaction import (
-    ClearToolResults,
-    SummarizingCompaction,
-    TieredCompaction,
-    compact_now,
+from pydantic_ai_harness.compaction._shared import (
+    estimate_context_tokens,
+    estimate_token_count,
 )
+from pydantic_ai_harness.compaction._summary import is_summary_part, summary_request
 
 from kmua.config import app_config
 from kmua.logger import logger
@@ -172,17 +177,54 @@ def _usage_delta(before: dict[str, int], usage: Any) -> RunUsage:
     )
 
 
+def _is_fresh_user_request(message: ModelMessage) -> bool:
+    """True when `message` is a pure user prompt starting a new turn."""
+    if not isinstance(message, ModelRequest):
+        return False
+    has_user_prompt = any(isinstance(p, UserPromptPart) for p in message.parts)
+    has_tool_return = any(
+        isinstance(p, (ToolReturnPart, RetryPromptPart)) for p in message.parts
+    )
+    return has_user_prompt and not has_tool_return
+
+
+def _is_only_summary(messages: Sequence[ModelMessage]) -> bool:
+    """True when `messages` already consists solely of a single handoff summary."""
+    if len(messages) != 1:
+        return False
+    only = messages[0]
+    return isinstance(only, ModelRequest) and bool(only.parts) and all(
+        is_summary_part(p) for p in only.parts
+    )
+
+
+def _extract_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
+    """Preserve any explicit standing `SystemPromptPart`s from summarized messages."""
+    parts: list[SystemPromptPart] = []
+    for msg in messages:
+        if isinstance(msg, ModelRequest):
+            for part in msg.parts:
+                if isinstance(part, SystemPromptPart):
+                    parts.append(part)
+    return parts
+
+
 @dataclass
-class InPlaceSummarizingCompaction(SummarizingCompaction):
-    """SummarizingCompaction whose summary runs through the main agent itself.
+class _HandoffContext:
+    model: Model
+    deps: object | None
+    usage: RunUsage
+
+
+@dataclass
+class InPlaceSummarizingCompaction:
+    """In-place handoff summarizer running through the main agent itself.
 
     The summary request is built by the agent's graph from the same system
-    prompt, tool schemas, and verbatim history as the conversation - a
-    byte-identical cache prefix - plus the summary instruction. Some
-    OpenAI-compatible gateways reject ``tool_choice='none'``, so use ``auto``
-    and abort before executing any tool call the model may still emit. Other
-    harness mechanisms (incremental anchoring, safe cutoffs,
-    keep_user_messages, receipts, pinning) are inherited unchanged.
+    prompt, tool schemas, and verbatim history as the conversation — a
+    byte-identical cache prefix — plus the handoff instruction. Some
+    OpenAI-compatible gateways reject ``tool_choice='none'``, so we use
+    ``auto`` and abort before executing any tool call the model may still emit.
     """
 
     agent: Any = None
@@ -190,7 +232,7 @@ class InPlaceSummarizingCompaction(SummarizingCompaction):
     async def _summarize(
         self,
         messages: list[ModelMessage],
-        ctx,
+        ctx: Any,
         *,
         previous_summary: str | None = None,
     ) -> str:
@@ -244,49 +286,6 @@ class InPlaceSummarizingCompaction(SummarizingCompaction):
         return ""
 
 
-def build_compaction_strategy(agent: Any | None = None) -> TieredCompaction | None:
-    """Cheap zero-LLM tiers first (clear old tool results), LLM summarization
-    last, escalating only while the history exceeds the compression threshold
-    (``agent_context_window_tokens`` x ``agent_context_compress_ratio``).
-    The summarize tier needs the main agent (its summary run reproduces the
-    conversation's request shape for prompt-cache hits); without it the tier
-    is skipped. Returns None when compaction is disabled (window <= 0) or
-    every tier is disabled.
-    """
-    window = app_config.agent_context_window_tokens
-    if window <= 0:
-        return None
-    target = max(1, int(window * app_config.agent_context_compress_ratio))
-    tiers: list[object] = []
-    if app_config.agent_compaction_clear_tool_results:
-        tiers.append(
-            ClearToolResults(
-                max_tokens=1,  # trigger bypassed inside TieredCompaction
-                keep_pairs=app_config.agent_compaction_keep_pairs,
-            )
-        )
-    if app_config.agent_compaction_summarize:
-        if agent is None:
-            logger.warning(
-                "compaction: summarize tier skipped (no main agent available)"
-            )
-        else:
-            tiers.append(
-                InPlaceSummarizingCompaction(
-                    agent=agent,
-                    model=None,  # inherits the run model (ctx.model)
-                    max_messages=1,  # trigger bypassed inside TieredCompaction
-                    keep_messages=app_config.agent_compaction_keep_messages,
-                )
-            )
-    if not tiers:
-        return None
-    return TieredCompaction(
-        tiers=tiers,  # type: ignore[arg-type]
-        target_tokens=target,
-    )
-
-
 # Re-entrancy guard: the summary run goes through the main agent, whose
 # ProcessHistory would call compact_history again in the same task. The
 # ContextVar scopes the flag per task, so concurrent compactions from
@@ -301,16 +300,13 @@ async def compact_history(
     agent: Any | None = None,
     usage: RunUsage | None = None,
 ) -> list[ModelMessage]:
-    """Compact a conversation history with the configured strategy.
+    """Compact conversation history via a full in-place handoff summary.
 
-    Only the pair-complete prefix before the last deferred (unresolved) tool
-    call is compacted; the deferred call and everything after it survive
-    verbatim, so a pending ask_user answer can still resolve. Multimodal
-    content is trimmed after compaction. ``model`` is the run's model, ``deps``
-    carries the run's instructions (the summary run reuses them as its system
-    prompt), and ``agent`` is the main agent whose request shape the summary
-    run reproduces for prompt-cache hits, and ``usage`` is the run's RunUsage
-    the summary call is billed to.
+    When estimated context tokens exceed ``agent_context_window_tokens`` x
+    ``agent_context_compress_ratio``, the entire prior history (everything
+    before an unresolved deferred tool call, and before the current fresh user
+    prompt if one is at the tail) is summarized in place on the same model and
+    prefix, replacing all prior messages with a single handoff summary.
     """
     if not messages:
         return []
@@ -318,39 +314,78 @@ async def compact_history(
         # Re-entrant call from the summary run's ProcessHistory (same task):
         # skip, the in-flight compaction is this call's own ancestor.
         return list(messages)
-    strategy = build_compaction_strategy(agent)
-    if strategy is None:
-        return list(messages)
-    if model is None:
-        return list(messages)
 
-    deferred_idx = find_deferred_tool_call_index(messages)
-    prefix = messages if deferred_idx is None else messages[:deferred_idx]
-    tail: list[ModelMessage] = (
-        [] if deferred_idx is None else list(messages[deferred_idx:])
-    )
-    if not prefix:
-        return list(messages)
-
-    token = _compacting_ctx.set(True)
-    try:
-        compacted = await compact_now(
-            strategy, list(prefix), model=model, deps=deps, usage=usage
+    result: list[ModelMessage] = list(messages)
+    window = app_config.agent_context_window_tokens
+    if (
+        window > 0
+        and app_config.agent_compaction_summarize
+        and model is not None
+        and agent is not None
+    ):
+        target = max(1, int(window * app_config.agent_context_compress_ratio))
+        deferred_idx = find_deferred_tool_call_index(messages)
+        prefix: list[ModelMessage] = (
+            list(messages) if deferred_idx is None else list(messages[:deferred_idx])
         )
-    except Exception as e:
-        logger.error(f"compact_history failed: {e.__class__.__name__} - {e}")
-        return list(messages)
-    finally:
-        _compacting_ctx.reset(token)
+        tail: list[ModelMessage] = (
+            [] if deferred_idx is None else list(messages[deferred_idx:])
+        )
 
-    result: list[ModelMessage] = compacted + tail
+        estimated = estimate_context_tokens(prefix) if prefix else 0
+        if prefix and estimated > target:
+            if not tail and _is_fresh_user_request(prefix[-1]):
+                to_summarize = prefix[:-1]
+                current_turn: list[ModelMessage] = [prefix[-1]]
+            else:
+                to_summarize = prefix
+                current_turn = []
+
+            if to_summarize and not _is_only_summary(to_summarize):
+                summarizer = InPlaceSummarizingCompaction(agent=agent)
+                ctx = _HandoffContext(
+                    model=model,
+                    deps=deps,
+                    usage=usage if usage is not None else RunUsage(),
+                )
+                token = _compacting_ctx.set(True)
+                try:
+                    summary = await summarizer._summarize(to_summarize, ctx)
+                except Exception as e:
+                    logger.error(
+                        f"compact_history failed: {e.__class__.__name__} - {e}"
+                    )
+                    summary = ""
+                finally:
+                    _compacting_ctx.reset(token)
+
+                if summary:
+                    standing_parts = _extract_system_prompts(to_summarize)
+                    standing: list[ModelMessage] = (
+                        [ModelRequest(parts=standing_parts)] if standing_parts else []
+                    )
+                    handoff_msg = summary_request(
+                        summary, created_at=datetime.now(UTC)
+                    )
+                    result = [*standing, handoff_msg, *current_turn, *tail]
+                    after_est = estimate_token_count(result)
+                    logger.info(
+                        f"compaction: handoff summarized {len(messages)} -> "
+                        f"{len(result)} messages ({estimated} -> ~{after_est} "
+                        f"est. tokens, target={target})"
+                    )
+                else:
+                    logger.warning(
+                        "compaction: handoff summary returned empty; keeping history unchanged"
+                    )
+
     if app_config.agent_multimodal_max_items > 0:
         result = truncate_multimodal(result, app_config.agent_multimodal_max_items)
     return result
 
 
 __all__ = [
-    "build_compaction_strategy",
+    "InPlaceSummarizingCompaction",
     "compact_history",
     "find_deferred_tool_call_index",
     "truncate_multimodal",
