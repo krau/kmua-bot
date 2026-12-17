@@ -271,15 +271,23 @@ async def test_static_message_mode_skips_llm_and_quota(
         next_run_at=now,
     )
 
-    sent: list[tuple[int, str, str]] = []
+    sent: list[tuple[int, str, str, str | None]] = []
 
-    async def fake_deliver(chat_id: int, text: str, *, title: str, **_kw) -> bool:
-        sent.append((chat_id, title, text))
+    async def fake_deliver(
+        chat_id: int,
+        text: str,
+        *,
+        title: str,
+        creator_label: str | None = None,
+        **_kw,
+    ) -> bool:
+        sent.append((chat_id, title, text, creator_label))
         return True
 
     async def fail_if_called(*_args, **_kwargs):
         raise AssertionError("LLM / quota must not be invoked for mode='message'")
 
+    monkeypatch.setattr(app_config, "agent_schedule_allow_group_messages", True)
     monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
     monkeypatch.setattr(quota, "can_start", fail_if_called)
     monkeypatch.setattr(quota, "settle", fail_if_called)
@@ -287,7 +295,9 @@ async def test_static_message_mode_skips_llm_and_quota(
 
     await scheduler.execute_scheduled_task(task, now=now)
 
-    assert sent == [(-100123456, "开会提醒", "半小时到了，准备开会")]
+    assert len(sent) == 1
+    assert sent[0][:3] == (-100123456, "开会提醒", "半小时到了，准备开会")
+    assert sent[0][3] is not None and "tg://user?id=1001" in sent[0][3]
     refreshed = await agent_schedule.get_scheduled_task(task.id)
     assert refreshed is not None
     assert refreshed.status == agent_schedule.STATUS_COMPLETED
@@ -507,3 +517,161 @@ async def test_resume_blocks_max_runs_exhausted_and_user_limit(
         dm_ctx, operation="resume", task_id=failed_task.id
     )
     assert res_limit.startswith("Error:") and "limit reached" in res_limit
+
+
+async def test_prompt_length_limits_and_mode_downgrade(schedule_db) -> None:
+    dm_ctx = _make_tool_ctx(user_id=1001, chat_id=1001, is_group_chat=False)
+    future_iso = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
+
+    too_long_msg = await manage_scheduled_tasks(
+        dm_ctx,
+        operation="create",
+        mode="message",
+        title="超长提醒",
+        prompt="a" * (agent_schedule.MAX_PROMPT_LEN_MESSAGE + 1),
+        schedule_type="once",
+        run_at=future_iso,
+    )
+    assert too_long_msg.startswith("Error:") and "exceeds the maximum" in too_long_msg
+
+    too_long_agent = await manage_scheduled_tasks(
+        dm_ctx,
+        operation="create",
+        mode="agent",
+        title="超长AI",
+        prompt="b" * (agent_schedule.MAX_PROMPT_LEN_AGENT + 1),
+        schedule_type="once",
+        run_at=future_iso,
+    )
+    assert (
+        too_long_agent.startswith("Error:")
+        and "exceeds the maximum" in too_long_agent
+    )
+
+    # 1500-char agent prompt succeeds, then switching mode -> message must be rejected.
+    ok_agent = await manage_scheduled_tasks(
+        dm_ctx,
+        operation="create",
+        mode="agent",
+        title="长AI任务",
+        prompt="c" * 1500,
+        schedule_type="once",
+        run_at=future_iso,
+    )
+    assert ok_agent.startswith("Created scheduled task:")
+    tasks = await agent_schedule.list_scheduled_tasks(1001, chat_id=1001)
+    switch_err = await manage_scheduled_tasks(
+        dm_ctx,
+        operation="update",
+        task_id=tasks[0].id,
+        mode="message",
+    )
+    assert switch_err.startswith("Error:") and "exceeds the maximum" in switch_err
+
+
+async def test_group_per_chat_limit_and_admin_can_delete_others(
+    schedule_db, monkeypatch
+) -> None:
+    import pyrogram.enums
+
+    monkeypatch.setattr(app_config, "agent_schedule_allow_group_messages", True)
+    monkeypatch.setattr(app_config, "agent_schedule_max_per_chat", 2)
+    monkeypatch.setattr(app_config, "agent_schedule_max_per_user", 10)
+
+    future_iso = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
+    chat_id = -100777
+    ctx_u1 = _make_tool_ctx(user_id=1001, chat_id=chat_id, is_group_chat=True)
+    ctx_u2 = _make_tool_ctx(user_id=2002, chat_id=chat_id, is_group_chat=True)
+    ctx_u3 = _make_tool_ctx(user_id=3003, chat_id=chat_id, is_group_chat=True)
+
+    r1 = await manage_scheduled_tasks(
+        ctx_u1,
+        operation="create",
+        mode="message",
+        title="提醒1",
+        prompt="hi1",
+        schedule_type="once",
+        run_at=future_iso,
+    )
+    r2 = await manage_scheduled_tasks(
+        ctx_u2,
+        operation="create",
+        mode="message",
+        title="提醒2",
+        prompt="hi2",
+        schedule_type="once",
+        run_at=future_iso,
+    )
+    assert r1.startswith("Created") and r2.startswith("Created")
+
+    r3 = await manage_scheduled_tasks(
+        ctx_u3,
+        operation="create",
+        mode="message",
+        title="提醒3",
+        prompt="hi3",
+        schedule_type="once",
+        run_at=future_iso,
+    )
+    assert r3.startswith("Error:") and "Group scheduled task limit reached" in r3
+
+    # Admin view lists all tasks in the group with creator attribution.
+    all_group_tasks = await agent_schedule.list_chat_scheduled_tasks(chat_id)
+    assert len(all_group_tasks) == 2
+    panel_text, _ = scheduler._render_schedules_panel(
+        all_group_tasks, show_owner=True, owner_names={1001: "Alice", 2002: "Bob"}
+    )
+    assert "管理员视图" in panel_text
+    assert "Alice" in panel_text and "Bob" in panel_text
+
+    # Non-admin user 3003 cannot delete user 1001's task via callback; admin 9009 can.
+    target_id = all_group_tasks[0].id
+    answers: list[tuple[str, bool]] = []
+
+    class _FakeMessage:
+        chat = SimpleNamespace(id=chat_id, type=pyrogram.enums.ChatType.SUPERGROUP)
+
+        async def edit_text(self, *_a, **_kw):
+            pass
+
+    class _FakeCallback:
+        def __init__(self, uid: int, data: str):
+            self.from_user = SimpleNamespace(id=uid)
+            self.data = data
+            self.message = _FakeMessage()
+
+        async def answer(self, text: str, show_alert: bool = False):
+            answers.append((text, show_alert))
+
+    async def fake_is_admin(_client, _cid: int, uid: int) -> bool:
+        return uid == 9009
+
+    monkeypatch.setattr(scheduler, "_is_group_admin", fake_is_admin)
+    monkeypatch.setattr(app_config, "agent", True)
+    monkeypatch.setattr(app_config, "agent_schedules_enabled", True)
+
+    await scheduler.on_schedule_callback(
+        None, _FakeCallback(3003, f"agent_sched:delete:{target_id}")  # type: ignore[arg-type]
+    )
+    assert answers[-1] == ("任务不存在或无权操作。", True)
+    assert await agent_schedule.get_scheduled_task(target_id) is not None
+
+    await scheduler.on_schedule_callback(
+        None, _FakeCallback(9009, f"agent_sched:delete:{target_id}")  # type: ignore[arg-type]
+    )
+    assert answers[-1] == (f"已删除任务 #{target_id}", False)
+    assert await agent_schedule.get_scheduled_task(target_id) is None
+
+
+def test_group_messages_disabled_by_default() -> None:
+    from kmua.config import _AppConfig
+
+    cfg = _AppConfig(
+        token="123:abc",
+        api_id=1,
+        api_hash="hash",
+        owners=[1],
+    )
+    assert cfg.agent_schedule_allow_groups is False
+    assert cfg.agent_schedule_allow_group_messages is False
+    assert cfg.agent_schedule_max_per_chat == 15
