@@ -462,3 +462,15 @@ async def _try_broadcast(chat_id: int, text: str | None) -> None:
         logger.warning(
             f"rss: broadcast to chat {chat_id} failed: {e.__class__.__name__}: {e}"
         )
+
+
+async def agent_schedules_tick() -> None:
+    """Poll due agent scheduled tasks and dispatch them."""
+    if not (app_config.agent and app_config.agent_model):
+        return
+    from kmua.plugins.agent.schedule_config import get_schedule_config
+    from kmua.plugins.agent.scheduler import poll_scheduled_tasks
+
+    if not get_schedule_config().enabled:
+        return
+    await poll_scheduled_tasks()

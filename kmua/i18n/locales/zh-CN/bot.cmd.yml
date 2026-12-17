@@ -32,3 +32,4 @@ bot:
     reload: 重载配置文件
     infographic: 渲染信息图
     rss: 管理 RSS 订阅
+    schedules: 管理 AI 定时任务

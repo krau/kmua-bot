@@ -20,6 +20,7 @@ if config.config_file_name is not None:
 # add your model's MetaData object here
 # for 'autogenerate' support
 from kmua.database.models import Base
+from kmua.database.agent_schedule import AgentScheduledTask  # noqa: F401
 
 target_metadata = Base.metadata
 
