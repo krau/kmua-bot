@@ -1,9 +1,9 @@
 """Background executor and Telegram UI for Agent scheduled tasks.
 
-Independent of the conversational chat agent (`kmua.plugins.agent.agent`):
-scheduled runs execute with a dedicated, read-only toolset (time, web search,
-web fetch) and never expose `manage_scheduled_tasks` or shell/write tools so a
-runaway prompt cannot spawn recursive schedules or mutate local workspaces.
+Executes `mode="agent"` tasks through the real conversational message pipeline
+(`kmua.plugins.agent.agent` + `runner.run_agent`) with read-only conversation
+history, full toolset (minus `manage_scheduled_tasks` and `ask_user`), per-chat
+and per-conversation locking, and crash-safe claim-before-run scheduling.
 """
 
 from __future__ import annotations
@@ -11,21 +11,21 @@ from __future__ import annotations
 import asyncio
 import html
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pyrogram
 import pyrogram.enums
 import pyrogram.errors
-from pydantic_ai import Agent, ModelRetry, RunContext
-from pydantic_ai_harness.guardrails import OutputGuardrail, ToolGuardrail
+from pydantic_ai import ModelMessage
 from pyrogram.client import Client as PyrogramClient
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from kmua import common, database
-from kmua.common.safe_http import is_safe_web_url
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.database.agent_schedule import (
+    AgentScheduledTask,
     MODE_MESSAGE,
     SCHEDULE_TYPE_CRON,
     SCHEDULE_TYPE_ONCE,
@@ -35,21 +35,24 @@ from kmua.database.agent_schedule import (
     ensure_utc,
     validate_timezone,
 )
-from kmua.database.agent_schedule import AgentScheduledTask
 from kmua.logger import logger
-from kmua.plugins.agent import provider, quota, safety, trace
+from kmua.plugins.agent import datatype, quota, runner, state
 from kmua.plugins.agent.styling import convert_md_chunks
-from kmua.plugins.agent.tools.time import _difference, _now
-from kmua.plugins.agent.tools.web import _fetch_crawl_api, _fetch_http
-from kmua.plugins.agent.websearch import SearchError, search_web
 from kmua.plugins.agent.whitelist import is_chat_allowed
 
 NO_NOTIFY_TOKEN = "[NO_NOTIFY]"
 _MAX_TERMINAL_TASKS_SHOWN = 5
+_MAX_CHAT_SCHEDULE_LOCKS = 512
 
-_schedule_agent: Agent[None, str] | None = None
-_schedule_agent_key: tuple[Any, ...] | None = None
+_PERMANENT_SEND_ERRORS = (
+    pyrogram.errors.ChatWriteForbidden,
+    pyrogram.errors.ChannelPrivate,
+    pyrogram.errors.UserIsBlocked,
+    pyrogram.errors.PeerIdInvalid,
+)
+
 _inflight_task_ids: set[int] = set()
+_chat_schedule_locks: dict[int, asyncio.Lock] = {}
 _concurrency_sem: asyncio.Semaphore | None = None
 _concurrency_limit: int = 0
 
@@ -63,105 +66,103 @@ def _get_concurrency_semaphore() -> asyncio.Semaphore:
     return _concurrency_sem
 
 
-async def _tool_time_info(
-    _ctx: RunContext[None],
-    operation: str = "now",
-    time1: str | None = None,
-    time2: str | None = None,
-    timezone_name: str = "Asia/Shanghai",
-) -> str:
-    """Get the current date/time or compute the difference between two timestamps."""
-    if operation == "difference":
-        if not time1 or not time2:
-            return "Error: 'difference' requires both time1 and time2."
-        res = await _difference(time1, time2)
-        return res.message if res.success else f"Error: {res.message}"
-    res = await _now(timezone_name, "both")
-    return res.message if res.success else f"Error: {res.message}"
+def _get_chat_schedule_lock(chat_id: int) -> asyncio.Lock:
+    """Per-chat serialization lock so two scheduled tasks never interleave in one chat."""
+    lock = _chat_schedule_locks.get(chat_id)
+    if lock is None:
+        if len(_chat_schedule_locks) >= _MAX_CHAT_SCHEDULE_LOCKS:
+            for existing_chat_id, existing in list(_chat_schedule_locks.items()):
+                if not existing.locked():
+                    del _chat_schedule_locks[existing_chat_id]
+        lock = asyncio.Lock()
+        _chat_schedule_locks[chat_id] = lock
+    return lock
 
 
-async def _tool_web_search(
-    _ctx: RunContext[None],
-    query: str,
-    max_results: int = 5,
-) -> str:
-    """Search the public web for up-to-date information."""
-    q = (query or "").strip()
-    if not q:
-        raise ModelRetry("Search query must not be empty.")
-    clamped = max(1, min(10, max_results))
-    try:
-        response = await search_web(q, clamped)
-    except SearchError as e:
-        return f"Search error: {e}"
-    parts: list[str] = []
-    if response.answer:
-        parts.append(f"Summary: {response.answer}")
-    for idx, hit in enumerate(response.results, start=1):
-        snippet = (hit.snippet or "").strip()
-        parts.append(f"{idx}. {hit.title}\n   {hit.url}\n   {snippet}")
-    return "\n\n".join(parts) if parts else "No search results found."
+class _SyntheticScheduleMessage:
+    """Lightweight Message proxy for headless scheduled runs through `runner.run_agent`.
+
+    Provides the subset of Pyrogram `Message` attributes and `reply_text`
+    needed by `runner.run_agent`, `output.reply_output`, `TypingKeepAlive`,
+    `quota.subject_of`, and agent tools, while routing replies straight to
+    `client.send_message` without a `reply_to_message_id`.
+    """
+
+    def __init__(
+        self,
+        client: PyrogramClient,
+        *,
+        chat_id: int,
+        user_id: int,
+        is_group: bool,
+        thread_id: int | None,
+        text: str,
+    ) -> None:
+        self._client = client
+        self.id: int | None = None
+        self.chat = SimpleNamespace(
+            id=chat_id,
+            type=(
+                pyrogram.enums.ChatType.SUPERGROUP
+                if is_group
+                else pyrogram.enums.ChatType.PRIVATE
+            ),
+        )
+        if user_id in quota.PSEUDO_USER_IDS:
+            self.from_user = None
+            self.sender_chat = SimpleNamespace(id=user_id)
+        else:
+            self.from_user = SimpleNamespace(id=user_id)
+            self.sender_chat = None
+        self.message_thread_id = thread_id
+        self.direct_messages_topic_id = None
+        self.text = text
+        self.caption = None
+        self.photo = None
+        self.document = None
+        self.reply_to_message = None
+        self.reply_to_message_id = None
+        self.reply_to_top_message_id = None
+        self.unreachable: bool = False
+
+    async def reply_text(self, text: str, **kwargs: Any) -> Any:
+        send_kwargs = dict(kwargs)
+        send_kwargs.pop("quote", None)
+        if self.message_thread_id is not None and "message_thread_id" not in send_kwargs:
+            send_kwargs["message_thread_id"] = self.message_thread_id
+        try:
+            return await self._client.send_message(self.chat.id, text, **send_kwargs)
+        except pyrogram.errors.FloodWait as e:
+            await asyncio.sleep(int(getattr(e, "value", 1)) + 1)
+            return await self._client.send_message(self.chat.id, text, **send_kwargs)
+        except _PERMANENT_SEND_ERRORS:
+            self.unreachable = True
+            raise
 
 
-async def _tool_web_fetch(_ctx: RunContext[None], url: str) -> str:
-    """Fetch a public http(s) web page and return its extracted text."""
-    if not url.startswith(("http://", "https://")):
-        raise ModelRetry("URL must start with http:// or https://")
-    if not await asyncio.to_thread(is_safe_web_url, url):
-        raise ModelRetry("URL is not a public internet address.")
-    if app_config.agent_crawl_api_url:
-        res = await _fetch_crawl_api(url)
-    else:
-        res = await _fetch_http(url)
-    if not res.success:
-        return f"Fetch error: {res.error or 'unknown error'}"
-    return res.content or "(empty page)"
+def _get_runtime_pipeline() -> tuple[Any, Any, Any, Any, Any]:
+    """Return `(client, agent, model, multimodal_model, powermemory)` for live runs."""
+    from kmua.bot.client import client
+    from kmua.plugins.agent import agent as agent_module
 
-
-def _schedule_agent_config_key() -> tuple[Any, ...]:
     return (
-        app_config.agent_model,
-        repr(app_config.agent_model_options),
-        app_config.agent_secret_masking,
+        client,
+        agent_module.agent,
+        agent_module.model,
+        agent_module.multimodal_model,
+        agent_module.powermemory,
     )
-
-
-def _make_schedule_agent() -> Agent[None, str]:
-    assert app_config.agent_model is not None, "agent_model must be set"
-    caps: list[Any] = [trace.AgentTraceCapability()]
-    if app_config.agent_secret_masking:
-        caps.append(ToolGuardrail(result_guard=safety.scrub_tool_result))
-        caps.append(OutputGuardrail(guard=safety.scrub_output))
-    return Agent(
-        model=provider.make_chat_model(app_config.agent_model),
-        model_settings=provider.make_model_settings(app_config.agent_model_options),
-        output_type=str,
-        tools=[_tool_time_info, _tool_web_search, _tool_web_fetch],
-        capabilities=caps,
-        retries=2,
-    )
-
-
-def _get_schedule_agent() -> Agent[None, str]:
-    global _schedule_agent, _schedule_agent_key
-    key = _schedule_agent_config_key()
-    if _schedule_agent is None or (
-        _schedule_agent_key is not None and _schedule_agent_key != key
-    ):
-        _schedule_agent = _make_schedule_agent()
-        _schedule_agent_key = key
-    return _schedule_agent
 
 
 def build_scheduled_prompt(task: AgentScheduledTask, now: datetime) -> str:
-    """Build the self-contained prompt fed to the background schedule agent."""
+    """Build the self-contained prompt fed to the main agent for a scheduled trigger."""
     try:
         tz = validate_timezone(task.timezone)
         local_now = ensure_utc(now).astimezone(tz).strftime("%Y-%m-%d %H:%M:%S %Z")
     except ValueError:
         local_now = ensure_utc(now).isoformat()
     return (
-        f"你正在执行一个用户预设的定时任务。\n"
+        f"[定时任务触发]\n"
         f"- 任务标题: {task.title}\n"
         f"- 当前触发时间: {local_now}\n"
         f"- 调度类型: {task.schedule_type}"
@@ -170,7 +171,7 @@ def build_scheduled_prompt(task: AgentScheduledTask, now: datetime) -> str:
         f"任务指令:\n{task.prompt}\n\n"
         f"要求:\n"
         f"1. 直接完成任务并给出清晰、简洁的结果，不需要寒暄或复述任务元数据。\n"
-        f"2. 如果任务指令明确要求仅在满足某条件时通知且当前不满足条件，请只回复 `{NO_NOTIFY_TOKEN}`。\n"
+        f"2. 如果任务指令明确要求仅在满足某条件时通知且当前不满足条件，请直接调用 `EndTurn` 结束本轮（或仅回复 `{NO_NOTIFY_TOKEN}`）。\n"
         f"3. 不要向用户追问，直接基于现有信息与可用工具给出本次执行结果。"
     )
 
@@ -218,6 +219,20 @@ async def _is_group_admin(
         return False
 
 
+async def _resolve_task_lang(task: AgentScheduledTask) -> str:
+    """Best-effort locale lookup for scheduled runs."""
+    try:
+        if task.is_group:
+            cfg = await database.get_chat_config(task.chat_id)
+        else:
+            cfg = await database.get_user_config(task.user_id)
+        if cfg is not None and getattr(cfg, "lang", None):
+            return cfg.lang
+    except Exception:
+        pass
+    return "zh"
+
+
 async def _deliver_scheduled_output(
     chat_id: int,
     text: str,
@@ -226,7 +241,7 @@ async def _deliver_scheduled_output(
     thread_id: int | None = None,
     creator_label: str | None = None,
 ) -> bool:
-    """Send scheduled task output to Telegram; returns False on permanent unreachability."""
+    """Send static reminder output to Telegram; returns False on permanent unreachability."""
     from kmua.bot.client import client
 
     body = text.strip()
@@ -246,12 +261,7 @@ async def _deliver_scheduled_output(
         except pyrogram.errors.FloodWait as e:
             await asyncio.sleep(int(getattr(e, "value", 1)) + 1)
             await client.send_message(chat_id, plain, entities=entities, **kwargs)
-        except (
-            pyrogram.errors.ChatWriteForbidden,
-            pyrogram.errors.ChannelPrivate,
-            pyrogram.errors.UserIsBlocked,
-            pyrogram.errors.PeerIdInvalid,
-        ):
+        except _PERMANENT_SEND_ERRORS:
             return False
         except Exception as e:
             logger.warning(
@@ -289,10 +299,27 @@ def _next_cron_after(task: AgentScheduledTask, after: datetime) -> datetime | No
     return compute_next_cron_run(task.cron_expr, task.timezone, after=after)
 
 
+async def _claim_for_execution(
+    task: AgentScheduledTask, ran_at: datetime
+) -> AgentScheduledTask | None:
+    """Atomically advance `next_run_at` before running so a crash never replays."""
+    if task.next_run_at is None:
+        return None
+    next_run = _next_cron_after(task, ran_at)
+    completed = task.schedule_type == SCHEDULE_TYPE_ONCE or next_run is None
+    return await database.claim_scheduled_task(
+        task.id,
+        expected_next_run_at=task.next_run_at,
+        ran_at=ran_at,
+        next_run_at=next_run,
+        completed=completed,
+    )
+
+
 async def execute_scheduled_task(
     task: AgentScheduledTask, *, now: datetime | None = None
 ) -> None:
-    """Run one due scheduled task under concurrency, quota, and failure guards."""
+    """Run one due scheduled task under per-chat/session locks and claim-before-run."""
     ran_at = ensure_utc(now or datetime.now(UTC))
     grace_minutes = app_config.agent_schedule_misfire_grace_minutes
     if (
@@ -347,61 +374,55 @@ async def execute_scheduled_task(
             )
             return
 
-    creator_label = (
-        await _format_creator_attribution(task.user_id) if task.is_group else None
-    )
+    chat_lock = _get_chat_schedule_lock(task.chat_id)
 
     if task.mode == MODE_MESSAGE:
-        try:
-            delivered = await _deliver_scheduled_output(
-                task.chat_id,
-                task.prompt,
-                title=task.title,
-                thread_id=task.thread_id,
-                creator_label=creator_label,
-            )
-            if not delivered:
-                await database.record_scheduled_task_failure(
-                    task.id,
-                    error="chat_unreachable",
-                    max_failures=1,
-                    next_run_at=None,
-                    force_status=STATUS_PAUSED,
-                )
-                logger.info(
-                    f"schedule: message task #{task.id} paused because chat "
-                    f"{task.chat_id} is unreachable"
+        creator_label = (
+            await _format_creator_attribution(task.user_id) if task.is_group else None
+        )
+        async with chat_lock:
+            claimed = await _claim_for_execution(task, ran_at)
+            if claimed is None:
+                logger.debug(
+                    f"schedule: message task #{task.id} already claimed or modified; skipping"
                 )
                 return
-            next_run = _next_cron_after(task, ran_at)
-            completed = (
-                task.schedule_type == SCHEDULE_TYPE_ONCE or next_run is None
-            )
-            await database.record_scheduled_task_success(
-                task.id,
-                ran_at=ran_at,
-                next_run_at=next_run,
-                completed=completed,
-            )
-            logger.info(
-                f"schedule: sent static reminder #{task.id} ({task.title!r}) "
-                f"for user {task.user_id}"
-            )
-        except Exception as e:
-            logger.warning(
-                f"schedule: message task #{task.id} failed: {e.__class__.__name__}: {e}"
-            )
-            next_retry = (
-                compute_next_cron_run(task.cron_expr, task.timezone, after=ran_at)
-                if task.schedule_type == SCHEDULE_TYPE_CRON and task.cron_expr
-                else None
-            )
-            await database.record_scheduled_task_failure(
-                task.id,
-                error=f"{e.__class__.__name__}: {e}",
-                max_failures=app_config.agent_schedule_max_failures,
-                next_run_at=next_retry,
-            )
+            try:
+                delivered = await _deliver_scheduled_output(
+                    task.chat_id,
+                    task.prompt,
+                    title=task.title,
+                    thread_id=task.thread_id,
+                    creator_label=creator_label,
+                )
+                if not delivered:
+                    await database.record_scheduled_task_failure(
+                        task.id,
+                        error="chat_unreachable",
+                        max_failures=1,
+                        next_run_at=None,
+                        force_status=STATUS_PAUSED,
+                    )
+                    logger.info(
+                        f"schedule: message task #{task.id} paused because chat "
+                        f"{task.chat_id} is unreachable"
+                    )
+                    return
+                await database.clear_scheduled_task_error(task.id)
+                logger.info(
+                    f"schedule: sent static reminder #{task.id} ({task.title!r}) "
+                    f"for user {task.user_id}"
+                )
+            except Exception as e:
+                logger.warning(
+                    f"schedule: message task #{task.id} failed: {e.__class__.__name__}: {e}"
+                )
+                await database.record_scheduled_task_failure(
+                    task.id,
+                    error=f"{e.__class__.__name__}: {e}",
+                    max_failures=app_config.agent_schedule_max_failures,
+                    next_run_at=claimed.next_run_at,
+                )
         return
 
     subject = quota.Subject(
@@ -425,49 +446,109 @@ async def execute_scheduled_task(
         )
         return
 
+    # Lock order: per-chat schedule lock -> per-(chat, user) conversation lock ->
+    # global concurrency semaphore. Acquiring session locks before the global
+    # semaphore prevents multiple tasks in one chat from starving other chats.
+    conv_lock = state.get_conversation_lock(task.chat_id, task.user_id)
     sem = _get_concurrency_semaphore()
-    async with sem:
-        session = await trace.start_trace(
-            "scheduled_task",
-            chat_id=task.chat_id,
-            user_id=task.user_id,
-        )
-        try:
-            sched_agent = _get_schedule_agent()
+    async with chat_lock:
+        async with conv_lock:
+            async with sem:
+                claimed = await _claim_for_execution(task, ran_at)
+                if claimed is None:
+                    logger.debug(
+                        f"schedule: agent task #{task.id} already claimed or modified; skipping"
+                    )
+                    return
 
-            instructions = (
-                app_config.agent_group_prompt
-                if task.is_group and app_config.agent_group_prompt
-                else app_config.agent_prompt
-            )
-            prompt = build_scheduled_prompt(task, ran_at)
-            try:
-                result = await asyncio.wait_for(
-                    sched_agent.run(
-                        user_prompt=prompt,
-                        instructions=instructions or None,
-                        usage_limits=safety.build_usage_limits(),
-                    ),
-                    timeout=app_config.agent_schedule_timeout,
+                client, main_agent, main_model, mm_model, powermemory = (
+                    _get_runtime_pipeline()
                 )
-            except TimeoutError as e:
-                trace.mark_trace(session, status="timeout", error=e)
-                raise
+                if main_agent is None or main_model is None:
+                    await database.record_scheduled_task_failure(
+                        task.id,
+                        error="agent_not_initialized",
+                        max_failures=app_config.agent_schedule_max_failures,
+                        next_run_at=claimed.next_run_at,
+                    )
+                    return
 
-            usage = result.usage
-            await quota.settle(subject, usage)
-            output = (result.output or "").strip()
-            trace.mark_trace(session, usage=usage, output=output or None)
-
-            if not is_silent_output(output):
-                delivered = await _deliver_scheduled_output(
-                    task.chat_id,
-                    output,
-                    title=task.title,
+                prompt = build_scheduled_prompt(task, ran_at)
+                synthetic_msg = _SyntheticScheduleMessage(
+                    client,
+                    chat_id=task.chat_id,
+                    user_id=task.user_id,
+                    is_group=task.is_group,
                     thread_id=task.thread_id,
-                    creator_label=creator_label,
+                    text=prompt,
                 )
-                if not delivered:
+                try:
+                    history: list[ModelMessage] = list(
+                        await common.memttlcache.get(
+                            state.history_key(task.chat_id, task.user_id), []
+                        )
+                    )
+                    instructions = (
+                        app_config.agent_group_prompt
+                        if task.is_group and app_config.agent_group_prompt
+                        else app_config.agent_prompt
+                    )
+                    prompt_override = await runner.get_chat_prompt_override(
+                        task.chat_id
+                    )
+                    if prompt_override:
+                        instructions = prompt_override
+                    lang = await _resolve_task_lang(task)
+
+                    deps = datatype.ContextDeps(
+                        user_id=task.user_id,
+                        chat_id=task.chat_id,
+                        message=synthetic_msg,  # type: ignore[arg-type]
+                        client=client,
+                        instructions=instructions or "",
+                        powermemory=powermemory,
+                        history=history,
+                        is_scheduled_run=True,
+                    )
+                    await runner.run_agent(
+                        agi=main_agent,
+                        client=client,
+                        message=synthetic_msg,  # type: ignore[arg-type]
+                        user_id=task.user_id,
+                        chat_id=task.chat_id,
+                        user_prompt=[prompt],
+                        history=history,
+                        deps=deps,
+                        multimodal_model=mm_model,
+                        model=main_model,
+                        lang=lang,
+                        subject=subject,
+                        trace_kind="scheduled_task",
+                        coverage_meta=None,
+                        persist_history=False,
+                        timeout=app_config.agent_schedule_timeout,
+                        raise_on_error=True,
+                        suppress_output=is_silent_output,
+                    )
+                    if synthetic_msg.unreachable:
+                        await database.record_scheduled_task_failure(
+                            task.id,
+                            error="chat_unreachable",
+                            max_failures=1,
+                            next_run_at=None,
+                            force_status=STATUS_PAUSED,
+                        )
+                        logger.info(
+                            f"schedule: task #{task.id} paused because chat "
+                            f"{task.chat_id} is unreachable"
+                        )
+                        return
+                    await database.clear_scheduled_task_error(task.id)
+                    logger.info(
+                        f"schedule: executed task #{task.id} ({task.title!r}) "
+                        f"for user {task.user_id}"
+                    )
+                except _PERMANENT_SEND_ERRORS:
                     await database.record_scheduled_task_failure(
                         task.id,
                         error="chat_unreachable",
@@ -476,48 +557,26 @@ async def execute_scheduled_task(
                         force_status=STATUS_PAUSED,
                     )
                     logger.info(
-                        f"schedule: task #{task.id} paused because chat {task.chat_id} is unreachable"
+                        f"schedule: task #{task.id} paused because chat "
+                        f"{task.chat_id} is unreachable"
                     )
-                    return
-
-            next_run = _next_cron_after(task, ran_at)
-            completed = (
-                task.schedule_type == SCHEDULE_TYPE_ONCE or next_run is None
-            )
-            await database.record_scheduled_task_success(
-                task.id,
-                ran_at=ran_at,
-                next_run_at=next_run,
-                completed=completed,
-            )
-            logger.info(
-                f"schedule: executed task #{task.id} ({task.title!r}) for user {task.user_id}"
-            )
-        except Exception as e:
-            trace.mark_trace(session, status="error", error=e)
-            logger.warning(
-                f"schedule: task #{task.id} failed: {e.__class__.__name__}: {e}"
-            )
-            next_retry = (
-                compute_next_cron_run(task.cron_expr, task.timezone, after=ran_at)
-                if task.schedule_type == SCHEDULE_TYPE_CRON and task.cron_expr
-                else None
-            )
-            updated = await database.record_scheduled_task_failure(
-                task.id,
-                error=f"{e.__class__.__name__}: {e}",
-                max_failures=app_config.agent_schedule_max_failures,
-                next_run_at=next_retry,
-            )
-            if updated is not None and updated.status == STATUS_PAUSED:
-                await _notify_paused(
-                    task.chat_id,
-                    task.title,
-                    f"连续失败 {updated.fail_count} 次（{e.__class__.__name__}）。",
-                    thread_id=task.thread_id,
-                )
-        finally:
-            trace.finish_trace(session)
+                except Exception as e:
+                    logger.warning(
+                        f"schedule: task #{task.id} failed: {e.__class__.__name__}: {e}"
+                    )
+                    updated = await database.record_scheduled_task_failure(
+                        task.id,
+                        error=f"{e.__class__.__name__}: {e}",
+                        max_failures=app_config.agent_schedule_max_failures,
+                        next_run_at=claimed.next_run_at,
+                    )
+                    if updated is not None and updated.status == STATUS_PAUSED:
+                        await _notify_paused(
+                            task.chat_id,
+                            task.title,
+                            f"连续失败 {updated.fail_count} 次（{e.__class__.__name__}）。",
+                            thread_id=task.thread_id,
+                        )
 
 
 async def poll_scheduled_tasks() -> None:
