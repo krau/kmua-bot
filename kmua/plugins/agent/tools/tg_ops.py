@@ -411,6 +411,12 @@ async def tg(
         return error
     assert target_chat_id is not None
 
+    if ctx.deps.is_scheduled_run:
+        if target_chat_id != ctx.deps.chat_id:
+            return "Error: Cross-chat tg calls are disabled during scheduled runs."
+        if method in _KMUA_EXTENSIONS:
+            return f"Error: {method} is disabled during scheduled runs."
+
     if method in _KMUA_EXTENSIONS:
         return await _call_kmua_extension(ctx, method, target_params, target_chat_id)
     if method not in _METHODS:

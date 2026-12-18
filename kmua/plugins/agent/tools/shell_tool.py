@@ -149,7 +149,7 @@ async def prepare_shell_tools(
     ctx: RunContext[datatype.ContextDeps], tool_def: ToolDefinition
 ) -> ToolDefinition | None:
     """Show the shell tool only when enabled, allowed in this chat, and usable."""
-    if not app_config.agent_shell_enabled:
+    if not app_config.agent_shell_enabled or ctx.deps.is_scheduled_run:
         return None
     if not _shell_allowed_in_chat(ctx.deps.chat_id):
         return None

@@ -65,6 +65,8 @@ async def prepare_read(
 async def prepare_write(
     ctx: RunContext[datatype.ContextDeps], tool_def: ToolDefinition
 ) -> ToolDefinition | None:
+    if ctx.deps.is_scheduled_run:
+        return None
     return _trim_unavailable_protocols(
         tool_def,
         {
@@ -80,7 +82,7 @@ async def prepare_edit(
     ctx: RunContext[datatype.ContextDeps], tool_def: ToolDefinition
 ) -> ToolDefinition | None:
     """Show edit only when the workspace (its sole protocol) is enabled."""
-    if not app_config.agent_workspace_enabled:
+    if not app_config.agent_workspace_enabled or ctx.deps.is_scheduled_run:
         return None
     return tool_def
 
@@ -117,6 +119,8 @@ async def prepare_search(
 async def prepare_delete(
     ctx: RunContext[datatype.ContextDeps], tool_def: ToolDefinition
 ) -> ToolDefinition | None:
+    if ctx.deps.is_scheduled_run:
+        return None
     return _trim_unavailable_protocols(
         tool_def,
         {
