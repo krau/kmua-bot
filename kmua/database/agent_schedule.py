@@ -458,6 +458,62 @@ async def get_due_scheduled_tasks(
 
 
 @with_tx
+async def claim_scheduled_task(
+    task_id: int,
+    *,
+    expected_next_run_at: datetime,
+    ran_at: datetime,
+    next_run_at: datetime | None,
+    completed: bool,
+    session: AsyncSession | None = None,
+) -> AgentScheduledTask | None:
+    """Atomically claim a due task and advance `next_run_at` before execution.
+
+    Gives at-most-once delivery semantics: if the process crashes mid-run or
+    right after sending Telegram output, `next_run_at` has already moved
+    forward (or a one-shot task has already transitioned to `completed`) so a
+    restart will not replay side effects. Returns None if another worker
+    claimed, paused, edited, or deleted the task first.
+    """
+    assert session is not None
+    stmt = sa.select(AgentScheduledTask).where(AgentScheduledTask.id == task_id)
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    task = (await session.execute(stmt)).scalar_one_or_none()
+    if task is None or task.status != STATUS_ACTIVE or task.next_run_at is None:
+        return None
+    if ensure_utc(task.next_run_at) != ensure_utc(expected_next_run_at):
+        return None
+    task.last_run_at = ensure_utc(ran_at)
+    task.run_count += 1
+    if completed or next_run_at is None:
+        task.status = STATUS_COMPLETED
+        task.next_run_at = None
+    else:
+        task.next_run_at = ensure_utc(next_run_at)
+    await session.flush()
+    return task
+
+
+@with_tx
+async def clear_scheduled_task_error(
+    task_id: int,
+    *,
+    session: AsyncSession | None = None,
+) -> AgentScheduledTask | None:
+    """Reset consecutive failure state after a pre-claimed run succeeds."""
+    assert session is not None
+    task = await session.get(AgentScheduledTask, task_id)
+    if task is None:
+        return None
+    if task.fail_count != 0 or task.last_error is not None:
+        task.fail_count = 0
+        task.last_error = None
+        await session.flush()
+    return task
+
+
+@with_tx
 async def record_scheduled_task_success(
     task_id: int,
     *,
@@ -554,6 +610,8 @@ __all__ = [
     "VALID_SCHEDULE_TYPES",
     "VALID_STATUSES",
     "advance_misfired_task",
+    "claim_scheduled_task",
+    "clear_scheduled_task_error",
     "compute_next_cron_run",
     "count_active_scheduled_tasks",
     "count_active_scheduled_tasks_in_chat",

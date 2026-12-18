@@ -65,13 +65,18 @@ async def _send_rich_payloads(
         return 0, None
     chat_id = chat.id
     last_id: int | None = None
+    reply_params = (
+        pyrogram.types.ReplyParameters(message_id=message.id)
+        if message.id is not None
+        else None
+    )
     for index, payload in enumerate(payloads):
         try:
             last_id = await send_rich_message(
                 client,
                 chat_id,
                 payload.write(),
-                reply_parameters=pyrogram.types.ReplyParameters(message_id=message.id),
+                reply_parameters=reply_params,
                 message_thread_id=message.message_thread_id,
                 direct_messages_topic_id=message.direct_messages_topic_id,
             )
@@ -176,7 +181,7 @@ async def reply_output(
             bot_reply = datatype.BotLastReply(
                 message_id=last_reply_message_id,
                 reply_to_user_id=user.id,
-                reply_to_message_id=message.id,
+                reply_to_message_id=message.id or 0,
                 reply_text=last_reply_text,
                 original_user_message=message_plain_text(message),
                 timestamp=datetime.now().timestamp(),

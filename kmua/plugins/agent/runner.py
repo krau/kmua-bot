@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -152,6 +153,10 @@ async def run_agent(
     additional_instructions: str | None = None,
     typing_keepalive: TypingKeepAlive | None = None,
     coverage_meta: state.PromptCoverage | None = None,
+    persist_history: bool = True,
+    timeout: float | None = None,
+    raise_on_error: bool = False,
+    suppress_output: Callable[[str], bool] | None = None,
 ) -> None:
     """Run the agent with an overall wall-clock timeout guard.
 
@@ -166,7 +171,7 @@ async def run_agent(
     ``trace_kind`` names this run in the recorded trace (they are not all
     conversations), and has no default for the same reason as ``subject``.
     """
-    timeout = app_config.agent_run_timeout
+    effective_timeout = app_config.agent_run_timeout if timeout is None else timeout
     session = await trace.start_trace(
         trace_kind,
         chat_id=chat_id,
@@ -181,9 +186,10 @@ async def run_agent(
         return
     if not await quota.can_start(subject):
         trace.finish_trace(session, status="rejected", reject_reason="quota")
-        await quota.notify_exhausted(
-            message, subject, await quota.get_state(subject), lang
-        )
+        if not raise_on_error:
+            await quota.notify_exhausted(
+                message, subject, await quota.get_state(subject), lang
+            )
         await _stop_typing_keepalive(typing_keepalive)
         return
     try:
@@ -204,18 +210,23 @@ async def run_agent(
             coverage_meta=coverage_meta,
             subject=subject,
             session=session,
+            persist_history=persist_history,
+            raise_on_error=raise_on_error,
+            suppress_output=suppress_output,
         )
-        if not timeout or timeout <= 0:
+        if not effective_timeout or effective_timeout <= 0:
             await coro
             return
         try:
-            await asyncio.wait_for(coro, timeout=timeout)
+            await asyncio.wait_for(coro, timeout=effective_timeout)
         except TimeoutError as e:
             trace.mark_trace(session, status="timeout", error=e)
             await _stop_typing_keepalive(typing_keepalive)
             logger.warning(
-                f"Agent run timed out after {timeout}s for user {user_id} in chat {chat_id}"
+                f"Agent run timed out after {effective_timeout}s for user {user_id} in chat {chat_id}"
             )
+            if raise_on_error:
+                raise
             try:
                 err_text = i18n.t(
                     "bot.msg.agent.errors.interrupted", locale=lang
@@ -250,6 +261,9 @@ async def _run_agent_impl(
     typing_keepalive: TypingKeepAlive | None = None,
     coverage_meta: state.PromptCoverage | None = None,
     session: trace.TraceSession | None = None,
+    persist_history: bool = True,
+    raise_on_error: bool = False,
+    suppress_output: Callable[[str], bool] | None = None,
 ) -> None:
     """Run the agent; single execution path shared by the wake and follow-up flows.
 
@@ -282,17 +296,18 @@ async def _run_agent_impl(
                 deps.history = history
                 # Persist the migration even when the main model later fails;
                 # otherwise the same binary would be retried on every turn.
-                try:
-                    await memttlcache.set(
-                        state.history_key(chat_id, user_id),
-                        history,
-                        ttl=app_config.cachettl_agent_history,
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"Failed to cache sanitized agent history: "
-                        f"{e.__class__.__name__} - {e}"
-                    )
+                if persist_history:
+                    try:
+                        await memttlcache.set(
+                            state.history_key(chat_id, user_id),
+                            history,
+                            ttl=app_config.cachettl_agent_history,
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"Failed to cache sanitized agent history: "
+                            f"{e.__class__.__name__} - {e}"
+                        )
             user_prompt = await transcribe_multimodal_content(
                 effective_multimodal, user_prompt, subject
             )
@@ -332,7 +347,7 @@ async def _run_agent_impl(
                 model_settings=model_settings,
                 instructions=additional_instructions,
                 user_prompt=user_prompt,
-                message_history=history,
+                message_history=history if persist_history else list(history),
                 deps=deps,
                 usage_limits=safety.build_usage_limits(),
             ) as agent_run:
@@ -355,9 +370,12 @@ async def _run_agent_impl(
                                         f"The stupid agent returned 'final_result' as text🤡 for user {user_id}"
                                     )
                                 elif part.content not in replied_texts:
-                                    await reply_output(client, message, part.content)
+                                    if suppress_output is None or not suppress_output(
+                                        part.content
+                                    ):
+                                        await reply_output(client, message, part.content)
+                                        full_output_parts.append(part.content)
                                     replied_texts.add(part.content)
-                                    full_output_parts.append(part.content)
                     # next() runs the full capability lifecycle, which drains
                     # end-of-run pending messages into a redirect.
                     node = await agent_run.next(node)
@@ -374,8 +392,9 @@ async def _run_agent_impl(
                         f"Agent returned {type(output).__name__} for user {user_id}"
                     )
                 elif isinstance(output, str) and output and output not in replied_texts:
-                    await reply_output(client, message, output)
-                    full_output_parts.append(output)
+                    if suppress_output is None or not suppress_output(output):
+                        await reply_output(client, message, output)
+                        full_output_parts.append(output)
                 # 结算排在收尾动作之前: 收尾失败不该让这次调用免费。
                 await quota.settle(subject, agent_run.usage)
                 trace.mark_trace(
@@ -403,11 +422,12 @@ async def _run_agent_impl(
                             ttl=300,
                         )
                         state.mark_bot_replied(chat_id, ttl=300.0)
-                await memttlcache.set(
-                    state.history_key(chat_id, user_id),
-                    agent_run.all_messages(),
-                    ttl=app_config.cachettl_agent_history,
-                )
+                if persist_history:
+                    await memttlcache.set(
+                        state.history_key(chat_id, user_id),
+                        agent_run.all_messages(),
+                        ttl=app_config.cachettl_agent_history,
+                    )
                 if coverage_meta is not None:
                     await advance_prompt_coverage(chat_id, user_id, coverage_meta)
                 log_run_cache_stats(use_model.model_name, agent_run.usage)
@@ -421,6 +441,8 @@ async def _run_agent_impl(
         # https://github.com/pydantic/pydantic-ai/issues/1813
         # https://github.com/pydantic/pydantic-ai/issues/1746
         logger.exception(f"Agent run error: {e}")
+        if raise_on_error:
+            raise
         err_text = i18n.t("bot.msg.agent.errors.too_fast", locale=lang)
         await message.reply_text(err_text)
     except (
@@ -430,6 +452,8 @@ async def _run_agent_impl(
         trace.mark_trace(session, status="error", error=e)
         await _stop_typing_keepalive(typing_keepalive)
         logger.error(f"Agent HTTP error: {e.__class__.__name__}: {e}")
+        if raise_on_error:
+            raise
         markup = InlineKeyboardMarkup(
             [
                 [
@@ -463,6 +487,8 @@ async def _run_agent_impl(
         trace.mark_trace(session, status="error", error=e)
         await _stop_typing_keepalive(typing_keepalive)
         logger.error(f"Agent run error: {e.__class__.__name__} - {e}")
+        if raise_on_error:
+            raise
         err_text = i18n.t("bot.msg.agent.errors.interrupted", locale=lang).format(
             error="Error"
         )
