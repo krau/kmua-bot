@@ -10,6 +10,7 @@ from kmua.config import app_config
 from .. import datatype
 from .protocols import (
     _PROTOCOLS,
+    _chat_search_enabled,
     _is_group_chat,
     _kmua_enabled,
     _memory_enabled,
@@ -110,7 +111,7 @@ async def prepare_search(
             "kmua://": _kmua_enabled(),
             "work://": bool(app_config.agent_workspace_enabled),
             "web://": _web_search_enabled(),
-            "chat://": _is_group_chat(ctx.deps),
+            "chat://": await _chat_search_enabled(ctx),
             "memory://": await _memory_enabled(ctx),
         },
     )

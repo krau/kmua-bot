@@ -1,7 +1,18 @@
 import httpx
 from pydantic import BaseModel
 
+from kmua.common.memory_store import memttlcache
 from kmua.config import app_config
+from kmua.logger import logger
+
+_INDEXED_CHATS_CACHE_KEY = "btts:indexed_chats"
+_INDEXED_CHATS_TTL = 300
+_INDEXED_CHATS_FAIL_TTL = 30
+
+
+def normalize_btts_chat_id(chat_id: int) -> int:
+    """Strip Telegram supergroup `-100` prefix to match BTTS chat IDs."""
+    return int(str(chat_id).removeprefix("-100"))
 
 
 class FormattedSearchHit(BaseModel):
@@ -87,6 +98,30 @@ class _BTTSClient:
         except Exception as e:
             return [], f"Unexpected error: {str(e)}"
 
+    async def get_indexed_chats(self, *, refresh: bool = False) -> set[int]:
+        """Return normalized chat IDs indexed by BTTS, cached with TTL."""
+        if not refresh:
+            cached = await memttlcache.get(_INDEXED_CHATS_CACHE_KEY)
+            if isinstance(cached, set):
+                return cached
+        chat_ids, err = await self.indexed()
+        if err:
+            logger.warning(f"BTTS indexed chats lookup failed: {err}")
+            await memttlcache.set(
+                _INDEXED_CHATS_CACHE_KEY, set(), ttl=_INDEXED_CHATS_FAIL_TTL
+            )
+            return set()
+        normalized = {normalize_btts_chat_id(cid) for cid in chat_ids}
+        await memttlcache.set(
+            _INDEXED_CHATS_CACHE_KEY, normalized, ttl=_INDEXED_CHATS_TTL
+        )
+        return normalized
+
+    async def is_chat_indexed(self, chat_id: int) -> bool:
+        """Return True if `chat_id` has an active BTTS search index."""
+        indexed = await self.get_indexed_chats()
+        return normalize_btts_chat_id(chat_id) in indexed
+
     async def search(
         self,
         query: str,
@@ -106,6 +141,10 @@ class _BTTSClient:
                 "users": users,
             }
             resp = await self.client.get(f"/index/{chat_id}/search", params=queries)
+            if resp.status_code == 404:
+                return SearchResultResponse(
+                    results=SearchResult(hits=[]), status="empty"
+                ), ""
             resp.raise_for_status()
             data = SearchResultResponse.model_validate(resp.json())
             return data, ""
@@ -126,6 +165,7 @@ if app_config.btts:
 
 __all__ = [
     "btts_client",
+    "normalize_btts_chat_id",
     "SearchHit",
     "FormattedSearchHit",
     "SearchResult",

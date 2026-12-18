@@ -220,9 +220,11 @@ async def search_messages(
 
     if not btts.btts_client:
         return "Feature is not available."
+    if not await btts.btts_client.is_chat_indexed(ctx.deps.chat_id):
+        return "Chat message search is not enabled for this group."
     if count <= 0 or count > 200:
         raise ModelRetry("Count must be between 1 and 200, inclusive.")
-    chat_id = int(str(ctx.deps.chat_id).removeprefix("-100"))
+    chat_id = btts.normalize_btts_chat_id(ctx.deps.chat_id)
     resp, err = await btts.btts_client.search(
         query=query,
         chat_id=chat_id,

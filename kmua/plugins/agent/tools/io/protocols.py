@@ -53,6 +53,17 @@ def _is_group_chat(deps: datatype.ContextDeps) -> bool:
     return deps.is_group_chat
 
 
+async def _chat_search_enabled(ctx: RunContext[datatype.ContextDeps]) -> bool:
+    """Group chat message search is available only when BTTS indexes this chat."""
+    if not _is_group_chat(ctx.deps):
+        return False
+    from kmua.services import btts
+
+    if btts.btts_client is None:
+        return False
+    return await btts.btts_client.is_chat_indexed(ctx.deps.chat_id)
+
+
 def _web_search_enabled() -> bool:
     return "websearch" in app_config.agent_extra_tools
 
