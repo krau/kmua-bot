@@ -44,7 +44,6 @@ from kmua.plugins.agent import datatype, quota, runner, state
 from kmua.plugins.agent.styling import convert_md_chunks
 from kmua.plugins.agent.whitelist import is_chat_allowed
 
-NO_NOTIFY_TOKEN = "[NO_NOTIFY]"
 _MAX_TERMINAL_TASKS_SHOWN = 5
 
 _inflight_task_ids: set[int] = set()
@@ -85,7 +84,7 @@ def build_scheduled_prompt(task: AgentScheduledTask, now: datetime) -> str:
             "（这是用户此前设置的定时任务到点自动发出的指令，不是用户刚刚发的新消息。"
             "请直接执行下面的任务，并把结果回复到本聊天；回复要自包含，"
             "因为用户可能已经忘记这条任务的细节。不要提及这条系统说明。"
-            f"如果任务要求仅在满足某条件时才通知、且当前不满足条件，只回复 `{NO_NOTIFY_TOKEN}`。）",
+            "如果任务要求仅在满足某条件时才通知、且当前不满足条件，不要发送任何消息，直接以 EndTurn 结束本轮。）",
             "",
             task.prompt,
         ]
@@ -99,14 +98,12 @@ def _build_trigger_message(
     user: tg_types.User,
     text: str,
     thread_id: int | None = None,
-    output_filter: Any = None,
 ) -> tg_types.Message:
     """A synthetic message that carries one scheduled run through the pipeline.
 
     There is no user message to reply to, so `id` is 0 and `reply_text` sends a
     fresh message in the chat (dropping reply_parameters) instead of replying
-    to id 0. `output_filter`, when set, is consulted by `output.reply_output`
-    with each outgoing text chunk; returning False suppresses that send.
+    to id 0.
     """
     message = tg_types.Message(
         id=0,
@@ -117,8 +114,6 @@ def _build_trigger_message(
         message_thread_id=thread_id,
     )
     message._client = client
-    if output_filter is not None:
-        message._output_filter = output_filter
 
     async def _reply_text(self: tg_types.Message, text: str, **kwargs: Any):
         kwargs.pop("reply_parameters", None)
@@ -133,12 +128,6 @@ def _build_trigger_message(
 
     message.reply_text = types.MethodType(_reply_text, message)  # type: ignore[method-assign]
     return message
-
-
-def is_silent_output(text: str) -> bool:
-    """True when the model explicitly signaled that no notification should be sent."""
-    cleaned = text.strip()
-    return not cleaned or cleaned in (NO_NOTIFY_TOKEN, "NO_NOTIFY")
 
 
 async def _format_creator_attribution(user_id: int) -> str | None:
@@ -493,7 +482,6 @@ async def execute_scheduled_task(
                 user=user,
                 text=build_scheduled_prompt(task, ran_at),
                 thread_id=task.thread_id,
-                output_filter=lambda text: not is_silent_output(text),
             )
             ctx_info = await prompt_module.build_ctx_info(
                 message=message,
@@ -923,9 +911,7 @@ def register_schedule_tool() -> bool:
 
 __all__ = [
     "register_schedule_tool",
-    "NO_NOTIFY_TOKEN",
     "build_scheduled_prompt",
     "execute_scheduled_task",
-    "is_silent_output",
     "poll_scheduled_tasks",
 ]

@@ -62,11 +62,19 @@ def test_parse_run_at_respects_timezone() -> None:
     assert explicit == datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
 
 
-def test_is_silent_output() -> None:
-    assert scheduler.is_silent_output("[NO_NOTIFY]")
-    assert scheduler.is_silent_output("  NO_NOTIFY  ")
-    assert scheduler.is_silent_output("   ")
-    assert not scheduler.is_silent_output("新版本发布了")
+def test_build_scheduled_prompt_uses_end_turn_for_silence() -> None:
+    task = SimpleNamespace(
+        id=7,
+        title="盯新版本",
+        prompt="有新版本才说",
+        timezone="Asia/Shanghai",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_ONCE,
+        cron_expr=None,
+    )
+    text = scheduler.build_scheduled_prompt(task, datetime(2026, 12, 18, 1, 0, tzinfo=UTC))
+    assert "[NO_NOTIFY]" not in text
+    assert "EndTurn" in text
+    assert "有新版本才说" in text
 
 
 async def test_crud_and_user_isolation(schedule_db) -> None:
@@ -169,7 +177,7 @@ async def test_quota_exhausted_auto_pauses_task(schedule_db, monkeypatch) -> Non
     assert notified == [(1001, "每日热点")]
 
 
-async def test_agent_mode_pipeline_filters_silent_output(
+async def test_agent_mode_pipeline_routes_through_main_runner(
     schedule_db, monkeypatch
 ) -> None:
     import pyrogram
@@ -183,7 +191,7 @@ async def test_agent_mode_pipeline_filters_silent_output(
         user_id=1001,
         chat_id=1001,
         title="盯新版本",
-        prompt="如果没新版本就回复 [NO_NOTIFY]",
+        prompt="如果没新版本就保持沉默",
         schedule_type=agent_schedule.SCHEDULE_TYPE_ONCE,
         next_run_at=now,
     )
@@ -244,8 +252,8 @@ async def test_agent_mode_pipeline_filters_silent_output(
     assert call["trace_kind"] == "scheduled_task"
     assert call["subject"].user_id == 1001
     assert call["message"].id == 0
-    assert call["message"]._output_filter("[NO_NOTIFY]") is False
-    assert call["message"]._output_filter("有新版本") is True
+    assert "EndTurn" in call["message"].text
+    assert "[NO_NOTIFY]" not in call["message"].text
     refreshed = await agent_schedule.get_scheduled_task(task.id)
     assert refreshed is not None
     assert refreshed.status == agent_schedule.STATUS_COMPLETED
@@ -428,38 +436,6 @@ async def test_claim_scheduled_task_run_is_single_use(schedule_db) -> None:
         completed=False,
     )
     assert again is False
-
-
-async def test_output_filter_suppresses_silent_reply(monkeypatch) -> None:
-    import pyrogram
-
-    from kmua.plugins.agent import output
-
-    sent: list[str] = []
-
-    class _FakeMessage:
-        chat = SimpleNamespace(id=1001, type=pyrogram.enums.ChatType.PRIVATE)
-        from_user = SimpleNamespace(id=1001)
-        sender_chat = None
-
-        async def reply_text(self, text: str, **_kwargs):
-            sent.append(text)
-            return SimpleNamespace(id=1)
-
-    message = _FakeMessage()
-    message._output_filter = lambda text: not scheduler.is_silent_output(text)
-
-    async def no_rich() -> bool:
-        return False
-
-    monkeypatch.setattr(output, "_rich_output_enabled", no_rich)
-    client = SimpleNamespace()
-
-    await output.reply_output(client, message, "[NO_NOTIFY]")  # type: ignore[arg-type]
-    assert sent == []
-
-    await output.reply_output(client, message, "有新版本")  # type: ignore[arg-type]
-    assert sent == ["有新版本"]
 
 
 async def _async_true() -> bool:

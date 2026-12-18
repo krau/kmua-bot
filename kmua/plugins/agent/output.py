@@ -151,9 +151,6 @@ async def reply_output(
     user = message.sender_chat or message.from_user
     if not text.strip():
         return
-    output_filter = getattr(message, "_output_filter", None)
-    if callable(output_filter) and not output_filter(text):
-        return
     try:
         last_reply_id: int | None = None
         last_reply_msg: pyrogram.types.Message | None = None
