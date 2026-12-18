@@ -323,6 +323,11 @@ async def _convert_params(
         else:
             kwargs[key] = value
     if method == "sendReaction" and "message_id" not in kwargs:
+        if ctx.deps.message.id is None:
+            return None, (
+                "Error: sendReaction requires an explicit message_id during a "
+                "scheduled run."
+            )
         # No target given: react to the message being answered. That is the
         # only id this tool can vouch for, so the common case never depends on
         # an id the model had to produce.
@@ -397,7 +402,7 @@ async def tg(
     Example: tg("sendPoll", {"question": "Lunch?", "options": ["noodles", "rice"]})
     Example with target: tg("sendMessage", {"chat_id": <current_user_id>, "text": "..."})
     """
-    if ctx.deps.message is None or ctx.deps.message.id is None:
+    if ctx.deps.message is None:
         return "Error: Current message context is unavailable."
 
     target_params = dict(params)

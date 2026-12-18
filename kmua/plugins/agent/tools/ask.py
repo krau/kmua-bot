@@ -50,6 +50,11 @@ async def ask_user(
         question: The question to present to the user.
         options: 2-5 short option labels for the user to choose from.
     """
+    if ctx.deps.is_scheduled_run:
+        raise ModelRetry(
+            "Interactive questions (ask_user) are disabled during scheduled runs. "
+            "Complete the task directly or finish with EndTurn."
+        )
     if not options or len(options) < 2:
         raise ModelRetry("Provide at least 2 options.")
     if len(options) > 5:

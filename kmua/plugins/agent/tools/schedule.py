@@ -112,7 +112,7 @@ async def prepare_schedule_tools(
     ctx: RunContext[datatype.ContextDeps], tool_def: ToolDefinition
 ) -> ToolDefinition | None:
     """Expose scheduled-task management only when enabled and allowed in this chat."""
-    if not app_config.agent_schedules_enabled:
+    if not app_config.agent_schedules_enabled or ctx.deps.is_scheduled_run:
         return None
     if ctx.deps.is_group_chat and not (
         app_config.agent_schedule_allow_groups
