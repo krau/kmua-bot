@@ -570,11 +570,24 @@ async def record_scheduled_task_failure(
         task.status = force_status
         if force_status in (STATUS_PAUSED, STATUS_FAILED, STATUS_COMPLETED):
             task.next_run_at = None
-    elif task.schedule_type == SCHEDULE_TYPE_ONCE or task.fail_count >= max_failures:
-        task.status = STATUS_PAUSED if task.schedule_type == SCHEDULE_TYPE_CRON else STATUS_FAILED
+    elif (
+        task.schedule_type == SCHEDULE_TYPE_ONCE
+        or next_run_at is None
+        or task.fail_count >= max_failures
+    ):
+        is_exhausted_cron = (
+            task.schedule_type == SCHEDULE_TYPE_CRON
+            and next_run_at is None
+            and task.max_runs is not None
+            and task.run_count >= task.max_runs
+        )
+        if task.schedule_type == SCHEDULE_TYPE_ONCE or is_exhausted_cron:
+            task.status = STATUS_FAILED
+        else:
+            task.status = STATUS_PAUSED
         task.next_run_at = None
     else:
-        task.next_run_at = ensure_utc(next_run_at) if next_run_at is not None else None
+        task.next_run_at = ensure_utc(next_run_at)
     await session.flush()
     return task
 
