@@ -289,8 +289,10 @@ async def send_poll(
         if schedule_datetime < datetime.datetime.now(datetime.UTC):
             raise ModelRetry("schedule_time must be in the future.")
 
-    reply_params = pyrogram.types.ReplyParameters(
-        message_id=ctx.deps.message.id,
+    reply_params = (
+        pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
+        if ctx.deps.message.id
+        else None
     )
     chat_id = ctx.deps.chat_id
 
@@ -390,8 +392,10 @@ async def send_sticker(
         await ctx.deps.client.send_sticker(
             chat_id=ctx.deps.chat_id,
             sticker=file_id,
-            reply_parameters=pyrogram.types.ReplyParameters(
-                message_id=ctx.deps.message.id,
+            reply_parameters=(
+                pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
+                if ctx.deps.message.id
+                else None
             ),
         )
     except Exception as e:
@@ -467,7 +471,7 @@ async def send_anime_photo(
         keyword: Optional keyword to search for specific anime photos.
         count: How many photos to send, 1-10.
     """
-    if ctx.deps.message is None or ctx.deps.message.id is None:
+    if ctx.deps.message is None:
         return AnimePhotoResult(
             success=False, message="Current message context is unavailable."
         )
@@ -525,8 +529,10 @@ async def send_anime_photo(
         await ctx.deps.client.send_media_group(
             chat_id=ctx.deps.chat_id,
             media=media,
-            reply_parameters=pyrogram.types.ReplyParameters(
-                message_id=ctx.deps.message.id,
+            reply_parameters=(
+                pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
+                if ctx.deps.message.id
+                else None
             ),
         )
         first_artwork, _ = fetched[0]
@@ -586,8 +592,10 @@ async def _send_anime_photo_single(
             ]
         ),
         has_spoiler=artwork["r18"],
-        reply_parameters=pyrogram.types.ReplyParameters(
-            message_id=ctx.deps.message.id,
+        reply_parameters=(
+            pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
+            if ctx.deps.message.id
+            else None
         ),
     )
     return AnimePhotoResult(

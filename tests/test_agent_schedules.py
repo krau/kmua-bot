@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -61,13 +62,6 @@ def test_parse_run_at_respects_timezone() -> None:
 
     explicit = agent_schedule.parse_run_at("2026-12-20T08:00:00+08:00", "UTC")
     assert explicit == datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
-
-
-def test_is_silent_output() -> None:
-    assert scheduler.is_silent_output("[NO_NOTIFY]")
-    assert scheduler.is_silent_output("  NO_NOTIFY  ")
-    assert scheduler.is_silent_output("   ")
-    assert not scheduler.is_silent_output("新版本发布了")
 
 
 async def test_crud_and_user_isolation(schedule_db) -> None:
@@ -170,53 +164,91 @@ async def test_quota_exhausted_auto_pauses_task(schedule_db, monkeypatch) -> Non
     assert notified == [(1001, "每日热点")]
 
 
-async def test_silent_output_settles_billing_without_sending(
+async def test_silent_output_uses_real_pipeline_without_history_writeback(
     schedule_db, monkeypatch
 ) -> None:
+    from kmua import common
+    from kmua.plugins.agent import runner, state
+
     now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
     task = await agent_schedule.create_scheduled_task(
         user_id=1001,
         chat_id=1001,
         title="盯新版本",
-        prompt="如果没新版本就回复 [NO_NOTIFY]",
+        prompt="如果没新版本就调用 EndTurn 不通知",
         schedule_type=agent_schedule.SCHEDULE_TYPE_ONCE,
         next_run_at=now,
     )
 
-    class _FakeResult:
-        output = "[NO_NOTIFY]"
-        usage = RunUsage(input_tokens=500, output_tokens=20)
+    sentinel_history = [SimpleNamespace(kind="existing-turn")]
+    await common.memttlcache.set(state.history_key(1001, 1001), sentinel_history)
 
-    class _FakeAgent:
-        async def run(self, **_kwargs):
-            return _FakeResult()
+    captured: dict[str, object] = {}
 
-    sent: list[str] = []
-    settled: list[RunUsage] = []
+    async def fake_run_agent(**kwargs) -> None:
+        captured.update(kwargs)
 
-    async def fake_deliver(_chat_id: int, text: str, **_kw) -> bool:
-        sent.append(text)
-        return True
+    import pyrogram
 
-    async def fake_settle(_subject, usage: RunUsage) -> None:
-        settled.append(usage)
+    from kmua.plugins.agent import prompt as prompt_module
 
-    async def fake_start_trace(*_args, **_kwargs):
-        return SimpleNamespace()
+    class _FakeClient:
+        async def get_chat(self, chat_id: int):
+            return pyrogram.types.Chat(
+                id=chat_id,
+                type=pyrogram.enums.ChatType.PRIVATE,
+                first_name="user",
+            )
 
-    monkeypatch.setattr(scheduler, "_schedule_agent", _FakeAgent())
+    registered: list[tuple[int, int]] = []
+
+    async def fake_run_registered(chat_id: int, user_id: int, coro):
+        registered.append((chat_id, user_id))
+        return await coro
+
+    async def fake_build_ctx_info(**_kwargs):
+        return None
+
+    async def fake_get_input_prompt(*_args, **_kwargs):
+        return (["trigger prompt"], False, {})
+
+    fake_client = _FakeClient()
+    fake_agent = SimpleNamespace(name="main-agent")
+    fake_model = SimpleNamespace(model_name="main-model")
+
+    monkeypatch.setattr(
+        scheduler,
+        "_get_runtime_pipeline",
+        lambda: (
+            fake_client,
+            fake_agent,
+            fake_model,
+            fake_model,
+            None,
+            fake_run_registered,
+        ),
+    )
+    monkeypatch.setattr(runner, "run_agent", fake_run_agent)
+    monkeypatch.setattr(prompt_module, "build_ctx_info", fake_build_ctx_info)
+    monkeypatch.setattr(prompt_module, "get_input_prompt", fake_get_input_prompt)
     monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
     monkeypatch.setattr(quota, "can_start", lambda _s: _async_true())
-    monkeypatch.setattr(quota, "settle", fake_settle)
-    monkeypatch.setattr(scheduler, "_deliver_scheduled_output", fake_deliver)
-    monkeypatch.setattr(trace, "start_trace", fake_start_trace)
-    monkeypatch.setattr(trace, "mark_trace", lambda *_a, **_kw: None)
-    monkeypatch.setattr(trace, "finish_trace", lambda *_a, **_kw: None)
 
     await scheduler.execute_scheduled_task(task, now=now)
 
-    assert sent == []
-    assert len(settled) == 1
+    assert registered == [(1001, 1001)]
+    assert captured["agi"] is fake_agent
+    assert captured["history"] == sentinel_history
+    assert captured["user_prompt"] == ["trigger prompt"]
+    assert captured["persist_history"] is False
+    assert captured["raise_on_error"] is True
+    assert captured["trace_kind"] == "scheduled_task"
+    assert captured["coverage_meta"] is None
+    assert captured["deps"].is_scheduled_run is True
+    assert captured["message"].id == 0
+    # Existing conversation history in cache must remain untouched.
+    assert await common.memttlcache.get(state.history_key(1001, 1001)) == sentinel_history
+
     refreshed = await agent_schedule.get_scheduled_task(task.id)
     assert refreshed is not None
     assert refreshed.status == agent_schedule.STATUS_COMPLETED
@@ -675,3 +707,379 @@ def test_group_messages_disabled_by_default() -> None:
     assert cfg.agent_schedule_allow_groups is False
     assert cfg.agent_schedule_allow_group_messages is False
     assert cfg.agent_schedule_max_per_chat == 15
+
+
+async def test_scheduled_run_hides_schedule_tool_and_blocks_ask_user(
+    monkeypatch,
+) -> None:
+    from pydantic_ai import ModelRetry
+    from pydantic_ai.tools import ToolDefinition
+
+    from kmua.plugins.agent.tools.ask import ask_user
+    from kmua.plugins.agent.tools.schedule import prepare_schedule_tools
+
+    monkeypatch.setattr(app_config, "agent_schedules_enabled", True)
+    sched_ctx = SimpleNamespace(
+        deps=SimpleNamespace(
+            user_id=1001,
+            chat_id=1001,
+            is_group_chat=False,
+            is_scheduled_run=True,
+            message=SimpleNamespace(id=0),
+        )
+    )
+    tool_def = ToolDefinition(name="manage_scheduled_tasks")
+    assert await prepare_schedule_tools(sched_ctx, tool_def) is None
+
+    with pytest.raises(ModelRetry, match="disabled during scheduled runs"):
+        await ask_user(sched_ctx, question="要继续吗?", options=["要", "不要"])
+
+
+async def test_same_chat_scheduled_tasks_and_live_session_serialize(
+    schedule_db, monkeypatch
+) -> None:
+    from kmua.plugins.agent import runner, state
+
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
+    chat_id = -100555
+    task1 = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=chat_id,
+        is_group=True,
+        title="群任务1",
+        prompt="任务1",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_ONCE,
+        next_run_at=now,
+    )
+    task2 = await agent_schedule.create_scheduled_task(
+        user_id=2002,
+        chat_id=chat_id,
+        is_group=True,
+        title="群任务2",
+        prompt="任务2",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_ONCE,
+        next_run_at=now,
+    )
+
+    active = 0
+    max_concurrent = 0
+    events: list[str] = []
+
+    async def fake_run_agent(**kwargs) -> None:
+        nonlocal active, max_concurrent
+        uid = kwargs["user_id"]
+        active += 1
+        max_concurrent = max(max_concurrent, active)
+        events.append(f"start:{uid}")
+        await asyncio.sleep(0.05)
+        events.append(f"end:{uid}")
+        active -= 1
+
+    import pyrogram
+
+    from kmua.plugins.agent import prompt as prompt_module
+
+    class _FakeClient:
+        async def get_chat(self, cid: int):
+            return pyrogram.types.Chat(
+                id=cid,
+                type=(
+                    pyrogram.enums.ChatType.SUPERGROUP
+                    if cid < 0
+                    else pyrogram.enums.ChatType.PRIVATE
+                ),
+                title="group" if cid < 0 else None,
+                first_name=None if cid < 0 else "user",
+            )
+
+    async def fake_run_registered(_cid: int, _uid: int, coro):
+        return await coro
+
+    async def fake_build_ctx_info(**_kwargs):
+        return None
+
+    async def fake_get_input_prompt(*_args, **_kwargs):
+        return (["trigger prompt"], False, {})
+
+    fake_client = _FakeClient()
+    fake_agent = SimpleNamespace()
+    fake_model = SimpleNamespace()
+    monkeypatch.setattr(app_config, "agent_schedule_allow_groups", True)
+    monkeypatch.setattr(
+        scheduler,
+        "_get_runtime_pipeline",
+        lambda: (
+            fake_client,
+            fake_agent,
+            fake_model,
+            fake_model,
+            None,
+            fake_run_registered,
+        ),
+    )
+    monkeypatch.setattr(prompt_module, "build_ctx_info", fake_build_ctx_info)
+    monkeypatch.setattr(prompt_module, "get_input_prompt", fake_get_input_prompt)
+    monkeypatch.setattr(runner, "run_agent", fake_run_agent)
+    monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
+    monkeypatch.setattr(quota, "can_start", lambda _s: _async_true())
+
+    # Two tasks from different users in the same group must not overlap.
+    await asyncio.gather(
+        scheduler.execute_scheduled_task(task1, now=now),
+        scheduler.execute_scheduled_task(task2, now=now),
+    )
+    assert max_concurrent == 1
+    assert len(events) == 4
+    assert events[0].startswith("start:") and events[1] == events[0].replace("start:", "end:")
+
+    # A scheduled task must also wait for an in-flight live conversation lock.
+    task3 = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=1001,
+        is_group=False,
+        title="私聊任务",
+        prompt="汇报",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_ONCE,
+        next_run_at=now,
+    )
+    events.clear()
+    conv_lock = state.get_conversation_lock(1001, 1001)
+    await conv_lock.acquire()
+    sched_coro = asyncio.create_task(scheduler.execute_scheduled_task(task3, now=now))
+    await asyncio.sleep(0.03)
+    assert events == []  # blocked while live conversation holds the lock
+    conv_lock.release()
+    await sched_coro
+    assert events == ["start:1001", "end:1001"]
+
+
+async def test_claim_before_run_advances_next_run_before_execution_and_blocks_replay(
+    schedule_db, monkeypatch
+) -> None:
+    from kmua.plugins.agent import runner
+
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
+    cron_task = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=1001,
+        title="每日巡检",
+        prompt="检查服务",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_CRON,
+        cron_expr="0 8 * * *",
+        timezone="UTC",
+        next_run_at=now,
+    )
+
+    observed_during_run: dict[str, object] = {}
+
+    async def fake_run_agent_crash(**_kwargs) -> None:
+        # Inspect DB state *mid-execution*: next_run_at must already be advanced!
+        mid = await agent_schedule.get_scheduled_task(cron_task.id)
+        assert mid is not None
+        observed_during_run["next_run_at"] = (
+            agent_schedule.ensure_utc(mid.next_run_at) if mid.next_run_at else None
+        )
+        observed_during_run["run_count"] = mid.run_count
+        # Simulate abrupt crash / BaseException bypassing post-run handlers.
+        raise asyncio.CancelledError("simulated process crash")
+
+    import pyrogram
+
+    from kmua.plugins.agent import prompt as prompt_module
+
+    class _FakeClient:
+        async def get_chat(self, cid: int):
+            return pyrogram.types.Chat(
+                id=cid,
+                type=pyrogram.enums.ChatType.PRIVATE,
+                first_name="user",
+            )
+
+    async def fake_run_registered(_cid: int, _uid: int, coro):
+        return await coro
+
+    async def fake_build_ctx_info(**_kwargs):
+        return None
+
+    async def fake_get_input_prompt(*_args, **_kwargs):
+        return (["trigger prompt"], False, {})
+
+    fake_client = _FakeClient()
+    fake_agent = SimpleNamespace()
+    fake_model = SimpleNamespace()
+    monkeypatch.setattr(
+        scheduler,
+        "_get_runtime_pipeline",
+        lambda: (
+            fake_client,
+            fake_agent,
+            fake_model,
+            fake_model,
+            None,
+            fake_run_registered,
+        ),
+    )
+    monkeypatch.setattr(prompt_module, "build_ctx_info", fake_build_ctx_info)
+    monkeypatch.setattr(prompt_module, "get_input_prompt", fake_get_input_prompt)
+    monkeypatch.setattr(runner, "run_agent", fake_run_agent_crash)
+    monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
+    monkeypatch.setattr(quota, "can_start", lambda _s: _async_true())
+
+    with pytest.raises(asyncio.CancelledError):
+        await scheduler.execute_scheduled_task(cron_task, now=now)
+
+    assert observed_during_run["run_count"] == 1
+    assert observed_during_run["next_run_at"] is not None
+    assert observed_during_run["next_run_at"] > now  # type: ignore[operator]
+
+    # After simulated crash, task is no longer due at `now` (no replay on restart).
+    due_after_crash = await agent_schedule.get_due_scheduled_tasks(now)
+    assert all(t.id != cron_task.id for t in due_after_crash)
+
+    # Second claim with the stale `expected_next_run_at` must be rejected by CAS.
+    duplicate = await agent_schedule.claim_scheduled_task(
+        cron_task.id,
+        expected_next_run_at=now,
+        ran_at=now,
+        next_run_at=now + timedelta(days=1),
+        completed=False,
+    )
+    assert duplicate is None
+
+
+async def test_scheduled_run_blocks_write_shell_and_cross_chat_tg(
+    monkeypatch,
+) -> None:
+    from pydantic_ai.tools import ToolDefinition
+
+    from kmua.plugins.agent.tools.io.prepares import (
+        prepare_delete,
+        prepare_edit,
+        prepare_write,
+    )
+    from kmua.plugins.agent.tools.shell_tool import prepare_shell_tools
+    from kmua.plugins.agent.tools.tg_ops import tg
+
+    monkeypatch.setattr(app_config, "agent_shell_enabled", True)
+    monkeypatch.setattr(app_config, "agent_shell_allowed_chats", [1001])
+    monkeypatch.setattr(app_config, "agent_workspace_enabled", True)
+
+    ctx = SimpleNamespace(
+        deps=SimpleNamespace(
+            user_id=1001,
+            chat_id=1001,
+            is_group_chat=False,
+            is_scheduled_run=True,
+            message=SimpleNamespace(id=0, chat=SimpleNamespace(id=1001)),
+            client=SimpleNamespace(),
+        )
+    )
+    dummy_def = ToolDefinition(name="dummy", description="desc")
+    assert await prepare_shell_tools(ctx, dummy_def) is None  # type: ignore[arg-type]
+    assert await prepare_write(ctx, dummy_def) is None  # type: ignore[arg-type]
+    assert await prepare_edit(ctx, dummy_def) is None  # type: ignore[arg-type]
+    assert await prepare_delete(ctx, dummy_def) is None  # type: ignore[arg-type]
+
+    block_res = await tg(ctx, "blockUser", {"duration_minutes": 10})  # type: ignore[arg-type]
+    assert "disabled during scheduled runs" in block_res
+
+    cross_res = await tg(
+        ctx, "sendMessage", {"chat_id": 2002, "text": "spam"}  # type: ignore[arg-type]
+    )
+    assert "Cross-chat" in cross_res or "Error:" in cross_res
+
+
+async def test_scheduled_run_quota_exhausted_under_lock_does_not_claim(
+    schedule_db, monkeypatch
+) -> None:
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
+    task = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=1001,
+        title="额度竞态测试",
+        prompt="汇报",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_ONCE,
+        next_run_at=now,
+    )
+
+    calls = 0
+
+    async def fake_can_start(_subject) -> bool:
+        nonlocal calls
+        calls += 1
+        # First pre-lock check passes; second check inside lock fails.
+        return calls == 1
+
+    notified: list[str] = []
+
+    async def fake_notify(_cid: int, title: str, _reason: str, **_kw) -> None:
+        notified.append(title)
+
+    monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
+    monkeypatch.setattr(quota, "can_start", fake_can_start)
+    monkeypatch.setattr(scheduler, "_notify_paused", fake_notify)
+
+    await scheduler.execute_scheduled_task(task, now=now)
+
+    refreshed = await agent_schedule.get_scheduled_task(task.id)
+    assert refreshed is not None
+    assert refreshed.status == agent_schedule.STATUS_PAUSED
+    assert refreshed.last_error == "quota_exhausted"
+    assert refreshed.run_count == 0
+    assert notified == ["额度竞态测试"]
+
+
+async def test_exhausted_max_runs_cron_failure_marks_failed(schedule_db) -> None:
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
+    task = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=1001,
+        title="最后一次cron",
+        prompt="巡检",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_CRON,
+        cron_expr="0 8 * * *",
+        timezone="UTC",
+        next_run_at=now,
+        max_runs=1,
+    )
+    claimed = await agent_schedule.claim_scheduled_task(
+        task.id,
+        expected_next_run_at=now,
+        ran_at=now,
+        next_run_at=None,
+        completed=True,
+    )
+    assert claimed is not None and claimed.status == agent_schedule.STATUS_COMPLETED
+
+    updated = await agent_schedule.record_scheduled_task_failure(
+        task.id,
+        error="RuntimeError: boom",
+        max_failures=3,
+        next_run_at=None,
+    )
+    assert updated is not None
+    assert updated.status == agent_schedule.STATUS_FAILED
+    assert updated.fail_count == 1
+
+
+async def test_scheduled_run_scope_prevents_steering_hijack() -> None:
+    from kmua.plugins.agent import safety, state
+
+    assert not state.is_scheduled_running(1001, 1001)
+    with state.scheduled_run_scope(1001, 1001):
+        assert state.is_scheduled_running(1001, 1001)
+        state.enqueue_interjection(1001, 1001, "live user msg")
+        enqueued: list[str] = []
+        fake_ctx = SimpleNamespace(
+            deps=SimpleNamespace(chat_id=1001, user_id=1001, is_scheduled_run=True),
+            enqueue=lambda text, **_kw: enqueued.append(text),
+        )
+        req_ctx = object()
+        out = await safety.SteeringInjection().before_model_request(
+            fake_ctx, req_ctx  # type: ignore[arg-type]
+        )
+        assert out is req_ctx
+        assert enqueued == []
+    assert not state.is_scheduled_running(1001, 1001)
+    # Queued user message was NOT drained by the scheduled run.
+    assert state.drain_steering(1001, 1001) == ["live user msg"]

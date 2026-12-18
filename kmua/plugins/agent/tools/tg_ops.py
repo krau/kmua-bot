@@ -323,6 +323,11 @@ async def _convert_params(
         else:
             kwargs[key] = value
     if method == "sendReaction" and "message_id" not in kwargs:
+        if not ctx.deps.message.id:
+            return None, (
+                "Error: sendReaction requires an explicit message_id during a "
+                "scheduled run."
+            )
         # No target given: react to the message being answered. That is the
         # only id this tool can vouch for, so the common case never depends on
         # an id the model had to produce.
@@ -397,7 +402,7 @@ async def tg(
     Example: tg("sendPoll", {"question": "Lunch?", "options": ["noodles", "rice"]})
     Example with target: tg("sendMessage", {"chat_id": <current_user_id>, "text": "..."})
     """
-    if ctx.deps.message is None or ctx.deps.message.id is None:
+    if ctx.deps.message is None:
         return "Error: Current message context is unavailable."
 
     target_params = dict(params)
@@ -405,6 +410,12 @@ async def tg(
     if error:
         return error
     assert target_chat_id is not None
+
+    if ctx.deps.is_scheduled_run:
+        if target_chat_id != ctx.deps.chat_id:
+            return "Error: Cross-chat tg calls are disabled during scheduled runs."
+        if method in _KMUA_EXTENSIONS:
+            return f"Error: {method} is disabled during scheduled runs."
 
     if method in _KMUA_EXTENSIONS:
         return await _call_kmua_extension(ctx, method, target_params, target_chat_id)

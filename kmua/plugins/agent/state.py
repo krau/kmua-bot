@@ -1,6 +1,8 @@
 import asyncio
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from secrets import randbits
 from threading import Lock
@@ -149,6 +151,27 @@ def get_conversation_lock(chat_id: int, user_id: int) -> asyncio.Lock:
 def is_running(chat_id: int, user_id: int) -> bool:
     lock = _conversation_locks.get((chat_id, user_id))
     return lock is not None and lock.locked()
+
+
+# Tracks (chat, user) pairs whose conversation lock is currently held by a
+# background scheduled run rather than a live user turn. Incoming user messages
+# wait for the lock instead of being hijacked as interjections into a run whose
+# history will not be persisted.
+_scheduled_running: set[tuple[int, int]] = set()
+
+
+def is_scheduled_running(chat_id: int, user_id: int) -> bool:
+    return (chat_id, user_id) in _scheduled_running
+
+
+@contextmanager
+def scheduled_run_scope(chat_id: int, user_id: int) -> Iterator[None]:
+    key = (chat_id, user_id)
+    _scheduled_running.add(key)
+    try:
+        yield
+    finally:
+        _scheduled_running.discard(key)
 
 
 _RECENT_BOT_REPLIES_MAX = 2048

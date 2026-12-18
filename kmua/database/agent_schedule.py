@@ -458,6 +458,71 @@ async def get_due_scheduled_tasks(
 
 
 @with_tx
+async def claim_scheduled_task(
+    task_id: int,
+    *,
+    expected_next_run_at: datetime,
+    ran_at: datetime,
+    next_run_at: datetime | None,
+    completed: bool,
+    session: AsyncSession | None = None,
+) -> AgentScheduledTask | None:
+    """Atomically claim a due task and advance `next_run_at` before execution.
+
+    Uses a single conditional UPDATE keyed on `(id, status='active',
+    next_run_at=expected_next_run_at)` so PostgreSQL and SQLite share the same
+    at-most-once semantics: if the process crashes mid-run or right after
+    sending Telegram output, `next_run_at` has already moved forward (or a
+    one-shot task has already transitioned to `completed`) and `run_count` is
+    already incremented. Returns None if another worker claimed, paused,
+    edited, or deleted the task first.
+    """
+    assert session is not None
+    advance_to: datetime | None = None
+    if not completed and next_run_at is not None:
+        advance_to = ensure_utc(next_run_at)
+    new_status = (
+        STATUS_COMPLETED if (completed or advance_to is None) else STATUS_ACTIVE
+    )
+    stmt = (
+        sa.update(AgentScheduledTask)
+        .where(
+            AgentScheduledTask.id == task_id,
+            AgentScheduledTask.status == STATUS_ACTIVE,
+            AgentScheduledTask.next_run_at == ensure_utc(expected_next_run_at),
+        )
+        .values(
+            status=new_status,
+            next_run_at=advance_to,
+            last_run_at=ensure_utc(ran_at),
+            run_count=AgentScheduledTask.run_count + 1,
+        )
+    )
+    result = await session.execute(stmt)
+    if result.rowcount != 1:
+        return None
+    return await session.get(AgentScheduledTask, task_id, populate_existing=True)
+
+
+@with_tx
+async def clear_scheduled_task_error(
+    task_id: int,
+    *,
+    session: AsyncSession | None = None,
+) -> AgentScheduledTask | None:
+    """Reset consecutive failure state after a pre-claimed run succeeds."""
+    assert session is not None
+    task = await session.get(AgentScheduledTask, task_id)
+    if task is None:
+        return None
+    if task.fail_count != 0 or task.last_error is not None:
+        task.fail_count = 0
+        task.last_error = None
+        await session.flush()
+    return task
+
+
+@with_tx
 async def record_scheduled_task_success(
     task_id: int,
     *,
@@ -505,11 +570,24 @@ async def record_scheduled_task_failure(
         task.status = force_status
         if force_status in (STATUS_PAUSED, STATUS_FAILED, STATUS_COMPLETED):
             task.next_run_at = None
-    elif task.schedule_type == SCHEDULE_TYPE_ONCE or task.fail_count >= max_failures:
-        task.status = STATUS_PAUSED if task.schedule_type == SCHEDULE_TYPE_CRON else STATUS_FAILED
+    elif (
+        task.schedule_type == SCHEDULE_TYPE_ONCE
+        or next_run_at is None
+        or task.fail_count >= max_failures
+    ):
+        is_exhausted_cron = (
+            task.schedule_type == SCHEDULE_TYPE_CRON
+            and next_run_at is None
+            and task.max_runs is not None
+            and task.run_count >= task.max_runs
+        )
+        if task.schedule_type == SCHEDULE_TYPE_ONCE or is_exhausted_cron:
+            task.status = STATUS_FAILED
+        else:
+            task.status = STATUS_PAUSED
         task.next_run_at = None
     else:
-        task.next_run_at = ensure_utc(next_run_at) if next_run_at is not None else None
+        task.next_run_at = ensure_utc(next_run_at)
     await session.flush()
     return task
 
@@ -554,6 +632,8 @@ __all__ = [
     "VALID_SCHEDULE_TYPES",
     "VALID_STATUSES",
     "advance_misfired_task",
+    "claim_scheduled_task",
+    "clear_scheduled_task_error",
     "compute_next_cron_run",
     "count_active_scheduled_tasks",
     "count_active_scheduled_tasks_in_chat",

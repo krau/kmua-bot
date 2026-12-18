@@ -126,8 +126,10 @@ async def _generate_image(
         await ctx.deps.client.send_photo(
             chat_id=ctx.deps.chat_id,
             photo=BytesIO(result.data),
-            reply_parameters=pyrogram.types.ReplyParameters(
-                message_id=ctx.deps.message.id,
+            reply_parameters=(
+                pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
+                if ctx.deps.message.id
+                else None
             ),
         )
     except Exception as e:
@@ -255,8 +257,10 @@ async def _edit_image(
         sent = await ctx.deps.client.send_photo(
             chat_id=ctx.deps.chat_id,
             photo=BytesIO(result.data),
-            reply_parameters=pyrogram.types.ReplyParameters(
-                message_id=ctx.deps.message.id,
+            reply_parameters=(
+                pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
+                if ctx.deps.message.id
+                else None
             ),
         )
     except Exception as e:
