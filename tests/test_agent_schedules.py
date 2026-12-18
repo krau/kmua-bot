@@ -7,14 +7,13 @@ import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from pydantic_ai.usage import RunUsage
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from kmua.config import app_config
 from kmua.database import agent_schedule
 from kmua.database.agent_schedule import AgentScheduledTask
 from kmua.database.models import Base
-from kmua.plugins.agent import quota, scheduler, trace
+from kmua.plugins.agent import quota, scheduler
 from kmua.plugins.agent.tools.schedule import manage_scheduled_tasks
 
 
@@ -170,9 +169,15 @@ async def test_quota_exhausted_auto_pauses_task(schedule_db, monkeypatch) -> Non
     assert notified == [(1001, "每日热点")]
 
 
-async def test_silent_output_settles_billing_without_sending(
+async def test_agent_mode_pipeline_filters_silent_output(
     schedule_db, monkeypatch
 ) -> None:
+    import pyrogram
+
+    from kmua.plugins.agent import agent as agent_module
+    from kmua.plugins.agent import prompt as prompt_module
+    from kmua.plugins.agent import runner
+
     now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
     task = await agent_schedule.create_scheduled_task(
         user_id=1001,
@@ -183,44 +188,278 @@ async def test_silent_output_settles_billing_without_sending(
         next_run_at=now,
     )
 
-    class _FakeResult:
-        output = "[NO_NOTIFY]"
-        usage = RunUsage(input_tokens=500, output_tokens=20)
+    class _FakeClient:
+        async def get_chat(self, chat_id: int):
+            return SimpleNamespace(
+                id=chat_id,
+                type=pyrogram.enums.ChatType.PRIVATE,
+                first_name="user",
+            )
 
-    class _FakeAgent:
-        async def run(self, **_kwargs):
-            return _FakeResult()
+    fake_agent = object()
+    fake_model = object()
+    run_calls: list[dict] = []
+    registered: list[tuple[int, int]] = []
 
-    sent: list[str] = []
-    settled: list[RunUsage] = []
+    async def fake_run_agent(**kwargs):
+        run_calls.append(kwargs)
 
-    async def fake_deliver(_chat_id: int, text: str, **_kw) -> bool:
-        sent.append(text)
+    async def fake_run_registered(chat_id: int, user_id: int, coro):
+        registered.append((chat_id, user_id))
+        await coro
+
+    async def fake_build_ctx_info(**_kwargs):
+        return None
+
+    async def fake_get_input_prompt(*_args, **_kwargs):
+        return (["trigger prompt"], False, {})
+
+    async def fail_deliver(*_args, **_kwargs):
+        raise AssertionError("agent-mode scheduler must not send directly")
+
+    async def fake_can_start(_subject) -> bool:
         return True
 
-    async def fake_settle(_subject, usage: RunUsage) -> None:
-        settled.append(usage)
-
-    async def fake_start_trace(*_args, **_kwargs):
-        return SimpleNamespace()
-
-    monkeypatch.setattr(scheduler, "_schedule_agent", _FakeAgent())
+    monkeypatch.setattr(app_config, "agent", True)
+    monkeypatch.setattr(app_config, "agent_model", "fake/model")
+    monkeypatch.setattr(app_config, "agent_schedules_enabled", True)
     monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
-    monkeypatch.setattr(quota, "can_start", lambda _s: _async_true())
-    monkeypatch.setattr(quota, "settle", fake_settle)
-    monkeypatch.setattr(scheduler, "_deliver_scheduled_output", fake_deliver)
-    monkeypatch.setattr(trace, "start_trace", fake_start_trace)
-    monkeypatch.setattr(trace, "mark_trace", lambda *_a, **_kw: None)
-    monkeypatch.setattr(trace, "finish_trace", lambda *_a, **_kw: None)
+    monkeypatch.setattr(scheduler, "_get_client", lambda: _FakeClient())
+    monkeypatch.setattr(scheduler, "_deliver_scheduled_output", fail_deliver)
+    monkeypatch.setattr(quota, "can_start", fake_can_start)
+    monkeypatch.setattr(agent_module, "agent", fake_agent)
+    monkeypatch.setattr(agent_module, "model", fake_model)
+    monkeypatch.setattr(agent_module, "_run_registered", fake_run_registered)
+    monkeypatch.setattr(runner, "run_agent", fake_run_agent)
+    monkeypatch.setattr(prompt_module, "build_ctx_info", fake_build_ctx_info)
+    monkeypatch.setattr(prompt_module, "get_input_prompt", fake_get_input_prompt)
 
     await scheduler.execute_scheduled_task(task, now=now)
 
-    assert sent == []
-    assert len(settled) == 1
+    assert registered == [(1001, 1001)]
+    assert len(run_calls) == 1
+    call = run_calls[0]
+    assert call["agi"] is fake_agent
+    assert call["model"] is fake_model
+    assert call["trace_kind"] == "scheduled_task"
+    assert call["subject"].user_id == 1001
+    assert call["message"].id == 0
+    assert call["message"]._output_filter("[NO_NOTIFY]") is False
+    assert call["message"]._output_filter("有新版本") is True
     refreshed = await agent_schedule.get_scheduled_task(task.id)
     assert refreshed is not None
     assert refreshed.status == agent_schedule.STATUS_COMPLETED
     assert refreshed.run_count == 1
+
+
+async def test_poll_claims_before_run_and_does_not_replay_on_error(
+    schedule_db, monkeypatch
+) -> None:
+    now = datetime.now(UTC)
+    task = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=-100555,
+        is_group=True,
+        mode=agent_schedule.MODE_MESSAGE,
+        title="定时提醒",
+        prompt="喝水",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_CRON,
+        cron_expr="*/30 * * * *",
+        timezone="UTC",
+        next_run_at=now - timedelta(seconds=1),
+    )
+
+    spawned: list = []
+
+    def fake_spawn(coro, *, name=None):
+        spawned.append(coro)
+        return None
+
+    async def boom(*_args, **_kwargs):
+        raise RuntimeError("crash before run")
+
+    monkeypatch.setattr(app_config, "agent", True)
+    monkeypatch.setattr(app_config, "agent_model", "fake/model")
+    monkeypatch.setattr(app_config, "agent_schedules_enabled", True)
+    monkeypatch.setattr(scheduler.common, "spawn", fake_spawn)
+    monkeypatch.setattr(scheduler, "execute_scheduled_task", boom)
+
+    await scheduler.poll_scheduled_tasks()
+    assert len(spawned) == 1
+    refreshed = await agent_schedule.get_scheduled_task(task.id)
+    assert refreshed is not None
+    assert refreshed.status == agent_schedule.STATUS_ACTIVE
+    assert refreshed.next_run_at is not None
+    assert agent_schedule.ensure_utc(refreshed.next_run_at) > now
+    assert refreshed.run_count == 0
+
+    # The run crashes before doing anything; the firing was already claimed so
+    # the next poll must not replay it.
+    with pytest.raises(RuntimeError):
+        await spawned[0]
+    assert task.id not in scheduler._inflight_task_ids
+
+    await scheduler.poll_scheduled_tasks()
+    assert len(spawned) == 1
+
+
+async def test_poll_defers_task_when_conversation_is_busy(
+    schedule_db, monkeypatch
+) -> None:
+    from kmua.plugins.agent import state
+
+    now = datetime.now(UTC)
+    task = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=1001,
+        mode=agent_schedule.MODE_MESSAGE,
+        title="提醒",
+        prompt="hi",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_ONCE,
+        next_run_at=now - timedelta(seconds=1),
+    )
+
+    spawned: list = []
+
+    def fake_spawn(coro, *, name=None):
+        spawned.append(coro)
+        return None
+
+    async def noop_execute(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(app_config, "agent", True)
+    monkeypatch.setattr(app_config, "agent_model", "fake/model")
+    monkeypatch.setattr(app_config, "agent_schedules_enabled", True)
+    monkeypatch.setattr(scheduler.common, "spawn", fake_spawn)
+    monkeypatch.setattr(scheduler, "execute_scheduled_task", noop_execute)
+
+    lock = state.get_conversation_lock(task.chat_id, task.user_id)
+    await lock.acquire()
+    try:
+        await scheduler.poll_scheduled_tasks()
+        assert spawned == []
+        refreshed = await agent_schedule.get_scheduled_task(task.id)
+        assert refreshed is not None
+        assert refreshed.status == agent_schedule.STATUS_ACTIVE
+        assert refreshed.run_count == 0
+    finally:
+        lock.release()
+
+    await scheduler.poll_scheduled_tasks()
+    assert len(spawned) == 1
+    # Claim advanced the one-shot to completed before the run starts.
+    refreshed = await agent_schedule.get_scheduled_task(task.id)
+    assert refreshed is not None
+    assert refreshed.status == agent_schedule.STATUS_COMPLETED
+    await spawned[0]
+    assert task.id not in scheduler._inflight_task_ids
+
+
+async def test_poll_advances_misfired_task_without_running(
+    schedule_db, monkeypatch
+) -> None:
+    now = datetime.now(UTC)
+    stale = now - timedelta(hours=2)
+    task = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=-100556,
+        is_group=True,
+        mode=agent_schedule.MODE_MESSAGE,
+        title="过期提醒",
+        prompt="喝水",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_CRON,
+        cron_expr="0 8 * * *",
+        timezone="UTC",
+        next_run_at=stale,
+    )
+
+    spawned: list = []
+
+    def fake_spawn(coro, *, name=None):
+        spawned.append(coro)
+        return None
+
+    monkeypatch.setattr(app_config, "agent", True)
+    monkeypatch.setattr(app_config, "agent_model", "fake/model")
+    monkeypatch.setattr(app_config, "agent_schedules_enabled", True)
+    monkeypatch.setattr(scheduler.common, "spawn", fake_spawn)
+
+    await scheduler.poll_scheduled_tasks()
+    assert spawned == []
+    refreshed = await agent_schedule.get_scheduled_task(task.id)
+    assert refreshed is not None
+    assert refreshed.status == agent_schedule.STATUS_ACTIVE
+    assert refreshed.next_run_at is not None
+    assert agent_schedule.ensure_utc(refreshed.next_run_at) > now
+    assert refreshed.last_error == "missed_window"
+
+
+async def test_claim_scheduled_task_run_is_single_use(schedule_db) -> None:
+    due = datetime.now(UTC)
+    task = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=1001,
+        title="每小时",
+        prompt="hi",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_CRON,
+        cron_expr="0 * * * *",
+        timezone="UTC",
+        next_run_at=due,
+    )
+    next_run = due + timedelta(hours=1)
+    claimed = await agent_schedule.claim_scheduled_task_run(
+        task.id,
+        expected_next_run_at=due,
+        next_run_at=next_run,
+        completed=False,
+    )
+    assert claimed is True
+    refreshed = await agent_schedule.get_scheduled_task(task.id)
+    assert refreshed is not None
+    assert agent_schedule.ensure_utc(refreshed.next_run_at) == next_run
+    assert refreshed.status == agent_schedule.STATUS_ACTIVE
+
+    # A second claimer holding the old next_run_at loses the race.
+    again = await agent_schedule.claim_scheduled_task_run(
+        task.id,
+        expected_next_run_at=due,
+        next_run_at=next_run,
+        completed=False,
+    )
+    assert again is False
+
+
+async def test_output_filter_suppresses_silent_reply(monkeypatch) -> None:
+    import pyrogram
+
+    from kmua.plugins.agent import output
+
+    sent: list[str] = []
+
+    class _FakeMessage:
+        chat = SimpleNamespace(id=1001, type=pyrogram.enums.ChatType.PRIVATE)
+        from_user = SimpleNamespace(id=1001)
+        sender_chat = None
+
+        async def reply_text(self, text: str, **_kwargs):
+            sent.append(text)
+            return SimpleNamespace(id=1)
+
+    message = _FakeMessage()
+    message._output_filter = lambda text: not scheduler.is_silent_output(text)
+
+    async def no_rich() -> bool:
+        return False
+
+    monkeypatch.setattr(output, "_rich_output_enabled", no_rich)
+    client = SimpleNamespace()
+
+    await output.reply_output(client, message, "[NO_NOTIFY]")  # type: ignore[arg-type]
+    assert sent == []
+
+    await output.reply_output(client, message, "有新版本")  # type: ignore[arg-type]
+    assert sent == ["有新版本"]
 
 
 async def _async_true() -> bool:
@@ -245,9 +484,13 @@ def test_alembic_migration_upgrade_and_downgrade() -> None:
             migration.upgrade()
         insp = sa.inspect(conn)
         assert insp.has_table(AgentScheduledTask.__tablename__)
-        col_names = {c["name"] for c in insp.get_columns(AgentScheduledTask.__tablename__)}
+        col_names = {
+            c["name"] for c in insp.get_columns(AgentScheduledTask.__tablename__)
+        }
         assert "mode" in col_names
-        idx_names = {i["name"] for i in insp.get_indexes(AgentScheduledTask.__tablename__)}
+        idx_names = {
+            i["name"] for i in insp.get_indexes(AgentScheduledTask.__tablename__)
+        }
         assert "ix_agent_scheduled_tasks_user_chat" in idx_names
         assert "ix_agent_scheduled_tasks_due_active" in idx_names
 
@@ -544,8 +787,7 @@ async def test_prompt_length_limits_and_mode_downgrade(schedule_db) -> None:
         run_at=future_iso,
     )
     assert (
-        too_long_agent.startswith("Error:")
-        and "exceeds the maximum" in too_long_agent
+        too_long_agent.startswith("Error:") and "exceeds the maximum" in too_long_agent
     )
 
     # 1500-char agent prompt succeeds, then switching mode -> message must be rejected.
@@ -651,13 +893,15 @@ async def test_group_per_chat_limit_and_admin_can_delete_others(
     monkeypatch.setattr(app_config, "agent_schedules_enabled", True)
 
     await scheduler.on_schedule_callback(
-        None, _FakeCallback(3003, f"agent_sched:delete:{target_id}")  # type: ignore[arg-type]
+        None,
+        _FakeCallback(3003, f"agent_sched:delete:{target_id}"),  # type: ignore[arg-type]
     )
     assert answers[-1] == ("任务不存在或无权操作。", True)
     assert await agent_schedule.get_scheduled_task(target_id) is not None
 
     await scheduler.on_schedule_callback(
-        None, _FakeCallback(9009, f"agent_sched:delete:{target_id}")  # type: ignore[arg-type]
+        None,
+        _FakeCallback(9009, f"agent_sched:delete:{target_id}"),  # type: ignore[arg-type]
     )
     assert answers[-1] == (f"已删除任务 #{target_id}", False)
     assert await agent_schedule.get_scheduled_task(target_id) is None
