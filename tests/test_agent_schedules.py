@@ -945,3 +945,141 @@ async def test_claim_before_run_advances_next_run_before_execution_and_blocks_re
         completed=False,
     )
     assert duplicate is None
+
+
+async def test_scheduled_run_blocks_write_shell_and_cross_chat_tg(
+    monkeypatch,
+) -> None:
+    from pydantic_ai.tools import ToolDefinition
+
+    from kmua.plugins.agent.tools.io.prepares import (
+        prepare_delete,
+        prepare_edit,
+        prepare_write,
+    )
+    from kmua.plugins.agent.tools.shell_tool import prepare_shell_tools
+    from kmua.plugins.agent.tools.tg_ops import tg
+
+    monkeypatch.setattr(app_config, "agent_shell_enabled", True)
+    monkeypatch.setattr(app_config, "agent_shell_allowed_chats", [1001])
+    monkeypatch.setattr(app_config, "agent_workspace_enabled", True)
+
+    ctx = SimpleNamespace(
+        deps=SimpleNamespace(
+            user_id=1001,
+            chat_id=1001,
+            is_group_chat=False,
+            is_scheduled_run=True,
+            message=SimpleNamespace(id=0, chat=SimpleNamespace(id=1001)),
+            client=SimpleNamespace(),
+        )
+    )
+    dummy_def = ToolDefinition(name="dummy", description="desc")
+    assert await prepare_shell_tools(ctx, dummy_def) is None  # type: ignore[arg-type]
+    assert await prepare_write(ctx, dummy_def) is None  # type: ignore[arg-type]
+    assert await prepare_edit(ctx, dummy_def) is None  # type: ignore[arg-type]
+    assert await prepare_delete(ctx, dummy_def) is None  # type: ignore[arg-type]
+
+    block_res = await tg(ctx, "blockUser", {"duration_minutes": 10})  # type: ignore[arg-type]
+    assert "disabled during scheduled runs" in block_res
+
+    cross_res = await tg(
+        ctx, "sendMessage", {"chat_id": 2002, "text": "spam"}  # type: ignore[arg-type]
+    )
+    assert "Cross-chat" in cross_res or "Error:" in cross_res
+
+
+async def test_scheduled_run_quota_exhausted_under_lock_does_not_claim(
+    schedule_db, monkeypatch
+) -> None:
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
+    task = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=1001,
+        title="额度竞态测试",
+        prompt="汇报",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_ONCE,
+        next_run_at=now,
+    )
+
+    calls = 0
+
+    async def fake_can_start(_subject) -> bool:
+        nonlocal calls
+        calls += 1
+        # First pre-lock check passes; second check inside lock fails.
+        return calls == 1
+
+    notified: list[str] = []
+
+    async def fake_notify(_cid: int, title: str, _reason: str, **_kw) -> None:
+        notified.append(title)
+
+    monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
+    monkeypatch.setattr(quota, "can_start", fake_can_start)
+    monkeypatch.setattr(scheduler, "_notify_paused", fake_notify)
+
+    await scheduler.execute_scheduled_task(task, now=now)
+
+    refreshed = await agent_schedule.get_scheduled_task(task.id)
+    assert refreshed is not None
+    assert refreshed.status == agent_schedule.STATUS_PAUSED
+    assert refreshed.last_error == "quota_exhausted"
+    assert refreshed.run_count == 0
+    assert notified == ["额度竞态测试"]
+
+
+async def test_exhausted_max_runs_cron_failure_marks_failed(schedule_db) -> None:
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
+    task = await agent_schedule.create_scheduled_task(
+        user_id=1001,
+        chat_id=1001,
+        title="最后一次cron",
+        prompt="巡检",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_CRON,
+        cron_expr="0 8 * * *",
+        timezone="UTC",
+        next_run_at=now,
+        max_runs=1,
+    )
+    claimed = await agent_schedule.claim_scheduled_task(
+        task.id,
+        expected_next_run_at=now,
+        ran_at=now,
+        next_run_at=None,
+        completed=True,
+    )
+    assert claimed is not None and claimed.status == agent_schedule.STATUS_COMPLETED
+
+    updated = await agent_schedule.record_scheduled_task_failure(
+        task.id,
+        error="RuntimeError: boom",
+        max_failures=3,
+        next_run_at=None,
+    )
+    assert updated is not None
+    assert updated.status == agent_schedule.STATUS_FAILED
+    assert updated.fail_count == 1
+
+
+async def test_scheduled_run_scope_prevents_steering_hijack() -> None:
+    from kmua.plugins.agent import safety, state
+
+    assert not state.is_scheduled_running(1001, 1001)
+    with state.scheduled_run_scope(1001, 1001):
+        assert state.is_scheduled_running(1001, 1001)
+        state.enqueue_interjection(1001, 1001, "live user msg")
+        enqueued: list[str] = []
+        fake_ctx = SimpleNamespace(
+            deps=SimpleNamespace(chat_id=1001, user_id=1001, is_scheduled_run=True),
+            enqueue=lambda text, **_kw: enqueued.append(text),
+        )
+        req_ctx = object()
+        out = await safety.SteeringInjection().before_model_request(
+            fake_ctx, req_ctx  # type: ignore[arg-type]
+        )
+        assert out is req_ctx
+        assert enqueued == []
+    assert not state.is_scheduled_running(1001, 1001)
+    # Queued user message was NOT drained by the scheduled run.
+    assert state.drain_steering(1001, 1001) == ["live user msg"]
