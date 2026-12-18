@@ -323,7 +323,7 @@ async def _convert_params(
         else:
             kwargs[key] = value
     if method == "sendReaction" and "message_id" not in kwargs:
-        if ctx.deps.message.id is None:
+        if not ctx.deps.message.id:
             return None, (
                 "Error: sendReaction requires an explicit message_id during a "
                 "scheduled run."

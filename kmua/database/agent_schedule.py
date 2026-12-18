@@ -469,30 +469,39 @@ async def claim_scheduled_task(
 ) -> AgentScheduledTask | None:
     """Atomically claim a due task and advance `next_run_at` before execution.
 
-    Gives at-most-once delivery semantics: if the process crashes mid-run or
-    right after sending Telegram output, `next_run_at` has already moved
-    forward (or a one-shot task has already transitioned to `completed`) so a
-    restart will not replay side effects. Returns None if another worker
-    claimed, paused, edited, or deleted the task first.
+    Uses a single conditional UPDATE keyed on `(id, status='active',
+    next_run_at=expected_next_run_at)` so PostgreSQL and SQLite share the same
+    at-most-once semantics: if the process crashes mid-run or right after
+    sending Telegram output, `next_run_at` has already moved forward (or a
+    one-shot task has already transitioned to `completed`) and `run_count` is
+    already incremented. Returns None if another worker claimed, paused,
+    edited, or deleted the task first.
     """
     assert session is not None
-    stmt = sa.select(AgentScheduledTask).where(AgentScheduledTask.id == task_id)
-    if session.bind is not None and session.bind.dialect.name == "postgresql":
-        stmt = stmt.with_for_update()
-    task = (await session.execute(stmt)).scalar_one_or_none()
-    if task is None or task.status != STATUS_ACTIVE or task.next_run_at is None:
+    advance_to: datetime | None = None
+    if not completed and next_run_at is not None:
+        advance_to = ensure_utc(next_run_at)
+    new_status = (
+        STATUS_COMPLETED if (completed or advance_to is None) else STATUS_ACTIVE
+    )
+    stmt = (
+        sa.update(AgentScheduledTask)
+        .where(
+            AgentScheduledTask.id == task_id,
+            AgentScheduledTask.status == STATUS_ACTIVE,
+            AgentScheduledTask.next_run_at == ensure_utc(expected_next_run_at),
+        )
+        .values(
+            status=new_status,
+            next_run_at=advance_to,
+            last_run_at=ensure_utc(ran_at),
+            run_count=AgentScheduledTask.run_count + 1,
+        )
+    )
+    result = await session.execute(stmt)
+    if result.rowcount != 1:
         return None
-    if ensure_utc(task.next_run_at) != ensure_utc(expected_next_run_at):
-        return None
-    task.last_run_at = ensure_utc(ran_at)
-    task.run_count += 1
-    if completed or next_run_at is None:
-        task.status = STATUS_COMPLETED
-        task.next_run_at = None
-    else:
-        task.next_run_at = ensure_utc(next_run_at)
-    await session.flush()
-    return task
+    return await session.get(AgentScheduledTask, task_id, populate_existing=True)
 
 
 @with_tx

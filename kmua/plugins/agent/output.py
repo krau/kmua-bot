@@ -67,7 +67,7 @@ async def _send_rich_payloads(
     last_id: int | None = None
     reply_params = (
         pyrogram.types.ReplyParameters(message_id=message.id)
-        if message.id is not None
+        if message.id
         else None
     )
     for index, payload in enumerate(payloads):

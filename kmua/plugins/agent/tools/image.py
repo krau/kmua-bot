@@ -128,7 +128,7 @@ async def _generate_image(
             photo=BytesIO(result.data),
             reply_parameters=(
                 pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
-                if ctx.deps.message.id is not None
+                if ctx.deps.message.id
                 else None
             ),
         )
@@ -259,7 +259,7 @@ async def _edit_image(
             photo=BytesIO(result.data),
             reply_parameters=(
                 pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
-                if ctx.deps.message.id is not None
+                if ctx.deps.message.id
                 else None
             ),
         )
