@@ -65,13 +65,17 @@ async def _send_rich_payloads(
         return 0, None
     chat_id = chat.id
     last_id: int | None = None
+    # A synthetic message (a scheduled task trigger, id 0) has nothing to reply to.
+    reply_parameters = (
+        pyrogram.types.ReplyParameters(message_id=message.id) if message.id else None
+    )
     for index, payload in enumerate(payloads):
         try:
             last_id = await send_rich_message(
                 client,
                 chat_id,
                 payload.write(),
-                reply_parameters=pyrogram.types.ReplyParameters(message_id=message.id),
+                reply_parameters=reply_parameters,
                 message_thread_id=message.message_thread_id,
                 direct_messages_topic_id=message.direct_messages_topic_id,
             )
@@ -146,6 +150,9 @@ async def reply_output(
     is_group_chat = message.chat.type in GROUP_CHAT_TYPES
     user = message.sender_chat or message.from_user
     if not text.strip():
+        return
+    output_filter = getattr(message, "_output_filter", None)
+    if callable(output_filter) and not output_filter(text):
         return
     try:
         last_reply_id: int | None = None
