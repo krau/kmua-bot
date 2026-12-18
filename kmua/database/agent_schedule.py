@@ -538,6 +538,44 @@ async def advance_misfired_task(
     return task
 
 
+@with_tx
+async def claim_scheduled_task_run(
+    task_id: int,
+    *,
+    expected_next_run_at: datetime,
+    next_run_at: datetime | None,
+    completed: bool,
+    session: AsyncSession | None = None,
+) -> bool:
+    """Atomically claim a due firing before its run starts.
+
+    The schedule is advanced (one-time tasks are marked completed) in one
+    conditional UPDATE keyed on the original ``next_run_at`` and
+    ``status='active'``, so two pollers cannot claim the same firing and a
+    crash after the claim cannot replay it on the next tick.
+    """
+    assert session is not None
+    advance_to: datetime | None = None
+    if not completed:
+        if next_run_at is None:
+            raise ValueError("next_run_at is required unless the task is completed")
+        advance_to = ensure_utc(next_run_at)
+    stmt = (
+        sa.update(AgentScheduledTask)
+        .where(
+            AgentScheduledTask.id == task_id,
+            AgentScheduledTask.status == STATUS_ACTIVE,
+            AgentScheduledTask.next_run_at == ensure_utc(expected_next_run_at),
+        )
+        .values(
+            status=STATUS_COMPLETED if completed else STATUS_ACTIVE,
+            next_run_at=advance_to,
+        )
+    )
+    result = await session.execute(stmt)
+    return result.rowcount == 1
+
+
 __all__ = [
     "AgentScheduledTask",
     "MAX_PROMPT_LEN_AGENT",
@@ -554,6 +592,7 @@ __all__ = [
     "VALID_SCHEDULE_TYPES",
     "VALID_STATUSES",
     "advance_misfired_task",
+    "claim_scheduled_task_run",
     "compute_next_cron_run",
     "count_active_scheduled_tasks",
     "count_active_scheduled_tasks_in_chat",
