@@ -64,13 +64,6 @@ def test_parse_run_at_respects_timezone() -> None:
     assert explicit == datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
 
 
-def test_is_silent_output() -> None:
-    assert scheduler.is_silent_output("[NO_NOTIFY]")
-    assert scheduler.is_silent_output("  NO_NOTIFY  ")
-    assert scheduler.is_silent_output("   ")
-    assert not scheduler.is_silent_output("新版本发布了")
-
-
 async def test_crud_and_user_isolation(schedule_db) -> None:
     future = datetime.now(UTC) + timedelta(hours=2)
     task = await agent_schedule.create_scheduled_task(
@@ -182,7 +175,7 @@ async def test_silent_output_uses_real_pipeline_without_history_writeback(
         user_id=1001,
         chat_id=1001,
         title="盯新版本",
-        prompt="如果没新版本就回复 [NO_NOTIFY]",
+        prompt="如果没新版本就调用 EndTurn 不通知",
         schedule_type=agent_schedule.SCHEDULE_TYPE_ONCE,
         next_run_at=now,
     )
@@ -194,8 +187,6 @@ async def test_silent_output_uses_real_pipeline_without_history_writeback(
 
     async def fake_run_agent(**kwargs) -> None:
         captured.update(kwargs)
-        assert kwargs["suppress_output"]("[NO_NOTIFY]") is True
-        assert kwargs["suppress_output"]("新版本已发布") is False
 
     import pyrogram
 

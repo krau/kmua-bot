@@ -157,7 +157,7 @@ async def manage_scheduled_tasks(
       pronouns like "it" or "that repo" into explicit names/URLs).
     - For `mode="agent"`, if the user only wants to be notified when a condition
       is met (e.g. "tell me only if there's a new release"), instruct the future
-      run in `prompt` to reply with `[NO_NOTIFY]` when there is nothing to report.
+      run in `prompt` to call `EndTurn` without sending a message when there is nothing to report.
 
     Args:
         operation: Action to perform: "create", "list", "update", "pause",

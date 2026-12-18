@@ -1,5 +1,4 @@
 import asyncio
-from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -156,7 +155,6 @@ async def run_agent(
     persist_history: bool = True,
     timeout: float | None = None,
     raise_on_error: bool = False,
-    suppress_output: Callable[[str], bool] | None = None,
 ) -> None:
     """Run the agent with an overall wall-clock timeout guard.
 
@@ -212,7 +210,6 @@ async def run_agent(
             session=session,
             persist_history=persist_history,
             raise_on_error=raise_on_error,
-            suppress_output=suppress_output,
         )
         if not effective_timeout or effective_timeout <= 0:
             await coro
@@ -263,7 +260,6 @@ async def _run_agent_impl(
     session: trace.TraceSession | None = None,
     persist_history: bool = True,
     raise_on_error: bool = False,
-    suppress_output: Callable[[str], bool] | None = None,
 ) -> None:
     """Run the agent; single execution path shared by the wake and follow-up flows.
 
@@ -370,11 +366,8 @@ async def _run_agent_impl(
                                         f"The stupid agent returned 'final_result' as text🤡 for user {user_id}"
                                     )
                                 elif part.content not in replied_texts:
-                                    if suppress_output is None or not suppress_output(
-                                        part.content
-                                    ):
-                                        await reply_output(client, message, part.content)
-                                        full_output_parts.append(part.content)
+                                    await reply_output(client, message, part.content)
+                                    full_output_parts.append(part.content)
                                     replied_texts.add(part.content)
                     # next() runs the full capability lifecycle, which drains
                     # end-of-run pending messages into a redirect.
@@ -392,9 +385,8 @@ async def _run_agent_impl(
                         f"Agent returned {type(output).__name__} for user {user_id}"
                     )
                 elif isinstance(output, str) and output and output not in replied_texts:
-                    if suppress_output is None or not suppress_output(output):
-                        await reply_output(client, message, output)
-                        full_output_parts.append(output)
+                    await reply_output(client, message, output)
+                    full_output_parts.append(output)
                 # 结算排在收尾动作之前: 收尾失败不该让这次调用免费。
                 await quota.settle(subject, agent_run.usage)
                 trace.mark_trace(

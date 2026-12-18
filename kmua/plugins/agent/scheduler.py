@@ -42,7 +42,6 @@ from kmua.plugins.agent import datatype, quota, runner, state
 from kmua.plugins.agent.styling import convert_md_chunks
 from kmua.plugins.agent.whitelist import is_chat_allowed
 
-NO_NOTIFY_TOKEN = "[NO_NOTIFY]"
 _MAX_TERMINAL_TASKS_SHOWN = 5
 _MAX_CHAT_SCHEDULE_LOCKS = 512
 
@@ -162,15 +161,9 @@ def build_scheduled_prompt(task: AgentScheduledTask, now: datetime) -> str:
         f"任务指令:\n{task.prompt}\n\n"
         f"要求:\n"
         f"1. 直接完成任务并给出清晰、简洁的结果，不需要寒暄或复述任务元数据。\n"
-        f"2. 如果任务指令明确要求仅在满足某条件时通知且当前不满足条件，请直接调用 `EndTurn` 结束本轮（或仅回复 `{NO_NOTIFY_TOKEN}`）。\n"
+        f"2. 如果任务指令明确要求仅在满足某条件时通知且当前不满足条件，请直接调用 `EndTurn` 结束本轮，不要输出任何消息。\n"
         f"3. 不要向用户追问，直接基于现有信息与可用工具给出本次执行结果。"
     )
-
-
-def is_silent_output(text: str) -> bool:
-    """True when the model explicitly signaled that no notification should be sent."""
-    cleaned = text.strip()
-    return not cleaned or cleaned in (NO_NOTIFY_TOKEN, "NO_NOTIFY")
 
 
 async def _format_creator_attribution(user_id: int) -> str | None:
@@ -575,7 +568,6 @@ async def execute_scheduled_task(
                             persist_history=False,
                             timeout=app_config.agent_schedule_timeout,
                             raise_on_error=True,
-                            suppress_output=is_silent_output,
                         ),
                     )
                     if getattr(trigger_msg, "_schedule_unreachable", False):
@@ -934,9 +926,7 @@ def register_schedule_tool() -> bool:
 
 __all__ = [
     "register_schedule_tool",
-    "NO_NOTIFY_TOKEN",
     "build_scheduled_prompt",
     "execute_scheduled_task",
-    "is_silent_output",
     "poll_scheduled_tasks",
 ]
