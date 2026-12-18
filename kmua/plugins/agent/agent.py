@@ -315,6 +315,7 @@ if app_config.agent and app_config.agent_model:
             ),
             Tool(
                 tools.tg,
+                prepare=tools.prepare_tg_tools,
                 sequential=True,
             ),
             Tool(
