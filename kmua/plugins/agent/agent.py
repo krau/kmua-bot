@@ -277,11 +277,12 @@ async def history_processor(
         messages, ctx.model, deps=ctx.deps, agent=agent, usage=ctx.usage
     )
 
-    await common.memttlcache.set(
-        state.history_key(ctx.deps.chat_id, ctx.deps.user_id),
-        compressed,
-        ttl=app_config.cachettl_agent_history,
-    )
+    if not ctx.deps.is_scheduled_run:
+        await common.memttlcache.set(
+            state.history_key(ctx.deps.chat_id, ctx.deps.user_id),
+            compressed,
+            ttl=app_config.cachettl_agent_history,
+        )
 
     return compressed
 
