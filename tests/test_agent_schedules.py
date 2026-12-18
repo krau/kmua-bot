@@ -197,29 +197,64 @@ async def test_silent_output_uses_real_pipeline_without_history_writeback(
         assert kwargs["suppress_output"]("[NO_NOTIFY]") is True
         assert kwargs["suppress_output"]("新版本已发布") is False
 
-    fake_client = SimpleNamespace()
+    import pyrogram
+
+    from kmua.plugins.agent import prompt as prompt_module
+
+    class _FakeClient:
+        async def get_chat(self, chat_id: int):
+            return pyrogram.types.Chat(
+                id=chat_id,
+                type=pyrogram.enums.ChatType.PRIVATE,
+                first_name="user",
+            )
+
+    registered: list[tuple[int, int]] = []
+
+    async def fake_run_registered(chat_id: int, user_id: int, coro):
+        registered.append((chat_id, user_id))
+        return await coro
+
+    async def fake_build_ctx_info(**_kwargs):
+        return None
+
+    async def fake_get_input_prompt(*_args, **_kwargs):
+        return (["trigger prompt"], False, {})
+
+    fake_client = _FakeClient()
     fake_agent = SimpleNamespace(name="main-agent")
     fake_model = SimpleNamespace(model_name="main-model")
 
     monkeypatch.setattr(
         scheduler,
         "_get_runtime_pipeline",
-        lambda: (fake_client, fake_agent, fake_model, fake_model, None),
+        lambda: (
+            fake_client,
+            fake_agent,
+            fake_model,
+            fake_model,
+            None,
+            fake_run_registered,
+        ),
     )
     monkeypatch.setattr(runner, "run_agent", fake_run_agent)
+    monkeypatch.setattr(prompt_module, "build_ctx_info", fake_build_ctx_info)
+    monkeypatch.setattr(prompt_module, "get_input_prompt", fake_get_input_prompt)
     monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
     monkeypatch.setattr(quota, "can_start", lambda _s: _async_true())
 
     await scheduler.execute_scheduled_task(task, now=now)
 
+    assert registered == [(1001, 1001)]
     assert captured["agi"] is fake_agent
     assert captured["history"] == sentinel_history
+    assert captured["user_prompt"] == ["trigger prompt"]
     assert captured["persist_history"] is False
     assert captured["raise_on_error"] is True
     assert captured["trace_kind"] == "scheduled_task"
     assert captured["coverage_meta"] is None
     assert captured["deps"].is_scheduled_run is True
-    assert captured["message"].id is None
+    assert captured["message"].id == 0
     # Existing conversation history in cache must remain untouched.
     assert await common.memttlcache.get(state.history_key(1001, 1001)) == sentinel_history
 
@@ -699,7 +734,7 @@ async def test_scheduled_run_hides_schedule_tool_and_blocks_ask_user(
             chat_id=1001,
             is_group_chat=False,
             is_scheduled_run=True,
-            message=SimpleNamespace(id=None),
+            message=SimpleNamespace(id=0),
         )
     )
     tool_def = ToolDefinition(name="manage_scheduled_tasks")
@@ -749,15 +784,50 @@ async def test_same_chat_scheduled_tasks_and_live_session_serialize(
         events.append(f"end:{uid}")
         active -= 1
 
-    fake_client = SimpleNamespace()
+    import pyrogram
+
+    from kmua.plugins.agent import prompt as prompt_module
+
+    class _FakeClient:
+        async def get_chat(self, cid: int):
+            return pyrogram.types.Chat(
+                id=cid,
+                type=(
+                    pyrogram.enums.ChatType.SUPERGROUP
+                    if cid < 0
+                    else pyrogram.enums.ChatType.PRIVATE
+                ),
+                title="group" if cid < 0 else None,
+                first_name=None if cid < 0 else "user",
+            )
+
+    async def fake_run_registered(_cid: int, _uid: int, coro):
+        return await coro
+
+    async def fake_build_ctx_info(**_kwargs):
+        return None
+
+    async def fake_get_input_prompt(*_args, **_kwargs):
+        return (["trigger prompt"], False, {})
+
+    fake_client = _FakeClient()
     fake_agent = SimpleNamespace()
     fake_model = SimpleNamespace()
     monkeypatch.setattr(app_config, "agent_schedule_allow_groups", True)
     monkeypatch.setattr(
         scheduler,
         "_get_runtime_pipeline",
-        lambda: (fake_client, fake_agent, fake_model, fake_model, None),
+        lambda: (
+            fake_client,
+            fake_agent,
+            fake_model,
+            fake_model,
+            None,
+            fake_run_registered,
+        ),
     )
+    monkeypatch.setattr(prompt_module, "build_ctx_info", fake_build_ctx_info)
+    monkeypatch.setattr(prompt_module, "get_input_prompt", fake_get_input_prompt)
     monkeypatch.setattr(runner, "run_agent", fake_run_agent)
     monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
     monkeypatch.setattr(quota, "can_start", lambda _s: _async_true())
@@ -822,14 +892,44 @@ async def test_claim_before_run_advances_next_run_before_execution_and_blocks_re
         # Simulate abrupt crash / BaseException bypassing post-run handlers.
         raise asyncio.CancelledError("simulated process crash")
 
-    fake_client = SimpleNamespace()
+    import pyrogram
+
+    from kmua.plugins.agent import prompt as prompt_module
+
+    class _FakeClient:
+        async def get_chat(self, cid: int):
+            return pyrogram.types.Chat(
+                id=cid,
+                type=pyrogram.enums.ChatType.PRIVATE,
+                first_name="user",
+            )
+
+    async def fake_run_registered(_cid: int, _uid: int, coro):
+        return await coro
+
+    async def fake_build_ctx_info(**_kwargs):
+        return None
+
+    async def fake_get_input_prompt(*_args, **_kwargs):
+        return (["trigger prompt"], False, {})
+
+    fake_client = _FakeClient()
     fake_agent = SimpleNamespace()
     fake_model = SimpleNamespace()
     monkeypatch.setattr(
         scheduler,
         "_get_runtime_pipeline",
-        lambda: (fake_client, fake_agent, fake_model, fake_model, None),
+        lambda: (
+            fake_client,
+            fake_agent,
+            fake_model,
+            fake_model,
+            None,
+            fake_run_registered,
+        ),
     )
+    monkeypatch.setattr(prompt_module, "build_ctx_info", fake_build_ctx_info)
+    monkeypatch.setattr(prompt_module, "get_input_prompt", fake_get_input_prompt)
     monkeypatch.setattr(runner, "run_agent", fake_run_agent_crash)
     monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
     monkeypatch.setattr(quota, "can_start", lambda _s: _async_true())

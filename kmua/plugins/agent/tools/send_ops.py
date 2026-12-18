@@ -291,7 +291,7 @@ async def send_poll(
 
     reply_params = (
         pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
-        if ctx.deps.message.id is not None
+        if ctx.deps.message.id
         else None
     )
     chat_id = ctx.deps.chat_id
@@ -394,7 +394,7 @@ async def send_sticker(
             sticker=file_id,
             reply_parameters=(
                 pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
-                if ctx.deps.message.id is not None
+                if ctx.deps.message.id
                 else None
             ),
         )
@@ -531,7 +531,7 @@ async def send_anime_photo(
             media=media,
             reply_parameters=(
                 pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
-                if ctx.deps.message.id is not None
+                if ctx.deps.message.id
                 else None
             ),
         )
@@ -594,7 +594,7 @@ async def _send_anime_photo_single(
         has_spoiler=artwork["r18"],
         reply_parameters=(
             pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
-            if ctx.deps.message.id is not None
+            if ctx.deps.message.id
             else None
         ),
     )

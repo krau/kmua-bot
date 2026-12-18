@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import types
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +19,7 @@ import pyrogram
 import pyrogram.enums
 import pyrogram.errors
 from pydantic_ai import ModelMessage
+from pyrogram import types as tg_types
 from pyrogram.client import Client as PyrogramClient
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -79,69 +81,57 @@ def _get_chat_schedule_lock(chat_id: int) -> asyncio.Lock:
     return lock
 
 
-class _SyntheticScheduleMessage:
-    """Lightweight Message proxy for headless scheduled runs through `runner.run_agent`.
+def _build_trigger_message(
+    *,
+    client: PyrogramClient,
+    chat: tg_types.Chat,
+    user: tg_types.User,
+    text: str,
+    thread_id: int | None = None,
+    is_pseudo_user: bool = False,
+) -> tg_types.Message:
+    """Build a synthetic Pyrogram `Message(id=0)` for headless scheduled runs.
 
-    Provides the subset of Pyrogram `Message` attributes and `reply_text`
-    needed by `runner.run_agent`, `output.reply_output`, `TypingKeepAlive`,
-    `quota.subject_of`, and agent tools, while routing replies straight to
-    `client.send_message` without a `reply_to_message_id`.
+    There is no triggering user message to reply to, so `id` is 0 and
+    `reply_text` sends a fresh message into `chat` (dropping `quote`,
+    `reply_parameters`, and `ephemeral_message_parameters`) while tracking
+    permanent Telegram delivery errors for auto-pause handling.
     """
+    message = tg_types.Message(
+        id=0,
+        chat=chat,
+        from_user=None if is_pseudo_user else user,
+        sender_chat=chat if is_pseudo_user else None,
+        text=text,
+        date=datetime.now(UTC),
+        message_thread_id=thread_id,
+    )
+    message._client = client
+    setattr(message, "_schedule_unreachable", False)
 
-    def __init__(
-        self,
-        client: PyrogramClient,
-        *,
-        chat_id: int,
-        user_id: int,
-        is_group: bool,
-        thread_id: int | None,
-        text: str,
-    ) -> None:
-        self._client = client
-        self.id: int | None = None
-        self.chat = SimpleNamespace(
-            id=chat_id,
-            type=(
-                pyrogram.enums.ChatType.SUPERGROUP
-                if is_group
-                else pyrogram.enums.ChatType.PRIVATE
-            ),
-        )
-        if user_id in quota.PSEUDO_USER_IDS:
-            self.from_user = None
-            self.sender_chat = SimpleNamespace(id=user_id)
-        else:
-            self.from_user = SimpleNamespace(id=user_id)
-            self.sender_chat = None
-        self.message_thread_id = thread_id
-        self.direct_messages_topic_id = None
-        self.text = text
-        self.caption = None
-        self.photo = None
-        self.document = None
-        self.reply_to_message = None
-        self.reply_to_message_id = None
-        self.reply_to_top_message_id = None
-        self.unreachable: bool = False
-
-    async def reply_text(self, text: str, **kwargs: Any) -> Any:
+    async def _reply_text(self: tg_types.Message, text: str, **kwargs: Any) -> Any:
         send_kwargs = dict(kwargs)
         send_kwargs.pop("quote", None)
-        if self.message_thread_id is not None and "message_thread_id" not in send_kwargs:
-            send_kwargs["message_thread_id"] = self.message_thread_id
+        send_kwargs.pop("reply_parameters", None)
+        send_kwargs.pop("ephemeral_message_parameters", None)
+        thread = send_kwargs.pop("message_thread_id", self.message_thread_id)
+        if thread is not None:
+            send_kwargs["message_thread_id"] = thread
         try:
-            return await self._client.send_message(self.chat.id, text, **send_kwargs)
+            return await client.send_message(chat.id, text, **send_kwargs)
         except pyrogram.errors.FloodWait as e:
             await asyncio.sleep(int(getattr(e, "value", 1)) + 1)
-            return await self._client.send_message(self.chat.id, text, **send_kwargs)
+            return await client.send_message(chat.id, text, **send_kwargs)
         except _PERMANENT_SEND_ERRORS:
-            self.unreachable = True
+            setattr(self, "_schedule_unreachable", True)
             raise
 
+    message.reply_text = types.MethodType(_reply_text, message)  # type: ignore[method-assign]
+    return message
 
-def _get_runtime_pipeline() -> tuple[Any, Any, Any, Any, Any]:
-    """Return `(client, agent, model, multimodal_model, powermemory)` for live runs."""
+
+def _get_runtime_pipeline() -> tuple[Any, Any, Any, Any, Any, Any]:
+    """Return `(client, agent, model, multimodal_model, powermemory, run_registered)`."""
     from kmua.bot.client import client
     from kmua.plugins.agent import agent as agent_module
 
@@ -151,6 +141,7 @@ def _get_runtime_pipeline() -> tuple[Any, Any, Any, Any, Any]:
         agent_module.model,
         agent_module.multimodal_model,
         agent_module.powermemory,
+        agent_module._run_registered,
     )
 
 
@@ -461,9 +452,14 @@ async def execute_scheduled_task(
                     )
                     return
 
-                client, main_agent, main_model, mm_model, powermemory = (
-                    _get_runtime_pipeline()
-                )
+                (
+                    client,
+                    main_agent,
+                    main_model,
+                    mm_model,
+                    powermemory,
+                    run_registered,
+                ) = _get_runtime_pipeline()
                 if main_agent is None or main_model is None:
                     await database.record_scheduled_task_failure(
                         task.id,
@@ -473,16 +469,41 @@ async def execute_scheduled_task(
                     )
                     return
 
-                prompt = build_scheduled_prompt(task, ran_at)
-                synthetic_msg = _SyntheticScheduleMessage(
-                    client,
-                    chat_id=task.chat_id,
-                    user_id=task.user_id,
-                    is_group=task.is_group,
-                    thread_id=task.thread_id,
-                    text=prompt,
-                )
+                from kmua.plugins.agent import prompt as prompt_module
+
                 try:
+                    chat = await client.get_chat(task.chat_id)
+                    is_group_chat = chat.type in GROUP_CHAT_TYPES
+                    db_user = await database.get_user_by_id(task.user_id)
+                    if db_user is not None:
+                        user = tg_types.User(
+                            id=task.user_id,
+                            first_name=db_user.full_name or str(task.user_id),
+                            username=db_user.username,
+                            is_bot=bool(db_user.is_bot),
+                        )
+                        user_data: Any = db_user
+                    else:
+                        user = tg_types.User(
+                            id=task.user_id,
+                            first_name=str(task.user_id),
+                        )
+                        user_data = SimpleNamespace(
+                            id=task.user_id,
+                            full_name=str(task.user_id),
+                            username=None,
+                            user_config=None,
+                        )
+
+                    prompt_text = build_scheduled_prompt(task, ran_at)
+                    trigger_msg = _build_trigger_message(
+                        client=client,
+                        chat=chat,
+                        user=user,
+                        text=prompt_text,
+                        thread_id=task.thread_id,
+                        is_pseudo_user=task.user_id in quota.PSEUDO_USER_IDS,
+                    )
                     history: list[ModelMessage] = list(
                         await common.memttlcache.get(
                             state.history_key(task.chat_id, task.user_id), []
@@ -490,7 +511,7 @@ async def execute_scheduled_task(
                     )
                     instructions = (
                         app_config.agent_group_prompt
-                        if task.is_group and app_config.agent_group_prompt
+                        if is_group_chat and app_config.agent_group_prompt
                         else app_config.agent_prompt
                     )
                     prompt_override = await runner.get_chat_prompt_override(
@@ -500,37 +521,64 @@ async def execute_scheduled_task(
                         instructions = prompt_override
                     lang = await _resolve_task_lang(task)
 
+                    ctx_info = await prompt_module.build_ctx_info(
+                        message=trigger_msg,
+                        user=user,
+                        user_data=user_data,
+                        history=history,
+                        is_group_chat=is_group_chat,
+                    )
+                    nearby_count = (
+                        app_config.agent_group_context_nearby_message_count
+                        if is_group_chat
+                        else 0
+                    )
+                    coverage = await common.memttlcache.get(
+                        state.prompt_coverage_key(task.chat_id, task.user_id)
+                    )
+                    user_prompt, _, _ = await prompt_module.get_input_prompt(
+                        client,
+                        trigger_msg,
+                        include_nearby=nearby_count,
+                        ctx=ctx_info,
+                        coverage=coverage,
+                    )
+
                     deps = datatype.ContextDeps(
                         user_id=task.user_id,
                         chat_id=task.chat_id,
-                        message=synthetic_msg,  # type: ignore[arg-type]
+                        message=trigger_msg,
                         client=client,
                         instructions=instructions or "",
                         powermemory=powermemory,
                         history=history,
                         is_scheduled_run=True,
                     )
-                    await runner.run_agent(
-                        agi=main_agent,
-                        client=client,
-                        message=synthetic_msg,  # type: ignore[arg-type]
-                        user_id=task.user_id,
-                        chat_id=task.chat_id,
-                        user_prompt=[prompt],
-                        history=history,
-                        deps=deps,
-                        multimodal_model=mm_model,
-                        model=main_model,
-                        lang=lang,
-                        subject=subject,
-                        trace_kind="scheduled_task",
-                        coverage_meta=None,
-                        persist_history=False,
-                        timeout=app_config.agent_schedule_timeout,
-                        raise_on_error=True,
-                        suppress_output=is_silent_output,
+                    await run_registered(
+                        task.chat_id,
+                        task.user_id,
+                        runner.run_agent(
+                            agi=main_agent,
+                            client=client,
+                            message=trigger_msg,
+                            user_id=task.user_id,
+                            chat_id=task.chat_id,
+                            user_prompt=user_prompt,
+                            history=history,
+                            deps=deps,
+                            multimodal_model=mm_model,
+                            model=main_model,
+                            lang=lang,
+                            subject=subject,
+                            trace_kind="scheduled_task",
+                            coverage_meta=None,
+                            persist_history=False,
+                            timeout=app_config.agent_schedule_timeout,
+                            raise_on_error=True,
+                            suppress_output=is_silent_output,
+                        ),
                     )
-                    if synthetic_msg.unreachable:
+                    if getattr(trigger_msg, "_schedule_unreachable", False):
                         await database.record_scheduled_task_failure(
                             task.id,
                             error="chat_unreachable",
