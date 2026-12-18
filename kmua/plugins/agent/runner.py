@@ -57,6 +57,10 @@ async def set_chat_prompt_override(chat_id: int, prompt: str | None) -> None:
         await memttlcache.set(key, prompt)
 
 
+class QuotaExhaustedError(RuntimeError):
+    """Raised by `run_agent(raise_on_error=True)` when quota is exhausted."""
+
+
 @asynccontextmanager
 async def _iter_with_spill_session(
     agi: Agent[Any, Any],
@@ -70,6 +74,7 @@ async def _iter_with_spill_session(
     message_history: Any,
     deps: Any,
     usage_limits: Any,
+    allow_interjection: bool = True,
 ):
     """Run agi.iter with the current (chat, user) bound as the spill session,
     so spilled tool outputs are scoped to this conversation."""
@@ -87,10 +92,12 @@ async def _iter_with_spill_session(
             # Interjections enqueue straight into this run (see
             # state.get_active_run), so the pending-message drain delivers
             # them on the next model request without a hook round-trip.
-            state.register_active_run(chat_id, user_id, agent_run)
+            if allow_interjection:
+                state.register_active_run(chat_id, user_id, agent_run)
             yield agent_run
     finally:
-        state.unregister_active_run(chat_id, user_id)
+        if allow_interjection:
+            state.unregister_active_run(chat_id, user_id)
         safety.reset_spill_session(token)
 
 
@@ -155,6 +162,7 @@ async def run_agent(
     persist_history: bool = True,
     timeout: float | None = None,
     raise_on_error: bool = False,
+    output_footer_md: str | None = None,
 ) -> None:
     """Run the agent with an overall wall-clock timeout guard.
 
@@ -184,11 +192,12 @@ async def run_agent(
         return
     if not await quota.can_start(subject):
         trace.finish_trace(session, status="rejected", reject_reason="quota")
-        if not raise_on_error:
-            await quota.notify_exhausted(
-                message, subject, await quota.get_state(subject), lang
-            )
         await _stop_typing_keepalive(typing_keepalive)
+        if raise_on_error:
+            raise QuotaExhaustedError("quota_exhausted")
+        await quota.notify_exhausted(
+            message, subject, await quota.get_state(subject), lang
+        )
         return
     try:
         coro = _run_agent_impl(
@@ -210,6 +219,7 @@ async def run_agent(
             session=session,
             persist_history=persist_history,
             raise_on_error=raise_on_error,
+            output_footer_md=output_footer_md,
         )
         if not effective_timeout or effective_timeout <= 0:
             await coro
@@ -260,6 +270,7 @@ async def _run_agent_impl(
     session: trace.TraceSession | None = None,
     persist_history: bool = True,
     raise_on_error: bool = False,
+    output_footer_md: str | None = None,
 ) -> None:
     """Run the agent; single execution path shared by the wake and follow-up flows.
 
@@ -346,6 +357,7 @@ async def _run_agent_impl(
                 message_history=history if persist_history else list(history),
                 deps=deps,
                 usage_limits=safety.build_usage_limits(),
+                allow_interjection=not deps.is_scheduled_run,
             ) as agent_run:
                 replied_texts: set[str] = set()
                 full_output_parts: list[str] = []
@@ -366,7 +378,13 @@ async def _run_agent_impl(
                                         f"The stupid agent returned 'final_result' as text🤡 for user {user_id}"
                                     )
                                 elif part.content not in replied_texts:
-                                    await reply_output(client, message, part.content)
+                                    await reply_output(
+                                        client,
+                                        message,
+                                        part.content,
+                                        record_last_reply=not deps.is_scheduled_run,
+                                        footer_md=output_footer_md,
+                                    )
                                     full_output_parts.append(part.content)
                                     replied_texts.add(part.content)
                     # next() runs the full capability lifecycle, which drains
@@ -385,7 +403,13 @@ async def _run_agent_impl(
                         f"Agent returned {type(output).__name__} for user {user_id}"
                     )
                 elif isinstance(output, str) and output and output not in replied_texts:
-                    await reply_output(client, message, output)
+                    await reply_output(
+                        client,
+                        message,
+                        output,
+                        record_last_reply=not deps.is_scheduled_run,
+                        footer_md=output_footer_md,
+                    )
                     full_output_parts.append(output)
                 # 结算排在收尾动作之前: 收尾失败不该让这次调用免费。
                 await quota.settle(subject, agent_run.usage)
@@ -401,7 +425,8 @@ async def _run_agent_impl(
                 # Save full output for follow-up detection
                 full_output = "\n".join(full_output_parts)
                 if (
-                    full_output
+                    not deps.is_scheduled_run
+                    and full_output
                     and message.chat
                     and message.chat.type in GROUP_CHAT_TYPES
                 ):

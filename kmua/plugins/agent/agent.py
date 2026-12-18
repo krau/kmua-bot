@@ -436,7 +436,7 @@ if app_config.agent and app_config.agent_model:
             instructions = prompt_override
 
         ask_lock = state.get_conversation_lock(chat_id, user_id)
-        if ask_lock.locked():
+        if ask_lock.locked() and not state.is_scheduled_running(chat_id, user_id):
             logger.info(
                 f"Ask run skipped for user {user_id} in chat {chat_id}: "
                 f"turn already in flight"
@@ -1073,7 +1073,7 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
         bot_user_wake_lock_acquired = True
 
     conv_lock = state.get_conversation_lock(chat.id, user.id)
-    if conv_lock.locked():
+    if conv_lock.locked() and not state.is_scheduled_running(chat.id, user.id):
         if is_bot_user:
             return
         await _queue_interjection(message, chat.id, user.id)

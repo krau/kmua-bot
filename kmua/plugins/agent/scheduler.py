@@ -437,140 +437,192 @@ async def execute_scheduled_task(
     sem = _get_concurrency_semaphore()
     async with chat_lock:
         async with conv_lock:
-            async with sem:
-                claimed = await _claim_for_execution(task, ran_at)
-                if claimed is None:
-                    logger.debug(
-                        f"schedule: agent task #{task.id} already claimed or modified; skipping"
-                    )
-                    return
-
-                (
-                    client,
-                    main_agent,
-                    main_model,
-                    mm_model,
-                    powermemory,
-                    run_registered,
-                ) = _get_runtime_pipeline()
-                if main_agent is None or main_model is None:
-                    await database.record_scheduled_task_failure(
-                        task.id,
-                        error="agent_not_initialized",
-                        max_failures=app_config.agent_schedule_max_failures,
-                        next_run_at=claimed.next_run_at,
-                    )
-                    return
-
-                from kmua.plugins.agent import prompt as prompt_module
-
-                try:
-                    chat = await client.get_chat(task.chat_id)
-                    is_group_chat = chat.type in GROUP_CHAT_TYPES
-                    db_user = await database.get_user_by_id(task.user_id)
-                    if db_user is not None:
-                        user = tg_types.User(
-                            id=task.user_id,
-                            first_name=db_user.full_name or str(task.user_id),
-                            username=db_user.username,
-                            is_bot=bool(db_user.is_bot),
+            with state.scheduled_run_scope(task.chat_id, task.user_id):
+                async with sem:
+                    if not await quota.can_start(subject):
+                        await database.record_scheduled_task_failure(
+                            task.id,
+                            error="quota_exhausted",
+                            max_failures=1,
+                            next_run_at=None,
+                            force_status=STATUS_PAUSED,
                         )
-                        user_data: Any = db_user
-                    else:
-                        user = tg_types.User(
-                            id=task.user_id,
-                            first_name=str(task.user_id),
+                        await _notify_paused(
+                            task.chat_id,
+                            task.title,
+                            "AI 额度已用尽，补充额度后可使用 /schedules 恢复。",
+                            thread_id=task.thread_id,
                         )
-                        user_data = SimpleNamespace(
-                            id=task.user_id,
-                            full_name=str(task.user_id),
-                            username=None,
-                            user_config=None,
+                        return
+                    claimed = await _claim_for_execution(task, ran_at)
+                    if claimed is None:
+                        logger.debug(
+                            f"schedule: agent task #{task.id} already claimed or modified; skipping"
                         )
+                        return
 
-                    prompt_text = build_scheduled_prompt(task, ran_at)
-                    trigger_msg = _build_trigger_message(
-                        client=client,
-                        chat=chat,
-                        user=user,
-                        text=prompt_text,
-                        thread_id=task.thread_id,
-                        is_pseudo_user=task.user_id in quota.PSEUDO_USER_IDS,
-                    )
-                    history: list[ModelMessage] = list(
-                        await common.memttlcache.get(
-                            state.history_key(task.chat_id, task.user_id), []
-                        )
-                    )
-                    instructions = (
-                        app_config.agent_group_prompt
-                        if is_group_chat and app_config.agent_group_prompt
-                        else app_config.agent_prompt
-                    )
-                    prompt_override = await runner.get_chat_prompt_override(
-                        task.chat_id
-                    )
-                    if prompt_override:
-                        instructions = prompt_override
-                    lang = await _resolve_task_lang(task)
-
-                    ctx_info = await prompt_module.build_ctx_info(
-                        message=trigger_msg,
-                        user=user,
-                        user_data=user_data,
-                        history=history,
-                        is_group_chat=is_group_chat,
-                    )
-                    nearby_count = (
-                        app_config.agent_group_context_nearby_message_count
-                        if is_group_chat
-                        else 0
-                    )
-                    coverage = await common.memttlcache.get(
-                        state.prompt_coverage_key(task.chat_id, task.user_id)
-                    )
-                    user_prompt, _, _ = await prompt_module.get_input_prompt(
+                    (
                         client,
-                        trigger_msg,
-                        include_nearby=nearby_count,
-                        ctx=ctx_info,
-                        coverage=coverage,
-                    )
+                        main_agent,
+                        main_model,
+                        mm_model,
+                        powermemory,
+                        run_registered,
+                    ) = _get_runtime_pipeline()
+                    if main_agent is None or main_model is None:
+                        await database.record_scheduled_task_failure(
+                            task.id,
+                            error="agent_not_initialized",
+                            max_failures=app_config.agent_schedule_max_failures,
+                            next_run_at=claimed.next_run_at,
+                        )
+                        return
 
-                    deps = datatype.ContextDeps(
-                        user_id=task.user_id,
-                        chat_id=task.chat_id,
-                        message=trigger_msg,
-                        client=client,
-                        instructions=instructions or "",
-                        powermemory=powermemory,
-                        history=history,
-                        is_scheduled_run=True,
-                    )
-                    await run_registered(
-                        task.chat_id,
-                        task.user_id,
-                        runner.run_agent(
-                            agi=main_agent,
+                    from kmua.plugins.agent import prompt as prompt_module
+
+                    try:
+                        chat = await client.get_chat(task.chat_id)
+                        is_group_chat = chat.type in GROUP_CHAT_TYPES
+                        creator_label = (
+                            await _format_creator_attribution(task.user_id)
+                            if is_group_chat
+                            else None
+                        )
+                        db_user = await database.get_user_by_id(task.user_id)
+                        if db_user is not None:
+                            user = tg_types.User(
+                                id=task.user_id,
+                                first_name=db_user.full_name or str(task.user_id),
+                                username=db_user.username,
+                                is_bot=bool(db_user.is_bot),
+                            )
+                            user_data: Any = db_user
+                        else:
+                            user = tg_types.User(
+                                id=task.user_id,
+                                first_name=str(task.user_id),
+                            )
+                            user_data = SimpleNamespace(
+                                id=task.user_id,
+                                full_name=str(task.user_id),
+                                username=None,
+                                user_config=None,
+                            )
+
+                        prompt_text = build_scheduled_prompt(task, ran_at)
+                        trigger_msg = _build_trigger_message(
                             client=client,
+                            chat=chat,
+                            user=user,
+                            text=prompt_text,
+                            thread_id=task.thread_id,
+                            is_pseudo_user=task.user_id in quota.PSEUDO_USER_IDS,
+                        )
+                        history: list[ModelMessage] = list(
+                            await common.memttlcache.get(
+                                state.history_key(task.chat_id, task.user_id), []
+                            )
+                        )
+                        instructions = (
+                            app_config.agent_group_prompt
+                            if is_group_chat and app_config.agent_group_prompt
+                            else app_config.agent_prompt
+                        )
+                        prompt_override = await runner.get_chat_prompt_override(
+                            task.chat_id
+                        )
+                        if prompt_override:
+                            instructions = prompt_override
+                        lang = await _resolve_task_lang(task)
+
+                        ctx_info = await prompt_module.build_ctx_info(
                             message=trigger_msg,
+                            user=user,
+                            user_data=user_data,
+                            history=history,
+                            is_group_chat=is_group_chat,
+                        )
+                        coverage = await common.memttlcache.get(
+                            state.prompt_coverage_key(task.chat_id, task.user_id)
+                        )
+                        user_prompt, _, _ = await prompt_module.get_input_prompt(
+                            client,
+                            trigger_msg,
+                            include_nearby=0,
+                            ctx=ctx_info,
+                            coverage=coverage,
+                        )
+
+                        deps = datatype.ContextDeps(
                             user_id=task.user_id,
                             chat_id=task.chat_id,
-                            user_prompt=user_prompt,
+                            message=trigger_msg,
+                            client=client,
+                            instructions=instructions or "",
+                            powermemory=powermemory,
                             history=history,
-                            deps=deps,
-                            multimodal_model=mm_model,
-                            model=main_model,
-                            lang=lang,
-                            subject=subject,
-                            trace_kind="scheduled_task",
-                            coverage_meta=None,
-                            persist_history=False,
-                            timeout=app_config.agent_schedule_timeout,
-                            raise_on_error=True,
-                        ),
-                    )
-                    if getattr(trigger_msg, "_schedule_unreachable", False):
+                            is_scheduled_run=True,
+                        )
+                        output_footer = (
+                            f"_由 {creator_label} 设定_" if creator_label else None
+                        )
+                        await run_registered(
+                            task.chat_id,
+                            task.user_id,
+                            runner.run_agent(
+                                agi=main_agent,
+                                client=client,
+                                message=trigger_msg,
+                                user_id=task.user_id,
+                                chat_id=task.chat_id,
+                                user_prompt=user_prompt,
+                                history=history,
+                                deps=deps,
+                                multimodal_model=mm_model,
+                                model=main_model,
+                                lang=lang,
+                                subject=subject,
+                                trace_kind="scheduled_task",
+                                coverage_meta=None,
+                                persist_history=False,
+                                timeout=app_config.agent_schedule_timeout,
+                                raise_on_error=True,
+                                output_footer_md=output_footer,
+                            ),
+                        )
+                        if getattr(trigger_msg, "_schedule_unreachable", False):
+                            await database.record_scheduled_task_failure(
+                                task.id,
+                                error="chat_unreachable",
+                                max_failures=1,
+                                next_run_at=None,
+                                force_status=STATUS_PAUSED,
+                            )
+                            logger.info(
+                                f"schedule: task #{task.id} paused because chat "
+                                f"{task.chat_id} is unreachable"
+                            )
+                            return
+                        await database.clear_scheduled_task_error(task.id)
+                        logger.info(
+                            f"schedule: executed task #{task.id} ({task.title!r}) "
+                            f"for user {task.user_id}"
+                        )
+                    except runner.QuotaExhaustedError:
+                        await database.record_scheduled_task_failure(
+                            task.id,
+                            error="quota_exhausted",
+                            max_failures=1,
+                            next_run_at=None,
+                            force_status=STATUS_PAUSED,
+                        )
+                        await _notify_paused(
+                            task.chat_id,
+                            task.title,
+                            "AI 额度已用尽，补充额度后可使用 /schedules 恢复。",
+                            thread_id=task.thread_id,
+                        )
+                    except _PERMANENT_SEND_ERRORS:
                         await database.record_scheduled_task_failure(
                             task.id,
                             error="chat_unreachable",
@@ -582,41 +634,23 @@ async def execute_scheduled_task(
                             f"schedule: task #{task.id} paused because chat "
                             f"{task.chat_id} is unreachable"
                         )
-                        return
-                    await database.clear_scheduled_task_error(task.id)
-                    logger.info(
-                        f"schedule: executed task #{task.id} ({task.title!r}) "
-                        f"for user {task.user_id}"
-                    )
-                except _PERMANENT_SEND_ERRORS:
-                    await database.record_scheduled_task_failure(
-                        task.id,
-                        error="chat_unreachable",
-                        max_failures=1,
-                        next_run_at=None,
-                        force_status=STATUS_PAUSED,
-                    )
-                    logger.info(
-                        f"schedule: task #{task.id} paused because chat "
-                        f"{task.chat_id} is unreachable"
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"schedule: task #{task.id} failed: {e.__class__.__name__}: {e}"
-                    )
-                    updated = await database.record_scheduled_task_failure(
-                        task.id,
-                        error=f"{e.__class__.__name__}: {e}",
-                        max_failures=app_config.agent_schedule_max_failures,
-                        next_run_at=claimed.next_run_at,
-                    )
-                    if updated is not None and updated.status == STATUS_PAUSED:
-                        await _notify_paused(
-                            task.chat_id,
-                            task.title,
-                            f"连续失败 {updated.fail_count} 次（{e.__class__.__name__}）。",
-                            thread_id=task.thread_id,
+                    except Exception as e:
+                        logger.warning(
+                            f"schedule: task #{task.id} failed: {e.__class__.__name__}: {e}"
                         )
+                        updated = await database.record_scheduled_task_failure(
+                            task.id,
+                            error=f"{e.__class__.__name__}: {e}",
+                            max_failures=app_config.agent_schedule_max_failures,
+                            next_run_at=claimed.next_run_at,
+                        )
+                        if updated is not None and updated.status == STATUS_PAUSED:
+                            await _notify_paused(
+                                task.chat_id,
+                                task.title,
+                                f"连续失败 {updated.fail_count} 次（{e.__class__.__name__}）。",
+                                thread_id=task.thread_id,
+                            )
 
 
 async def poll_scheduled_tasks() -> None:

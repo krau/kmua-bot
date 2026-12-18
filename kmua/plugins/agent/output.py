@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime
 
 import pyrogram
+import pyrogram.errors
 from pyrogram.client import Client as PyrogramClient
 
 from kmua.common.memory_store import memttlcache
@@ -50,6 +51,14 @@ async def _note_rich_result(sent: bool) -> None:
         await memttlcache.set(_RICH_DISABLED_KEY, True, ttl=_RICH_FAILURE_TTL)
 
 
+_PERMANENT_SEND_ERRORS = (
+    pyrogram.errors.ChatWriteForbidden,
+    pyrogram.errors.ChannelPrivate,
+    pyrogram.errors.UserIsBlocked,
+    pyrogram.errors.PeerIdInvalid,
+)
+
+
 async def _send_rich_payloads(
     client: PyrogramClient,
     message: pyrogram.types.Message,
@@ -80,6 +89,9 @@ async def _send_rich_payloads(
                 message_thread_id=message.message_thread_id,
                 direct_messages_topic_id=message.direct_messages_topic_id,
             )
+        except _PERMANENT_SEND_ERRORS:
+            setattr(message, "_schedule_unreachable", True)
+            raise
         except Exception as e:
             logger.warning(f"Rich message send failed: {e.__class__.__name__} - {e}")
             await _note_rich_result(False)
@@ -128,11 +140,17 @@ async def _send_plain_reply(
         try:
             last_msg = await message.reply_text(plain, entities=entities)
             last_error = None
+        except _PERMANENT_SEND_ERRORS:
+            setattr(message, "_schedule_unreachable", True)
+            raise
         except Exception as e:
             logger.warning(f"Send failed: {e.__class__.__name__} - {e}")
             try:
                 last_msg = await message.reply_text(plain)
                 last_error = None
+            except _PERMANENT_SEND_ERRORS:
+                setattr(message, "_schedule_unreachable", True)
+                raise
             except Exception as e:
                 logger.error(f"Send failed: {e.__class__.__name__} - {e}")
                 last_error = e
@@ -145,6 +163,9 @@ async def reply_output(
     client: PyrogramClient,
     message: pyrogram.types.Message,
     text: str,
+    *,
+    record_last_reply: bool = True,
+    footer_md: str | None = None,
 ):
     if message.chat is None:
         return
@@ -152,6 +173,8 @@ async def reply_output(
     user = message.sender_chat or message.from_user
     if not text.strip():
         return
+    if footer_md:
+        text = f"{text.rstrip()}\n\n{footer_md}"
     try:
         last_reply_id: int | None = None
         last_reply_msg: pyrogram.types.Message | None = None
@@ -172,7 +195,8 @@ async def reply_output(
             last_reply_msg.id if last_reply_msg else None
         )
         if (
-            last_reply_message_id
+            record_last_reply
+            and last_reply_message_id
             and last_reply_text
             and is_group_chat
             and user
@@ -195,6 +219,10 @@ async def reply_output(
                     ttl=300,
                 )
                 state.mark_bot_replied(_chat_id, ttl=300.0)
+    except _PERMANENT_SEND_ERRORS:
+        if not record_last_reply:
+            raise
+        logger.error("Error replying message: chat is unreachable")
     except Exception as e:
         logger.error(f"Error replying message: {e.__class__.__name__} - {e}")
 
