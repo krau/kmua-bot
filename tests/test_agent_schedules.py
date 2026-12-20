@@ -454,7 +454,7 @@ def test_render_schedules_panel_folds_old_terminal_tasks() -> None:
     now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
     tasks: list[AgentScheduledTask] = [
         AgentScheduledTask(
-            id=1,
+            id=101,
             user_id=1001,
             chat_id=1001,
             mode=agent_schedule.MODE_MESSAGE,
@@ -470,7 +470,7 @@ def test_render_schedules_panel_folds_old_terminal_tasks() -> None:
     for i in range(2, 10):
         tasks.append(
             AgentScheduledTask(
-                id=i,
+                id=100 + i,
                 user_id=1001,
                 chat_id=1001,
                 mode=agent_schedule.MODE_MESSAGE,
@@ -486,11 +486,17 @@ def test_render_schedules_panel_folds_old_terminal_tasks() -> None:
 
     text, markup = scheduler._render_schedules_panel(tasks)
     assert "#1 活跃任务" in text
-    assert "#9 历史任务9" in text
-    assert "#2 历史任务2" not in text
+    assert "#101" not in text
+    assert "#6 历史任务9" in text
+    assert "历史任务2" not in text
     assert "另有 3 条历史已完成/失败任务已折叠" in text
     assert markup is not None
     assert len(markup.inline_keyboard) == 6  # 1 live + 5 terminal
+    # Button labels use local 1-based numbering while callback_data keeps real DB id.
+    assert markup.inline_keyboard[0][0].text == "⏸ 暂停 #1"
+    assert markup.inline_keyboard[0][0].callback_data == "agent_sched:pause:101"
+    assert markup.inline_keyboard[-1][0].text == "🗑 删除 #6"
+    assert markup.inline_keyboard[-1][0].callback_data == "agent_sched:delete:109"
 
 
 async def test_resume_blocks_max_runs_exhausted_and_user_limit(
@@ -691,7 +697,7 @@ async def test_group_per_chat_limit_and_admin_can_delete_others(
     await scheduler.on_schedule_callback(
         None, _FakeCallback(9009, f"agent_sched:delete:{target_id}")  # type: ignore[arg-type]
     )
-    assert answers[-1] == (f"已删除任务 #{target_id}", False)
+    assert answers[-1] == (f"已删除「{all_group_tasks[0].title}」", False)
     assert await agent_schedule.get_scheduled_task(target_id) is None
 
 
