@@ -158,6 +158,8 @@ async def manage_scheduled_tasks(
     - For `mode="agent"`, if the user only wants to be notified when a condition
       is met (e.g. "tell me only if there's a new release"), instruct the future
       run in `prompt` to call `EndTurn` without sending a message when there is nothing to report.
+    - Treat `task_id` as an internal identifier for tool calls; refer to tasks
+      by their title when replying to the user rather than exposing raw IDs.
 
     Args:
         operation: Action to perform: "create", "list", "update", "pause",

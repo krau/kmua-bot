@@ -742,7 +742,7 @@ def _render_schedules_panel(
     )
     lines = [header]
     buttons: list[list[InlineKeyboardButton]] = []
-    for task in visible_tasks:
+    for idx, task in enumerate(visible_tasks, start=1):
         icon = status_icon.get(task.status, "•")
         if task.schedule_type == SCHEDULE_TYPE_CRON:
             sched = f"<code>{html.escape(task.cron_expr or '')}</code>"
@@ -773,7 +773,7 @@ def _render_schedules_panel(
                     f' | 创建者: <a href="tg://user?id={task.user_id}">{display}</a>'
                 )
         lines.append(
-            f"{icon} <b>#{task.id} {html.escape(task.title)}</b> ({mode_badge})\n"
+            f"{icon} <b>#{idx} {html.escape(task.title)}</b> ({mode_badge})\n"
             f"   调度: {sched} | 下次: <code>{next_str}</code> | 已跑: {task.run_count}"
             f"{owner_suffix}"
         )
@@ -781,20 +781,20 @@ def _render_schedules_panel(
         if task.status == STATUS_ACTIVE:
             row.append(
                 InlineKeyboardButton(
-                    f"⏸ 暂停 #{task.id}",
+                    f"⏸ 暂停 #{idx}",
                     callback_data=f"agent_sched:pause:{task.id}",
                 )
             )
         elif task.status == STATUS_PAUSED:
             row.append(
                 InlineKeyboardButton(
-                    f"▶️ 恢复 #{task.id}",
+                    f"▶️ 恢复 #{idx}",
                     callback_data=f"agent_sched:resume:{task.id}",
                 )
             )
         row.append(
             InlineKeyboardButton(
-                f"🗑 删除 #{task.id}",
+                f"🗑 删除 #{idx}",
                 callback_data=f"agent_sched:delete:{task.id}",
             )
         )
@@ -872,7 +872,7 @@ async def on_schedule_callback(
         await database.set_scheduled_task_status(
             task_id, task.user_id, STATUS_PAUSED
         )
-        notice = f"已暂停任务 #{task_id}"
+        notice = f"已暂停「{task.title}」"
     elif action == "resume":
         if task.is_group:
             if (
@@ -909,10 +909,10 @@ async def on_schedule_callback(
         await database.set_scheduled_task_status(
             task_id, task.user_id, STATUS_ACTIVE, next_run_at=next_run
         )
-        notice = f"已恢复任务 #{task_id}"
+        notice = f"已恢复「{task.title}」"
     else:
         await database.delete_scheduled_task(task_id, task.user_id)
-        notice = f"已删除任务 #{task_id}"
+        notice = f"已删除「{task.title}」"
 
     await callback_query.answer(notice, show_alert=False)
     if callback_query.message and msg_chat is not None:
