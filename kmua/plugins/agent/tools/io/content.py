@@ -19,6 +19,7 @@ from .media import (
 )
 from .profile import _read_user
 from .protocols import _require, _split_target
+from .sessions import _read_session
 from .targets import _download_persisted, read_bytes
 
 
@@ -160,6 +161,9 @@ async def _read_content(
 
     if protocol == "user://":
         return await _read_user(ctx, rest)
+
+    if protocol == "session://":
+        return await _read_session(ctx, rest, start_line, max_lines, raw=raw)
 
     if protocol == "chat://":
         if rest.startswith("/media/"):

@@ -15,6 +15,7 @@ from .protocols import (
     _kmua_enabled,
     _memory_enabled,
     _sandbox_enabled,
+    _session_history_enabled,
     _web_fetch_enabled,
     _web_search_enabled,
 )
@@ -57,6 +58,7 @@ async def prepare_read(
             "work://": bool(app_config.agent_workspace_enabled),
             "persist://": True,
             "chat://": _is_group_chat(ctx.deps),
+            "session://": _session_history_enabled(ctx.deps),
             "user://": True,
             "http": _web_fetch_enabled(),
         },
@@ -98,6 +100,7 @@ async def prepare_list(
             "persist://": True,
             "kmua://": _kmua_enabled(),
             "sandbox://": await _sandbox_enabled(ctx),
+            "session://": _session_history_enabled(ctx.deps),
         },
     )
 
@@ -112,6 +115,7 @@ async def prepare_search(
             "work://": bool(app_config.agent_workspace_enabled),
             "web://": _web_search_enabled(),
             "chat://": await _chat_search_enabled(ctx),
+            "session://": _session_history_enabled(ctx.deps),
             "memory://": await _memory_enabled(ctx),
         },
     )

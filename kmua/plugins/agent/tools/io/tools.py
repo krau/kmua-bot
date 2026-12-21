@@ -22,6 +22,7 @@ from .media import (
 )
 from .profile import _delete_user_memory, _write_user_memory
 from .protocols import _require, _split_target
+from .sessions import _list_sessions, _search_sessions
 from .targets import _sandbox_target, _session_key, _write_persisted, read_bytes
 
 
@@ -47,6 +48,7 @@ async def read(
       ancestor first, <id> last)
     - user://current | user://<id|@username>[/avatar]
       ?include=affection,memory,coins,marriage,gifts,stats,account|all
+    - session://<session_id> | session://latest — past conversation transcript with the current user across DMs and groups (private chat only)
     - https://example.com — a web page or binary resource
 
     Text targets support start_line/max_lines paging (1-indexed; max_lines up
@@ -226,12 +228,13 @@ async def edit(
 
 
 async def list(ctx: RunContext[datatype.ContextDeps], path: str = "work://") -> str:
-    """List files and directories.
+    """List files, directories, or past conversation sessions.
 
     Protocols:
     - work://             — agent workspace (default)
     - persist://          — files persisted for this chat
     - kmua://             — kmua's codebase
+    - session://          — past conversation sessions with the current user across all chats (optional ?limit=20&offset=0; private chat only)
     """
     try:
         protocol, rest = _split_target(path)
@@ -241,6 +244,8 @@ async def list(ctx: RunContext[datatype.ContextDeps], path: str = "work://") -> 
     if denied:
         return denied
     try:
+        if protocol == "session://":
+            return await _list_sessions(ctx, rest)
         if protocol == "persist://":
             from kmua.database import persistent_file as pf_db
 
@@ -321,6 +326,7 @@ async def search(
     - work://           — the agent workspace
     - web://            — search on Internet
     - chat://           — messages in the current group
+    - session://        — past conversations with the current user across all chats (private chat only)
     - memory://         — the group's long-term memory (semantic search)
 
     query must be at least 2 characters; max_results 1-50.
@@ -375,6 +381,14 @@ async def search(
             return await _search_web(query, max_results)
         if protocol == "chat://":
             return await bot.search_messages(ctx, query, count=max_results)
+        if protocol == "session://":
+            return await _search_sessions(
+                ctx,
+                query,
+                max_results=max_results,
+                use_regex=use_regex,
+                case_sensitive=case_sensitive,
+            )
         memories = await chat.search_group_memory(ctx, query)
         if not memories:
             return "No memories found."

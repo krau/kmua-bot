@@ -48,6 +48,8 @@ RUN_KINDS: tuple[str, ...] = (
     "compaction",
 )
 
+CONVERSATION_RUN_KINDS: tuple[str, ...] = ("chat", "ask", "followup")
+
 RUN_STATUSES: tuple[str, ...] = ("ok", "error", "timeout", "cancelled", "rejected")
 
 REJECT_REASONS: tuple[str, ...] = ("quota", "whitelist")
@@ -384,7 +386,222 @@ async def session_has_stored_requests(
     return (await session.execute(stmt)).first() is not None
 
 
+@dataclass(slots=True)
+class UserSessionSummary:
+    """Summary of one past conversation session owned by a single user."""
+
+    session_id: str
+    chat_id: int | None
+    first_started_at: datetime
+    last_started_at: datetime
+    turn_count: int
+    first_run_id: int
+    last_run_id: int
+
+
+async def _fetch_events_for_runs(
+    session: AsyncSession,
+    run_ids: Sequence[int],
+    *,
+    kinds: Sequence[str] = ("model_request", "model_response"),
+) -> dict[int, list[AgentRunEvent]]:
+    if not run_ids:
+        return {}
+    stmt = (
+        sqlalchemy.select(AgentRunEvent)
+        .where(
+            AgentRunEvent.run_id.in_(list(run_ids)),
+            AgentRunEvent.kind.in_(list(kinds)),
+        )
+        .order_by(AgentRunEvent.run_id.asc(), AgentRunEvent.seq.asc())
+    )
+    grouped: dict[int, list[AgentRunEvent]] = {rid: [] for rid in run_ids}
+    for ev in (await session.execute(stmt)).scalars().all():
+        grouped.setdefault(ev.run_id, []).append(ev)
+    return grouped
+
+
+@with_session
+async def list_user_sessions(
+    user_id: int,
+    *,
+    limit: int = 20,
+    offset: int = 0,
+    session: AsyncSession | None = None,
+) -> tuple[list[UserSessionSummary], dict[int, AgentRun], dict[int, list[AgentRunEvent]]]:
+    """List conversation sessions belonging strictly to `user_id` across all chats.
+
+    Returns `(summaries, first_runs_by_id, first_run_events_by_id)` so callers can
+    render previews without N+1 queries.
+    """
+    assert session is not None
+    limit = max(1, min(50, int(limit)))
+    offset = max(0, int(offset))
+
+    stmt = (
+        sqlalchemy.select(
+            AgentRun.session_id,
+            sqlalchemy.func.max(AgentRun.chat_id).label("chat_id"),
+            sqlalchemy.func.min(AgentRun.started_at).label("first_started_at"),
+            sqlalchemy.func.max(AgentRun.started_at).label("last_started_at"),
+            sqlalchemy.func.count(AgentRun.id).label("turn_count"),
+            sqlalchemy.func.min(AgentRun.id).label("first_run_id"),
+            sqlalchemy.func.max(AgentRun.id).label("last_run_id"),
+        )
+        .where(
+            AgentRun.user_id == user_id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.session_id.is_not(None),
+            AgentRun.kind.in_(CONVERSATION_RUN_KINDS),
+            AgentRun.status != "rejected",
+        )
+        .group_by(AgentRun.session_id)
+        .order_by(
+            sqlalchemy.func.max(AgentRun.started_at).desc(),
+            sqlalchemy.func.max(AgentRun.id).desc(),
+        )
+        .offset(offset)
+        .limit(limit)
+    )
+    rows = list((await session.execute(stmt)).all())
+    summaries = [
+        UserSessionSummary(
+            session_id=str(row.session_id),
+            chat_id=int(row.chat_id) if row.chat_id is not None else None,
+            first_started_at=row.first_started_at,
+            last_started_at=row.last_started_at,
+            turn_count=int(row.turn_count or 0),
+            first_run_id=int(row.first_run_id),
+            last_run_id=int(row.last_run_id),
+        )
+        for row in rows
+    ]
+    if not summaries:
+        return [], {}, {}
+
+    first_ids = [s.first_run_id for s in summaries]
+    first_runs = {
+        run.id: run
+        for run in (
+            await session.execute(
+                sqlalchemy.select(AgentRun).where(AgentRun.id.in_(first_ids))
+            )
+        )
+        .scalars()
+        .all()
+    }
+    first_events = await _fetch_events_for_runs(
+        session, first_ids, kinds=("model_request",)
+    )
+    return summaries, first_runs, first_events
+
+
+@with_session
+async def get_latest_user_session_id(
+    user_id: int,
+    *,
+    exclude_session_id: str | None = None,
+    session: AsyncSession | None = None,
+) -> str | None:
+    """Return the most recent conversation `session_id` owned by `user_id`."""
+    assert session is not None
+    conds = [
+        AgentRun.user_id == user_id,
+        AgentRun.parent_run_id.is_(None),
+        AgentRun.session_id.is_not(None),
+        AgentRun.kind.in_(CONVERSATION_RUN_KINDS),
+        AgentRun.status != "rejected",
+    ]
+    if exclude_session_id:
+        conds.append(AgentRun.session_id != exclude_session_id)
+    stmt = (
+        sqlalchemy.select(AgentRun.session_id)
+        .where(*conds)
+        .order_by(AgentRun.started_at.desc(), AgentRun.id.desc())
+        .limit(1)
+    )
+    val = (await session.execute(stmt)).scalar_one_or_none()
+    return str(val) if val else None
+
+
+@with_session
+async def list_user_session_runs_with_events(
+    user_id: int,
+    session_id: str,
+    session: AsyncSession | None = None,
+) -> list[tuple[AgentRun, list[AgentRunEvent]]]:
+    """Load all conversation turns and model events for `(user_id, session_id)`."""
+    assert session is not None
+    stmt = (
+        sqlalchemy.select(AgentRun)
+        .where(
+            AgentRun.user_id == user_id,
+            AgentRun.session_id == session_id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.kind.in_(CONVERSATION_RUN_KINDS),
+            AgentRun.status != "rejected",
+        )
+        .order_by(AgentRun.started_at.asc(), AgentRun.id.asc())
+    )
+    runs = list((await session.execute(stmt)).scalars().all())
+    if not runs:
+        return []
+    events_by_run = await _fetch_events_for_runs(session, [r.id for r in runs])
+    return [(r, events_by_run.get(r.id, [])) for r in runs]
+
+
+@with_session
+async def get_user_run_with_events(
+    user_id: int,
+    run_id: int,
+    session: AsyncSession | None = None,
+) -> tuple[AgentRun, list[AgentRunEvent]] | None:
+    """Load one conversation turn owned by `user_id`, or None if missing/unowned."""
+    assert session is not None
+    stmt = sqlalchemy.select(AgentRun).where(
+        AgentRun.id == run_id,
+        AgentRun.user_id == user_id,
+        AgentRun.parent_run_id.is_(None),
+        AgentRun.kind.in_(CONVERSATION_RUN_KINDS),
+        AgentRun.status != "rejected",
+    )
+    run = (await session.execute(stmt)).scalar_one_or_none()
+    if run is None:
+        return None
+    events_by_run = await _fetch_events_for_runs(session, [run.id])
+    return run, events_by_run.get(run.id, [])
+
+
+@with_session
+async def list_recent_user_conversation_runs_with_events(
+    user_id: int,
+    *,
+    limit: int = 300,
+    session: AsyncSession | None = None,
+) -> list[tuple[AgentRun, list[AgentRunEvent]]]:
+    """Load recent conversation turns owned by `user_id` across all chats (newest first)."""
+    assert session is not None
+    limit = max(1, min(500, int(limit)))
+    stmt = (
+        sqlalchemy.select(AgentRun)
+        .where(
+            AgentRun.user_id == user_id,
+            AgentRun.parent_run_id.is_(None),
+            AgentRun.kind.in_(CONVERSATION_RUN_KINDS),
+            AgentRun.status != "rejected",
+        )
+        .order_by(AgentRun.started_at.desc(), AgentRun.id.desc())
+        .limit(limit)
+    )
+    runs = list((await session.execute(stmt)).scalars().all())
+    if not runs:
+        return []
+    events_by_run = await _fetch_events_for_runs(session, [r.id for r in runs])
+    return [(r, events_by_run.get(r.id, [])) for r in runs]
+
+
 __all__ = [
+    "CONVERSATION_RUN_KINDS",
     "EVENT_KINDS",
     "PAYLOAD_CAP_REASONS",
     "REJECT_REASONS",
@@ -392,11 +609,17 @@ __all__ = [
     "RUN_STATUSES",
     "AgentRunDraft",
     "AgentRunEventDraft",
+    "UserSessionSummary",
     "delete_runs_before",
+    "get_latest_user_session_id",
     "get_run",
     "get_run_event",
     "get_runs_page",
+    "get_user_run_with_events",
+    "list_recent_user_conversation_runs_with_events",
     "list_run_events",
+    "list_user_session_runs_with_events",
+    "list_user_sessions",
     "record_rejection",
     "record_trace",
     "session_has_stored_requests",

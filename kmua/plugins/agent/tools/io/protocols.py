@@ -20,6 +20,7 @@ _PROTOCOLS = (
     "sandbox://",
     "persist://",
     "chat://",
+    "session://",
     "user://",
     "memory://",
     "web://",
@@ -42,8 +43,9 @@ def _split_target(path: str) -> tuple[str, str]:
     raise ValueError(
         f"Unsupported target: {path}. Use kmua:// (codebase), work:// "
         f"(workspace), persist:// (persisted files), chat:// (current chat: "
-        f"info, history, media), user:// (user profiles, current user's memory), "
-        f"memory:// (group memory), "
+        f"info, history, media), session:// (private chat only: past conversation "
+        f"sessions with the current user), user:// (user profiles, current user's "
+        f"memory), memory:// (group memory), "
         f"web:// (web search) or http(s):// (web; t.me message links return "
         f"the message content)."
     )
@@ -51,6 +53,15 @@ def _split_target(path: str) -> tuple[str, str]:
 
 def _is_group_chat(deps: datatype.ContextDeps) -> bool:
     return deps.is_group_chat
+
+
+def _session_history_enabled(deps: datatype.ContextDeps) -> bool:
+    """Past conversation sessions with the current user are readable only in DMs."""
+    return (
+        deps.is_private
+        and bool(app_config.agent_trace_enabled)
+        and not deps.is_scheduled_run
+    )
 
 
 async def _chat_search_enabled(ctx: RunContext[datatype.ContextDeps]) -> bool:
@@ -120,6 +131,13 @@ def _require(protocol: str, deps: datatype.ContextDeps) -> str | None:
         return "Error: Web search is disabled."
     if protocol == "chat://" and not _is_group_chat(deps):
         return "Error: chat:// is only available in group chats."
+    if protocol == "session://":
+        if not deps.is_private:
+            return "Error: session:// is only available in private chats."
+        if deps.is_scheduled_run:
+            return "Error: session:// is disabled during scheduled runs."
+        if not app_config.agent_trace_enabled:
+            return "Error: Session history is disabled (agent_trace_enabled is off)."
     if protocol == "memory://" and not deps.powermemory:
         return "Error: Group memory is not available in this chat."
     return None
