@@ -632,32 +632,14 @@ async def build_ctx_info(
     history: list[ModelMessage],
     is_group_chat: bool,
 ) -> datatype.ContextInfo | None:
-    """Build ContextInfo for the current message; None once history is
-    non-empty (ctx_info is only sent at the start of a conversation).
+    """Build ContextInfo for the current turn.
+
+    Full user profile, memory, and affection prompt are included on the first
+    turn (`history` empty). Recent gift / active buff context is always checked
+    so mid-conversation gifts are visible without waiting for `/forget`.
     """
-    if len(history) != 0:
-        return None
     if user.id is None:
         return None
-
-    ctx_info = datatype.ContextInfo(
-        user_data=datatype.UserData(
-            user_id=user.id,
-            full_name=user_data.full_name,
-            username=user_data.username,
-            config={"lang": user_data.user_config.lang}
-            if user_data.user_config
-            else None,
-        ),
-        is_group_chat=is_group_chat,
-    )
-    memory = await memttlcache.get(state.memory_key(user.id))
-    if memory and isinstance(memory, datatype.ChatMemoryy):
-        ctx_info.memory_about_user = memory
-    affection_rank = await affection.get_affection_rank(user_data.id)
-    append_prompt = get_agent_affection_prompt(affection_rank)
-    if append_prompt:
-        ctx_info.append_prompt = append_prompt
 
     from kmua.gift import effects as gift_effects
 
@@ -674,8 +656,35 @@ async def build_ctx_info(
             for b in active_buffs
         )
         gift_parts.append(f"当前生效效果: {buff_str}")
-    if gift_parts:
-        ctx_info.gift_context = "；".join(gift_parts)
+    gift_context = "；".join(gift_parts) if gift_parts else None
+
+    if len(history) != 0:
+        if gift_context is None:
+            return None
+        return datatype.ContextInfo(
+            gift_context=gift_context,
+            is_group_chat=is_group_chat,
+        )
+
+    ctx_info = datatype.ContextInfo(
+        user_data=datatype.UserData(
+            user_id=user.id,
+            full_name=user_data.full_name,
+            username=user_data.username,
+            config={"lang": user_data.user_config.lang}
+            if user_data.user_config
+            else None,
+        ),
+        gift_context=gift_context,
+        is_group_chat=is_group_chat,
+    )
+    memory = await memttlcache.get(state.memory_key(user.id))
+    if memory and isinstance(memory, datatype.ChatMemoryy):
+        ctx_info.memory_about_user = memory
+    affection_rank = await affection.get_affection_rank(user_data.id)
+    append_prompt = get_agent_affection_prompt(affection_rank)
+    if append_prompt:
+        ctx_info.append_prompt = append_prompt
 
     return ctx_info
 

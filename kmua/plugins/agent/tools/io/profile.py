@@ -178,7 +178,7 @@ async def _extended_profile(user_id: int, fields: tuple[str, ...]) -> dict[str, 
                 "temp_bonus": temp_bonus,
                 "score": round(score, 4),
                 "percentile": round(percentile, 4),
-                "rank": round(score, 4),
+                "rank": round(percentile, 4),
             }
     if "memory" in fields:
         memory = await common.memttlcache.get(state.memory_key(user_id))
