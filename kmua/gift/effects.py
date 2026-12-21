@@ -435,13 +435,16 @@ async def _effect_frost_flower_whisper(
     user_id: int, gift_item: Any, gift_def: Gift
 ) -> str:
     del gift_def
+    from kmua.plugins.agent import user_memory as user_memory_service
+
     rarity = int(gift_item.rarity)
-    memory = await common.memttlcache.get(state.memory_key(user_id))
+    memory = await user_memory_service.get_user_memory(user_id)
+    memory_text = memory.to_text(is_group_chat=False) if memory is not None else "无"
     score = await affection.get_affection_score(user_id)
     percentile = await affection.get_affection_percentile(user_id)
     lines = [
         f"❄️ {get_rarity_emoji(rarity)} {get_rarity_display_name(rarity)}·低语霜花",
-        f"当前对你的记忆:\n{memory or '无'}",
+        f"当前对你的印象与记忆:\n{memory_text}",
         f"\n亲密度: {score:.1%} | 活跃用户排名: {percentile:.1%}",
     ]
     if rarity >= GiftRarity.RARE:
@@ -518,8 +521,10 @@ async def _effect_dawn_bell_herb(
 async def _effect_severed_grass_silence(
     user_id: int, gift_item: Any, gift_def: Gift
 ) -> str:
+    from kmua.plugins.agent import user_memory as user_memory_service
+
     rarity = int(gift_item.rarity)
-    await common.memttlcache.delete(state.memory_key(user_id))
+    await user_memory_service.clear_user_memory(user_id)
     parts = ["🌾 已清空对你的印象记忆。"]
     if rarity >= GiftRarity.RARE:
         from kmua.plugins.agent import agent as agent_plugin

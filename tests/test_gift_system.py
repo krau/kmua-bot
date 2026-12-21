@@ -193,17 +193,8 @@ async def test_temporary_affection_stacks_and_never_leaks_into_database(gift_db)
 
 def test_user_memory_affection_change_no_change_is_zero() -> None:
     res = datatype.UserMemoryResult(
-        disposition=None,
-        interests=None,
-        doings=None,
-        works=None,
-        wishes=None,
-        worries=None,
-        skills=None,
-        attitudes_to_model=None,
-        experiences_with_model=None,
-        extra_info=None,
-        affection_option="no_change",
+        profile_changed=False,
+        affection_option=datatype.AffectionOption.NO_CHANGE,
         affection_change_amplitude=None,
     )
     assert res.get_affection_change() == 0
@@ -371,12 +362,15 @@ async def test_all_other_gift_effects_overview_and_herbarium(gift_db, monkeypatc
     b_before, b_after = await affection.update_user_affection(1001, -20)
     assert b_before - b_after == 4  # 20 * 0.20 = 4
 
-    # Frost Flower Whisper (Rare): shows memory, intimacy score, active rank, exact value, buffs.
-    await common.memttlcache.set(agent_state.memory_key(1001), "喜欢猫")
+    # Frost Flower Whisper (Rare): shows human-readable portrait, intimacy score, active rank, exact value, buffs.
+    from kmua.plugins.agent import user_memory as user_memory_service
+
+    await user_memory_service.store_user_memory_fact(1001, "interests", "喜欢猫")
     frost = await database.add_gift_to_user(1001, gift.GiftID.FROST_FLOWER_WHISPER, rarity=3)
     r_frost = await gift_service.send_gift_to_bot(1001, frost.id)
     assert r_frost.detail is not None
-    assert "喜欢猫" in r_frost.detail
+    assert "兴趣习惯: 喜欢猫" in r_frost.detail
+    assert "UserMemoryProfile(" not in r_frost.detail
     assert "亲密度:" in r_frost.detail
     assert "当前好感数值:" in r_frost.detail
 
@@ -407,7 +401,7 @@ async def test_all_other_gift_effects_overview_and_herbarium(gift_db, monkeypatc
     grass = await database.add_gift_to_user(1001, gift.GiftID.SEVERED_GRASS_SILENCE, rarity=5)
     r_grass = await gift_service.send_gift_to_bot(1001, grass.id)
     assert r_grass.detail is not None and "好感加速" in r_grass.detail
-    assert await common.memttlcache.get(agent_state.memory_key(1001)) is None
+    assert await user_memory_service.get_user_memory(1001) is None
     assert cleared_calls == [(1001, 1001, True)]
     assert await common.memttlcache.get("affection_boost:1001") == 1.5
 

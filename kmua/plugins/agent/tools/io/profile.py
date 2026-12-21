@@ -20,7 +20,11 @@ from kmua import affection, common, database
 from kmua.config import app_config
 
 from ... import state
-from ...user_memory import store_user_memory_fact
+from ...user_memory import (
+    delete_user_memory_fact,
+    get_user_memory,
+    store_user_memory_fact,
+)
 from .. import datatype
 from .media import MediaPayload
 
@@ -96,28 +100,44 @@ def _user_target(rest: str, current_id: int) -> tuple[int | str, bool]:
     return _resolve_user_token(parts[0], current_id), avatar
 
 
-def _user_memory_target(rest: str, current_id: int) -> tuple[int | str, str]:
-    """Resolve ``user://<target>/memory[/<field>]`` to a target and field."""
+def _user_memory_target(
+    rest: str, current_id: int, *, allow_match: bool = False
+) -> tuple[int | str, str | None, str | None]:
+    """Resolve ``user://<target>/memory[/<field>][?match=<keyword>]``.
+
+    Returns `(target, canonical_field_or_none, match_or_none)`.
+    """
     parsed = urlsplit(rest)
-    if parsed.query or parsed.fragment:
-        raise ValueError(
-            "user:// memory writes take no query parameters; "
-            "use user://<target>/memory/<field>."
-        )
+    if parsed.fragment:
+        raise ValueError("user:// memory targets take no URL fragment.")
+    match: str | None = None
+    if parsed.query:
+        if not allow_match:
+            raise ValueError(
+                "user:// memory writes take no query parameters; "
+                "use user://<target>/memory/<field>."
+            )
+        query = parse_qs(parsed.query)
+        unknown = set(query) - {"match"}
+        if unknown:
+            raise ValueError(
+                f"Unknown query parameter(s): {', '.join(sorted(unknown))}; supported: match."
+            )
+        vals = query.get("match") or []
+        match = vals[0].strip() if vals else None
+        if not match:
+            raise ValueError("match query parameter must not be empty.")
     parts = [part for part in parsed.path.split("/") if part]
     if len(parts) < 2 or parts[1] != "memory":
-        raise ValueError("Only user://<target>/memory[/<field>] is writable.")
+        raise ValueError("Only user://<target>/memory[/<field>] is supported.")
     if len(parts) > 3:
         raise ValueError(
             "Invalid user:// memory target; use user://<target>/memory[/<field>]."
         )
-    field = parts[2] if len(parts) == 3 else "extra_info"
-    if field not in datatype.ChatMemoryy.model_fields:
-        raise ValueError(
-            f"Unknown memory field {field!r}; supported: "
-            f"{', '.join(datatype.ChatMemoryy.model_fields)}."
-        )
-    return _resolve_user_token(parts[0], current_id), field
+    field: str | None = None
+    if len(parts) == 3:
+        field = datatype.resolve_memory_field(parts[2])
+    return _resolve_user_token(parts[0], current_id), field, match
 
 
 def _user_query(rest: str) -> tuple[str, tuple[str, ...]]:
@@ -148,18 +168,13 @@ def _user_query(rest: str) -> tuple[str, tuple[str, ...]]:
     return parts.path, tuple(field for field in _EXTENDED_FIELDS if field in requested)
 
 
-def _memory_data(memory: datatype.ChatMemoryy) -> dict[str, Any]:
-    """Memory fields that actually contain something."""
-    data: dict[str, Any] = {}
-    for key, value in memory.model_dump(exclude_none=True).items():
-        if isinstance(value, list):
-            value = [item for item in value if item]
-        if value not in ("", [], {}):
-            data[key] = value
-    return data
-
-
-async def _extended_profile(user_id: int, fields: tuple[str, ...]) -> dict[str, Any]:
+async def _extended_profile(
+    user_id: int,
+    fields: tuple[str, ...],
+    *,
+    is_group_chat: bool = False,
+    is_self: bool = True,
+) -> dict[str, Any]:
     """Persistent user state that the basic Telegram profile does not carry."""
     user_data = await database.get_user_by_id(user_id) if fields else None
     data: dict[str, Any] = {}
@@ -181,10 +196,13 @@ async def _extended_profile(user_id: int, fields: tuple[str, ...]) -> dict[str, 
                 "rank": round(percentile, 4),
             }
     if "memory" in fields:
-        memory = await common.memttlcache.get(state.memory_key(user_id))
-        data["memory"] = (
-            _memory_data(memory) if isinstance(memory, datatype.ChatMemoryy) else None
-        )
+        memory = await get_user_memory(user_id)
+        if memory is None:
+            data["memory"] = None
+        else:
+            # Never expose private portrait fields in group chats or for other users.
+            scoped = memory.to_dict(is_group_chat=(is_group_chat or not is_self))
+            data["memory"] = scoped or None
     if "coins" in fields:
         data["coins"] = user_data.user_config.coins if user_data is not None else None
     if "marriage" in fields:
@@ -333,11 +351,9 @@ async def _download_avatar(
     return data
 
 
-async def _write_user_memory(
-    ctx: RunContext[datatype.ContextDeps], rest: str, content: str
-) -> str:
-    """Store one fact in the current user's long-term memory."""
-    target, field = _user_memory_target(rest, ctx.deps.user_id)
+async def _resolve_current_memory_user_id(
+    ctx: RunContext[datatype.ContextDeps], target: int | str
+) -> int:
     if isinstance(target, str):
         chat = await _load_user(ctx, target)
         _ensure_resolved_scope(ctx, chat)
@@ -348,8 +364,32 @@ async def _write_user_memory(
         raise ValueError("user:// memory targets must be users, not chats.")
     if target_id != ctx.deps.user_id:
         raise ValueError("Only the current user's memory can be modified.")
-    await store_user_memory_fact(target_id, field, content)
-    return f"Stored in user memory [{field}]"
+    return target_id
+
+
+async def _write_user_memory(
+    ctx: RunContext[datatype.ContextDeps], rest: str, content: str
+) -> str:
+    """Store one fact in the current user's persistent persona portrait."""
+    target, field, _ = _user_memory_target(rest, ctx.deps.user_id, allow_match=False)
+    target_id = await _resolve_current_memory_user_id(ctx, target)
+    canonical = field or "notes"
+    await store_user_memory_fact(target_id, canonical, content)
+    return f"Stored in user memory [{canonical}]"
+
+
+async def _delete_user_memory(
+    ctx: RunContext[datatype.ContextDeps], rest: str
+) -> str:
+    """Delete part or all of the current user's persistent persona portrait."""
+    target, field, match = _user_memory_target(rest, ctx.deps.user_id, allow_match=True)
+    target_id = await _resolve_current_memory_user_id(ctx, target)
+    if match is not None and field is None:
+        raise ValueError(
+            "Specify a field when using ?match=<keyword>, e.g. user://current/memory/notes?match=..."
+        )
+    _, summary = await delete_user_memory_fact(target_id, field, match=match)
+    return summary
 
 
 async def _read_user(
@@ -368,7 +408,14 @@ async def _read_user(
     if not want_avatar:
         data = _profile_data(chat)
         if include:
-            data.update(await _extended_profile(chat.id, include))
+            data.update(
+                await _extended_profile(
+                    chat.id,
+                    include,
+                    is_group_chat=ctx.deps.is_group_chat,
+                    is_self=(chat.id == ctx.deps.user_id),
+                )
+            )
         return json.dumps(data, ensure_ascii=False, indent=2)
 
     photo = _profile_photo(chat)
@@ -382,4 +429,4 @@ async def _read_user(
     )
 
 
-__all__ = ["_read_user", "_write_user_memory"]
+__all__ = ["_delete_user_memory", "_read_user", "_write_user_memory"]

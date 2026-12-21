@@ -678,8 +678,12 @@ async def build_ctx_info(
         gift_context=gift_context,
         is_group_chat=is_group_chat,
     )
-    memory = await memttlcache.get(state.memory_key(user.id))
-    if memory and isinstance(memory, datatype.ChatMemoryy):
+    from kmua.plugins.agent import user_memory as user_memory_service
+
+    memory = await user_memory_service.get_user_memory(
+        user.id, for_prompt=True, touch=True
+    )
+    if memory is not None:
         ctx_info.memory_about_user = memory
     affection_rank = await affection.get_affection_rank(user_data.id)
     append_prompt = get_agent_affection_prompt(affection_rank)

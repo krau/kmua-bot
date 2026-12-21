@@ -129,6 +129,7 @@ async def prepare_delete(
             "persist://": True,
             "sandbox://": await _sandbox_enabled(ctx),
             "chat://": True,
+            "user://": True,
         },
     )
 

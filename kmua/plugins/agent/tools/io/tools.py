@@ -20,7 +20,7 @@ from .media import (
     _tme_message_parts,
     _transcribe_media_tool_return,
 )
-from .profile import _write_user_memory
+from .profile import _delete_user_memory, _write_user_memory
 from .protocols import _require, _split_target
 from .targets import _sandbox_target, _session_key, _write_persisted, read_bytes
 
@@ -124,10 +124,9 @@ async def write(
     - memory://               — store content as a fact about this group in its
         long-term memory
     - user://current/memory[/<field>] — store one concise fact (max 500
-        characters) about the current user in their long-term memory; field
-        defaults to extra_info (choices: disposition, interests, doings, works,
-        wishes, worries, skills, attitudes_to_you, experiences_with_you,
-        extra_info).
+        characters) into the current user's persistent persona portrait; field
+        defaults to notes (choices: identity, personality, interests,
+        current_focus, relationship, notes).
 
     content can be plain text or a reference to another target whose content
     is used as the payload — e.g. work://notes/hello.html (workspace file) or
@@ -449,13 +448,14 @@ async def delete(
     ctx: RunContext[datatype.ContextDeps],
     path: str,
 ) -> str:
-    """Delete a file or a message in the current chat.
+    """Delete a file, a chat message, or part/all of the current user's memory.
 
     Protocols:
     - work://notes/hello.html — delete a file from this chat's workspace
     - persist://report.txt    — remove a file from the persisted set (chat message stays)
     - sandbox://tmp.txt       — delete a file from the sandbox
     - chat://message/<id>     — delete a message in this chat (groups: own messages only; private chats: own or the other user's messages)
+    - user://current/memory[/<field>][?match=<keyword>] — remove/clear facts from the current user's personal portrait memory
     """
     try:
         protocol, rest = _split_target(path)
@@ -468,6 +468,8 @@ async def delete(
     try:
         if protocol == "chat://":
             return await _delete_chat_message(ctx, path, rest)
+        if protocol == "user://":
+            return await _delete_user_memory(ctx, rest)
         if protocol == "persist://":
             from kmua.database import persistent_file as pf_db
 
@@ -481,7 +483,10 @@ async def delete(
             target.unlink(missing_ok=True)
             return f"Deleted {path}."
         if protocol != "work://":
-            return f"Error: {path} is not deletable; only work://, sandbox://, persist:// and chat://message/<id> targets can be deleted."
+            return (
+                f"Error: {path} is not deletable; only work://, sandbox://, "
+                "persist://, chat://message/<id> and user://current/memory targets can be deleted."
+            )
         await workspace.delete_file(_session_key(ctx), rest)
     except Exception as e:
         logger.error(f"delete error for {path}: {e}")
