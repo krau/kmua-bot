@@ -783,7 +783,7 @@ async def build_group_prompt(
             if memory_text:
                 current_lines.append(f"<user_profile>\n{memory_text}\n</user_profile>")
         if ctx.gift_context:
-            current_lines.append(f"最近礼物与效果: {ctx.gift_context}")
+            current_lines.append(f"<gift_context>\n{ctx.gift_context}\n</gift_context>")
         if ctx.append_prompt:
             current_lines.append(f"附加提示: {ctx.append_prompt}")
     current_text = message_plain_text(message)

@@ -26,16 +26,17 @@ MEMORY_ALL_FIELDS = (
     "notes",
 )
 _SCALAR_MAX_CHARS: dict[str, int] = {
-    "identity": 220,
-    "personality": 220,
-    "relationship": 260,
+    "identity": 320,
+    "personality": 320,
+    "relationship": 400,
 }
 _LIST_MAX_ITEMS: dict[str, int] = {
     "interests": 6,
     "current_focus": 4,
     "notes": 6,
 }
-_LIST_ITEM_MAX_CHARS = 80
+_LIST_ITEM_MAX_CHARS = 180
+_BOUNDARY_CHARS = ("。", "！", "？", "；", ";", "，", ",", "、", " ", "\n")
 
 # Maps pre-refactor 10-field ChatMemoryy names to the 6-field UserMemoryProfile.
 LEGACY_MEMORY_FIELD_MAP: dict[str, str] = {
@@ -64,6 +65,25 @@ def resolve_memory_field(field_name: str) -> str:
     )
 
 
+def _smart_truncate(text: str, max_chars: int) -> str:
+    """Truncate cleanly at a sentence/clause boundary instead of slicing mid-word."""
+    if len(text) <= max_chars:
+        return text
+    min_cut = int(max_chars * 0.6)
+    window = text[:max_chars]
+    best = -1
+    for sep in _BOUNDARY_CHARS:
+        pos = window.rfind(sep)
+        if pos >= min_cut and pos > best:
+            best = pos
+    if best >= min_cut:
+        cut = window[: best + (0 if window[best] in (" ", "\n", "，", ",", "、", "；", ";") else 1)].rstrip()
+        if cut and cut[-1] not in ("。", "！", "？"):
+            return cut + "…"
+        return cut or (text[: max_chars - 1].rstrip() + "…")
+    return text[: max_chars - 1].rstrip() + "…"
+
+
 def _clean_scalar(value: Any, max_chars: int) -> str | None:
     if value is None:
         return None
@@ -74,7 +94,7 @@ def _clean_scalar(value: Any, max_chars: int) -> str | None:
         text = str(value).strip()
     if not text:
         return None
-    return text[:max_chars].strip() or None
+    return _smart_truncate(text, max_chars).strip() or None
 
 
 def _clean_list(value: Any, max_items: int) -> list[str]:
@@ -87,7 +107,7 @@ def _clean_list(value: Any, max_items: int) -> list[str]:
         text = str(item).strip() if item is not None else ""
         if not text:
             continue
-        text = text[:_LIST_ITEM_MAX_CHARS].strip()
+        text = _smart_truncate(text, _LIST_ITEM_MAX_CHARS).strip()
         key = text.casefold()
         if text and key not in seen:
             seen.add(key)
@@ -212,15 +232,26 @@ class UserMemoryProfile(BaseModel):
     def from_legacy_dict(cls, data: dict[str, Any]) -> "UserMemoryProfile":
         """Losslessly convert a legacy 10-field ChatMemoryy payload."""
 
-        def _items(key: str) -> list[str]:
+        def _items(key: str, *, split_clauses: bool = False) -> list[str]:
             val = data.get(key)
             if val is None:
                 return []
-            if isinstance(val, str):
-                return [val.strip()] if val.strip() else []
-            if isinstance(val, list):
-                return [str(x).strip() for x in val if x and str(x).strip()]
-            return []
+            raw = [val] if isinstance(val, str) else list(val) if isinstance(val, list) else []
+            out: list[str] = []
+            for entry in raw:
+                if not entry:
+                    continue
+                s = str(entry).strip()
+                if not s:
+                    continue
+                if split_clauses:
+                    for part in s.replace("；", ";").split(";"):
+                        p = part.strip()
+                        if p:
+                            out.append(p)
+                else:
+                    out.append(s)
+            return out
 
         identity = _clean_scalar(
             _items("identity") or _items("works"), _SCALAR_MAX_CHARS["identity"]
@@ -235,17 +266,19 @@ class UserMemoryProfile(BaseModel):
             _SCALAR_MAX_CHARS["relationship"],
         )
         interests = _clean_list(
-            _items("interests") + _items("skills"), _LIST_MAX_ITEMS["interests"]
+            _items("interests", split_clauses=True) + _items("skills", split_clauses=True),
+            _LIST_MAX_ITEMS["interests"],
         )
         current_focus = _clean_list(
-            _items("current_focus")
-            + _items("doings")
-            + _items("wishes")
-            + _items("worries"),
+            _items("current_focus", split_clauses=True)
+            + _items("doings", split_clauses=True)
+            + _items("wishes", split_clauses=True)
+            + _items("worries", split_clauses=True),
             _LIST_MAX_ITEMS["current_focus"],
         )
         notes = _clean_list(
-            _items("notes") + _items("extra_info"), _LIST_MAX_ITEMS["notes"]
+            _items("notes", split_clauses=True) + _items("extra_info", split_clauses=True),
+            _LIST_MAX_ITEMS["notes"],
         )
         return cls(
             identity=identity,
@@ -470,7 +503,7 @@ class ContextInfo:
             if memory_text:
                 parts.append(f"<user_profile>\n{memory_text}\n</user_profile>")
         if self.gift_context:
-            parts.append(f"最近礼物与效果: {self.gift_context}")
+            parts.append(f"<gift_context>\n{self.gift_context}\n</gift_context>")
         if self.append_prompt:
             parts.append(f"附加提示: {self.append_prompt}")
         return "\n".join(parts)

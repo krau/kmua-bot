@@ -349,16 +349,23 @@ def test_list_item_char_cap_fifo_and_default_trigger_thresholds() -> None:
     assert memory_plugin._USER_MEMORY_IDLE_SECONDS == 1800
     assert memory_plugin._USER_MEMORY_COOLDOWN_SECONDS == 3600
 
-    long_item = "x" * 200
+    long_item = "这是一个很长的条目，" * 25
     profile = datatype.UserMemoryProfile(
         interests=[f"tag-{i}" for i in range(10)] + [long_item],
         current_focus=[f"focus-{i}" for i in range(6)],
     )
     assert len(profile.interests) == 6
-    assert len(profile.interests[-1]) == 80
+    assert len(profile.interests[-1]) <= 180
+    assert profile.interests[-1].endswith("…")
     assert profile.interests[0] == "tag-5"  # oldest items evicted FIFO
     assert len(profile.current_focus) == 4
     assert profile.current_focus[0] == "focus-2"
+
+    # Legacy semicolon-joined blobs split into clean clauses instead of brutal mid-word slicing.
+    migrated = datatype.UserMemoryProfile.from_legacy_dict(
+        {"interests": ["Minecraft 模组；算法建模；加密货币"]}
+    )
+    assert migrated.interests == ["Minecraft 模组", "算法建模", "加密货币"]
 
 
 async def test_focus_soft_expiry_touch_renewal_and_dormant_eviction(memory_db) -> None:

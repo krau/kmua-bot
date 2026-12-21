@@ -32,7 +32,8 @@ _SEARCH_SCAN_LIMIT = 300
 _TURN_TEXT_MAX_CHARS = 1200
 
 _USER_PROFILE_TAG_RE = re.compile(
-    r"<user_profile>.*?</user_profile>\s*", re.DOTALL
+    r"<(?:user_profile|gift_context)>.*?</(?:user_profile|gift_context)>\s*",
+    re.DOTALL,
 )
 
 # Both current 6-field portrait labels and legacy 10-field ChatMemoryy labels
@@ -190,6 +191,7 @@ def _clean_user_prompt(raw: str, *, is_group: bool) -> str:
     if (
         "[当前消息|" in text
         or "<user_profile>" in text
+        or "<gift_context>" in text
         or any(
             line.strip().startswith(_CONTEXT_AND_MEMORY_PREFIXES)
             for line in text.splitlines()[:4]

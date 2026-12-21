@@ -487,7 +487,7 @@ async def test_mid_conversation_gift_context_injected_for_agent(gift_db) -> None
     assert ctx is not None
     assert ctx.user_data is None  # doesn't repeat profile on follow-up turns
     assert ctx.gift_context is not None and "小风铃" in ctx.gift_context
-    assert "最近礼物与效果:" in ctx.to_text()
+    assert "<gift_context>" in ctx.to_text() and "</gift_context>" in ctx.to_text()
 
 
 def test_alembic_gift_migration_backfill_and_downgrade() -> None:

@@ -330,7 +330,10 @@ async def get_input_prompt(
             raw_text = message_plain_text(msg)
             entities = None
         formatted_text = entities_to_markdown(raw_text, entities)
-        text_part = f"{ctx_text or ''}\n{formatted_text}".strip()
+        if ctx_text and formatted_text:
+            text_part = f"{ctx_text}\n\n{formatted_text}".strip()
+        else:
+            text_part = (ctx_text or formatted_text or "").strip()
         if text_part:
             contents.append(text_part)
 
