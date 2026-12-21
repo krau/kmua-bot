@@ -156,7 +156,7 @@ async def _download_media_with_timeout(
 
 def get_agent_affection_prompt(rank: float) -> str | None:
     prompts = app_config.agent_affection_prompts
-    sorted_ranks = sorted(prompts.keys(), reverse=True)
+    sorted_ranks = sorted(prompts.keys(), key=lambda k: float(k), reverse=True)
     for r in sorted_ranks:
         if rank >= float(r):
             return prompts[r]
@@ -658,6 +658,25 @@ async def build_ctx_info(
     append_prompt = get_agent_affection_prompt(affection_rank)
     if append_prompt:
         ctx_info.append_prompt = append_prompt
+
+    from kmua.gift import effects as gift_effects
+
+    gift_parts: list[str] = []
+    recent_gift = await gift_effects.get_recent_gift(user.id)
+    if recent_gift is not None:
+        gift_parts.append(
+            f"用户刚刚送了你一件「{recent_gift.rarity_name}·{recent_gift.emoji}{recent_gift.display_name}」"
+        )
+    active_buffs = await gift_effects.get_active_buffs(user.id)
+    if active_buffs:
+        buff_str = "、".join(
+            f"{b.name}({b.summary}, 剩余{max(1, b.remaining_seconds // 60)}分钟)"
+            for b in active_buffs
+        )
+        gift_parts.append(f"当前生效效果: {buff_str}")
+    if gift_parts:
+        ctx_info.gift_context = "；".join(gift_parts)
+
     return ctx_info
 
 

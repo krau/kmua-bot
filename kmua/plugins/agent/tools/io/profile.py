@@ -31,6 +31,7 @@ _EXTENDED_FIELDS = (
     "memory",
     "coins",
     "marriage",
+    "gifts",
     "stats",
     "account",
 )
@@ -166,9 +167,19 @@ async def _extended_profile(user_id: int, fields: tuple[str, ...]) -> dict[str, 
         if user_data is None:
             data["affection"] = None
         else:
-            value = await affection.get_user_affection(user_id)
-            rank = await database.get_affection_percentile(value)
-            data["affection"] = {"value": value, "rank": round(rank, 4)}
+            base_val = await affection.get_base_affection(user_id)
+            temp_bonus = await affection.get_temporary_affection_bonus(user_id)
+            effective = await affection.get_user_affection(user_id)
+            score = affection.affection_to_score(effective)
+            percentile = await database.get_affection_percentile(effective)
+            data["affection"] = {
+                "value": effective,
+                "base": base_val,
+                "temp_bonus": temp_bonus,
+                "score": round(score, 4),
+                "percentile": round(percentile, 4),
+                "rank": round(score, 4),
+            }
     if "memory" in fields:
         memory = await common.memttlcache.get(state.memory_key(user_id))
         data["memory"] = (
@@ -191,6 +202,47 @@ async def _extended_profile(user_id: int, fields: tuple[str, ...]) -> dict[str, 
                 "partner_name": partner_name,
                 "waifu_mention": user_data.waifu_mention,
             }
+    if "gifts" in fields:
+        from kmua.gift import effects as gift_effects
+        from kmua.gift import service as gift_service
+
+        herbarium = await gift_service.get_herbarium(user_id)
+        active_buffs = await gift_effects.get_active_buffs(user_id)
+        recent = await gift_effects.get_recent_gift(user_id)
+        data["gifts"] = {
+            "unlocked_species": sum(1 for e in herbarium if e.unlocked),
+            "total_species": len(herbarium),
+            "in_bag_total": sum(e.in_bag for e in herbarium),
+            "sent_total": sum(e.sent_count for e in herbarium),
+            "recent_gift": (
+                {
+                    "gift_id": recent.gift_id,
+                    "display_name": recent.display_name,
+                    "rarity_name": recent.rarity_name,
+                }
+                if recent is not None
+                else None
+            ),
+            "active_buffs": [
+                {
+                    "name": b.name,
+                    "summary": b.summary,
+                    "remaining_minutes": max(1, b.remaining_seconds // 60),
+                }
+                for b in active_buffs
+            ],
+            "collection": [
+                {
+                    "gift_id": str(e.gift_id),
+                    "name": e.display_name,
+                    "in_bag": e.in_bag,
+                    "sent": e.sent_count,
+                    "max_rarity": e.max_rarity_name or None,
+                }
+                for e in herbarium
+                if e.unlocked
+            ],
+        }
     if "stats" in fields:
         if user_data is None:
             data["stats"] = None

@@ -296,6 +296,7 @@ def _session_key(ctx: RunContext[datatype.ContextDeps]) -> str:
 
 _KMUA_EXTENSIONS = {
     "blockUser",
+    "giveGift",
 }
 
 
@@ -323,6 +324,28 @@ async def _call_kmua_extension(
             duration,
             ctx.deps.user_id,
             str(params.get("reason") or ""),
+        )
+    if method == "giveGift":
+        from kmua import gift
+        from kmua.gift import service as gift_service
+
+        raw_gid = params.get("gift_id")
+        chosen_gid = None
+        if raw_gid:
+            try:
+                chosen_gid = gift.GiftID(str(raw_gid))
+            except ValueError:
+                chosen_gid = None
+        try:
+            row = await gift_service.grant_bot_return_gift(
+                ctx.deps.user_id, gift_id=chosen_gid
+            )
+        except ValueError as e:
+            return f"Cannot give gift right now: {e}"
+        label = gift_service.format_gift_label(row.gift_id, row.rarity)
+        return (
+            f"Gave the user {label} (saved into their gift bag; "
+            "they can check it via /gift in DM). Mention it naturally in your reply."
         )
     return f"Error: Unknown method: {method}"
 
@@ -596,6 +619,7 @@ async def tg(
 
     kmua extensions:
     - blockUser: duration_minutes (1-10080), reason (optional).
+    - giveGift: optionally send a small spontaneous return gift to the current user's bag when on warm terms (e.g. thanking them for a gift or a heartwarming chat; server enforces affection >= 20 and a 7-day cooldown). Optional param: gift_id (firefly_wind_chime / lucky_clover / amaranth_heart_lamp / mirror_butterfly).
 
     Note: your text output is automatically sent as a reply to the current user --
           you do not need `sendMessage` for normal replies. Use this tool only when you need some extra message sending beyond the default reply (e.g. reply to others, second message).
