@@ -1176,3 +1176,41 @@ class GroupMemory(Base):
             f"<GroupMemory(id={self.id}, chat_id={self.chat_id}, "
             f"type={self.memory_type!r})>"
         )
+
+
+class UserMemory(Base):
+    """Persistent structured user persona portrait injected at conversation start."""
+
+    __tablename__ = "user_memories"
+
+    user_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("user_data.id", ondelete="CASCADE"),
+        primary_key=True,
+        autoincrement=False,
+    )
+    profile: Mapped[dict] = mapped_column(
+        JSON,
+        nullable=False,
+        default=dict,
+    )
+    turn_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=sa.text("0"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    def __repr__(self) -> str:
+        return f"<UserMemory(user_id={self.user_id}, turns={self.turn_count})>"

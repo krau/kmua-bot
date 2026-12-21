@@ -538,6 +538,9 @@ class _AppConfig(pydantic.BaseModel):
     # Days a recorded run is kept; the daily cleanup job deletes older ones.
     # 0 or less keeps everything.
     agent_trace_retention_days: int = 30
+    # Days an inactive user personal portrait is kept before the daily cleanup
+    # job evicts it. Active users renew automatically on read; 0 or less keeps forever.
+    agent_user_memory_retention_days: int = 180
     # Hard cap on one stored string (a message text, a tool result, the final
     # output). Longer values are cut and the event is marked as truncated.
     agent_trace_max_field_chars: int = 64_000

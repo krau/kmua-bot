@@ -24,9 +24,10 @@ async def cleanup():
         # common.cleanup_avatar_cache()
         if app_config.agent:
             await _cleanup_agent_workspaces()
-        # Outside the agent switch: recorded runs must still expire after the agent
-        # is turned off, or the last transcripts stay forever.
+        # Outside the agent switch: recorded runs and dormant portraits still
+        # expire according to retention config even if the agent is turned off.
         await _cleanup_agent_traces()
+        await _cleanup_user_memories()
     finally:
         logger.info("clean data done")
         await common.memstore.delete(enums.GLockKey.CLEANING)
@@ -77,6 +78,20 @@ async def _cleanup_agent_traces() -> None:
             logger.info(f"cleaned agent run traces: {removed} run(s)")
     except Exception as e:
         logger.warning(f"agent trace cleanup failed: {e.__class__.__name__} - {e}")
+
+
+async def _cleanup_user_memories() -> None:
+    """Evict dormant user persona portraits untouched beyond retention_days."""
+    retention = app_config.agent_user_memory_retention_days
+    if retention <= 0:
+        return
+    try:
+        cutoff = datetime.now(UTC) - timedelta(days=retention)
+        removed = await database.delete_user_memories_before(cutoff)
+        if removed:
+            logger.info(f"cleaned dormant user memories: {removed} portrait(s)")
+    except Exception as e:
+        logger.warning(f"user memory cleanup failed: {e.__class__.__name__} - {e}")
 
 
 async def change_bot_avatar():
