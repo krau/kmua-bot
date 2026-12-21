@@ -132,12 +132,10 @@ async def throw_bottle(client: Client, message: types.Message):
         cost = app_config.cost_throw_bottle_base * (
             count**app_config.cost_throw_bottle_pow
         )
-        if cost > 0:
-            clover_remaining = await gift_effects.consume_lucky_clover_charge(sender.id)
-            if clover_remaining is not None:
-                cost = 0
+        use_clover = cost > 0 and await gift_effects.has_lucky_clover_charge(sender.id)
+        effective_cost = 0 if use_clover else cost
         coins = db_user.user_config.coins
-        if cost > 0 and coins < app_config.cost_throw_bottle_base:
+        if effective_cost > 0 and coins < app_config.cost_throw_bottle_base:
             await message.reply_text(
                 i18n.t("bot.msg.bottle.not_enough_coins", locale=lang)
             )
@@ -147,8 +145,10 @@ async def throw_bottle(client: Client, message: types.Message):
             text=text,
             file_id=file_id,
             media_type=media_type,
-            cost=cost,
+            cost=effective_cost,
         )
+        if use_clover:
+            clover_remaining = await gift_effects.consume_lucky_clover_charge(sender.id)
     except Exception as e:
         await message.reply_text(i18n.t("bot.msg.bottle.throw_failed", locale=lang))
         logger.exception(f"Failed to add bottle: {e}")
@@ -212,15 +212,13 @@ async def pick_bottle(client: Client, message: types.Message):
         if bottle is None:
             await message.reply_text(i18n.t("bot.msg.bottle.no_bottles", locale=lang))
             return
-        if cost > 0:
-            clover_remaining = await gift_effects.consume_lucky_clover_charge(user.id)
-            if clover_remaining is not None:
-                cost = 0
         await common.memttlcache.set(
             f"user:{user.id}:pick_bottle_count", count + 1, ttl=60
         )
         if cost > 0:
-            await database.cost_user_coins(user.id, cost)
+            clover_remaining = await gift_effects.consume_lucky_clover_charge(user.id)
+            if clover_remaining is None:
+                await database.cost_user_coins(user.id, cost)
     except Exception as e:
         await message.reply_text(i18n.t("bot.msg.bottle.pick_failed", locale=lang))
         logger.exception(f"Failed to pick bottle: {e}")

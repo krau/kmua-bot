@@ -4,13 +4,29 @@ from __future__ import annotations
 
 import html
 
-from pyrogram import enums, filters, types
+from pyrogram import enums, errors, filters, types
 from pyrogram.client import Client
 
 from kmua import database, gift
 from kmua.gift import service as gift_service
 
 _BAG_PAGE_SIZE = 5
+
+
+async def _safe_edit(
+    callback_query: types.CallbackQuery,
+    text: str,
+    reply_markup: types.InlineKeyboardMarkup | None = None,
+) -> None:
+    """Edit callback message, ignoring MessageNotModified on repeated taps."""
+    try:
+        await callback_query.edit_message_text(
+            text,
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=reply_markup,
+        )
+    except errors.MessageNotModified:
+        pass
 
 
 def _nav_row(user_id: int, active: str) -> list[types.InlineKeyboardButton]:
@@ -320,6 +336,8 @@ async def _render_transfer_panel(
 ) -> tuple[str, types.InlineKeyboardMarkup]:
     offset = max(0, offset)
     total = await database.count_user_gifts(from_user_id, sent=False)
+    if total > 0 and offset >= total:
+        offset = max(0, ((total - 1) // _BAG_PAGE_SIZE) * _BAG_PAGE_SIZE)
     items = await database.get_user_gifts(
         from_user_id, sent=False, offset=offset, limit=_BAG_PAGE_SIZE
     )
@@ -418,7 +436,7 @@ async def gift_command(client: Client, message: types.Message) -> None:
         return
     target_db = await database.get_user_by_id(target.id)
     if target_db is None:
-        await database.add_user(target)
+        await database.upsert_user(target)
     to_name = target.first_name or str(target.id)
     text, markup = await _render_transfer_panel(user.id, target.id, to_name, offset=0)
     await message.reply_text(
@@ -449,16 +467,12 @@ async def handle_greenhouse_callback(
         match action:
             case "shop":
                 text, markup = await _render_shop(owner_id)
-                await callback_query.edit_message_text(
-                    text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
+                await _safe_edit(callback_query, text, markup)
                 await callback_query.answer()
             case "view":
                 gid = gift.GiftID(parts[3])
                 text, markup = await _render_shop_detail(owner_id, gid)
-                await callback_query.edit_message_text(
-                    text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
+                await _safe_edit(callback_query, text, markup)
                 await callback_query.answer()
             case "buy":
                 gid = gift.GiftID(parts[3])
@@ -470,15 +484,11 @@ async def handle_greenhouse_callback(
                     show_alert=True,
                 )
                 text, markup = await _render_shop_detail(owner_id, gid)
-                await callback_query.edit_message_text(
-                    text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
+                await _safe_edit(callback_query, text, markup)
             case "bag":
                 offset = int(parts[3]) if len(parts) > 3 else 0
                 text, markup = await _render_bag(owner_id, offset=offset)
-                await callback_query.edit_message_text(
-                    text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
+                await _safe_edit(callback_query, text, markup)
                 await callback_query.answer()
             case "send":
                 gift_db_id = int(parts[3])
@@ -491,14 +501,10 @@ async def handle_greenhouse_callback(
                 if res.detail and callback_query.message:
                     await callback_query.message.reply_text(res.detail)
                 text, markup = await _render_bag(owner_id, offset=offset)
-                await callback_query.edit_message_text(
-                    text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
+                await _safe_edit(callback_query, text, markup)
             case "craft":
                 text, markup = await _render_craft(owner_id)
-                await callback_query.edit_message_text(
-                    text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
+                await _safe_edit(callback_query, text, markup)
                 await callback_query.answer()
             case "up":
                 gid = gift.GiftID(parts[3])
@@ -507,9 +513,7 @@ async def handle_greenhouse_callback(
                 label = gift_service.format_gift_label(minted.gift_id, minted.rarity)
                 await callback_query.answer(f"升阶成功！获得 {label}", show_alert=True)
                 text, markup = await _render_craft(owner_id)
-                await callback_query.edit_message_text(
-                    text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
+                await _safe_edit(callback_query, text, markup)
             case "hyb":
                 recipe_id = parts[3]
                 minted = await gift_service.craft_hybrid(owner_id, recipe_id)
@@ -518,20 +522,14 @@ async def handle_greenhouse_callback(
                     f"合成成功！获得 {label}", show_alert=True
                 )
                 text, markup = await _render_craft(owner_id)
-                await callback_query.edit_message_text(
-                    text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
+                await _safe_edit(callback_query, text, markup)
             case "book":
                 text, markup = await _render_herbarium(owner_id)
-                await callback_query.edit_message_text(
-                    text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
+                await _safe_edit(callback_query, text, markup)
                 await callback_query.answer()
             case "buffs":
                 text, markup = await _render_buffs(owner_id)
-                await callback_query.edit_message_text(
-                    text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
+                await _safe_edit(callback_query, text, markup)
                 await callback_query.answer()
             case "xpage":
                 to_user_id = int(parts[3])
@@ -541,9 +539,7 @@ async def handle_greenhouse_callback(
                 text, markup = await _render_transfer_panel(
                     owner_id, to_user_id, to_name, offset=offset
                 )
-                await callback_query.edit_message_text(
-                    text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-                )
+                await _safe_edit(callback_query, text, markup)
                 await callback_query.answer()
             case "xfer":
                 gift_db_id = int(parts[3])
@@ -569,11 +565,11 @@ async def handle_greenhouse_callback(
                 else:
                     bonus_line = ""
                 await callback_query.answer("送出成功！", show_alert=False)
-                await callback_query.edit_message_text(
+                await _safe_edit(
+                    callback_query,
                     f"🎁 <a href='tg://user?id={owner_id}'>{sender_name}</a> 送了 "
                     f"<a href='tg://user?id={to_user_id}'>{target_name}</a> 一件 "
                     f"<b>{label}</b>！{bonus_line}",
-                    parse_mode=enums.ParseMode.HTML,
                 )
                 # Best-effort DM notice to recipient
                 try:
@@ -631,9 +627,7 @@ async def handle_legacy_buygift_callback(
         await callback_query.answer("这不是你的购买请求哦", show_alert=True)
         return
     text, markup = await _render_shop(owner_id)
-    await callback_query.edit_message_text(
-        text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-    )
+    await _safe_edit(callback_query, text, markup)
     await callback_query.answer("礼物商店已更新！")
 
 
@@ -650,7 +644,5 @@ async def handle_legacy_sendgift_page_callback(
     except ValueError:
         offset = 0
     text, markup = await _render_bag(callback_query.from_user.id, offset=offset)
-    await callback_query.edit_message_text(
-        text, parse_mode=enums.ParseMode.HTML, reply_markup=markup
-    )
+    await _safe_edit(callback_query, text, markup)
     await callback_query.answer()
