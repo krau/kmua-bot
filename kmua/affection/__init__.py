@@ -1,4 +1,5 @@
 import math
+import time
 
 from kmua import common, database
 from kmua.logger import logger
@@ -7,6 +8,7 @@ AFFECTION_LIMIT = 2000
 DAMPING_SCALE = 300.0
 MIN_DAMPING = 0.15
 SCORE_SCALE = 150.0
+_TEMP_BONUS_STORAGE_TTL = 86400
 
 
 def affection_to_score(affection: int) -> float:
@@ -52,7 +54,7 @@ def calculate_affection_update(
         effective *= boost
 
     delta = round(effective)
-    if delta == 0 and stability > 0.1:
+    if delta == 0 and stability >= 0.1:
         delta = 1 if change > 0 else -1
 
     return max(-limit, min(limit, int(current) + delta))
@@ -64,34 +66,74 @@ async def get_base_affection(user_id: int) -> int:
     return int(user_config.affection)
 
 
+def _temp_bonuses_key(user_id: int) -> str:
+    return f"user_affection_bonuses:{user_id}"
+
+
 async def get_temporary_affection_bonus(user_id: int) -> int:
-    """Return any active temporary affection offset from gifts."""
-    bonus = await common.memttlcache.get(f"user_affection_bonus:{user_id}", None)
-    if bonus is not None:
-        return int(bonus)
-    return 0
+    """Return the sum of all active temporary affection offsets from gifts."""
+    now = time.time()
+    raw = await common.memttlcache.get(_temp_bonuses_key(user_id), None)
+    total = 0
+    if isinstance(raw, dict):
+        for item in raw.values():
+            if not isinstance(item, dict):
+                continue
+            if float(item.get("expires_at", 0)) > now:
+                total += int(item.get("delta", 0))
+    # Backwards compatibility for any in-flight single-key cache entry.
+    legacy = await common.memttlcache.get(f"user_affection_bonus:{user_id}", None)
+    if legacy is not None:
+        total += int(legacy)
+    return total
 
 
 async def set_user_temporary_affection_bonus(
-    user_id: int, delta: int, ttl: int
+    user_id: int,
+    delta: int,
+    ttl: int,
+    *,
+    source: str = "default",
 ) -> None:
-    """Apply a temporary affection delta that expires after `ttl` seconds.
+    """Apply a keyed temporary affection delta that stacks across distinct sources.
 
     Stored separately from the permanent DB value so chat updates can never
     persist temporary boosts into the database.
     """
-    if ttl <= 0 or delta == 0:
-        await common.memttlcache.delete(f"user_affection_bonus:{user_id}")
-        return
-    await common.memttlcache.set(
-        f"user_affection_bonus:{user_id}", int(delta), ttl=ttl
+    now = time.time()
+    raw = await common.memttlcache.get(_temp_bonuses_key(user_id), None)
+    bonuses: dict[str, dict[str, float | int]] = (
+        {
+            k: v
+            for k, v in raw.items()
+            if isinstance(v, dict) and float(v.get("expires_at", 0)) > now
+        }
+        if isinstance(raw, dict)
+        else {}
     )
+    if ttl <= 0 or delta == 0:
+        bonuses.pop(source, None)
+    else:
+        bonuses[source] = {
+            "delta": int(delta),
+            "expires_at": now + ttl,
+        }
+    if bonuses:
+        max_ttl = max(
+            _TEMP_BONUS_STORAGE_TTL,
+            int(max(float(v["expires_at"]) - now for v in bonuses.values())) + 60,
+        )
+        await common.memttlcache.set(_temp_bonuses_key(user_id), bonuses, ttl=max_ttl)
+    else:
+        await common.memttlcache.delete(_temp_bonuses_key(user_id))
 
 
 async def set_user_temporary_affection(user_id: int, affection: int, ttl: int) -> None:
     """Compatibility wrapper: set temporary effective affection via delta."""
     base = await get_base_affection(user_id)
-    await set_user_temporary_affection_bonus(user_id, int(affection) - base, ttl=ttl)
+    await set_user_temporary_affection_bonus(
+        user_id, int(affection) - base, ttl=ttl, source="default"
+    )
 
 
 async def get_user_affection(user_id: int) -> int:

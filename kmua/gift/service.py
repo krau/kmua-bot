@@ -240,24 +240,22 @@ async def transfer_gift(
     """Transfer an unsent gift to another user; Mirror Butterfly pays once per flower."""
     async with _gift_op_lock:
         existing = await database.get_gift_by_db_id(gift_db_id)
-        already_transferred = bool(
-            existing is not None
-            and (existing.from_user_id is not None or existing.source == "transfer")
-        )
-        transferred = await database.transfer_gift_owner(
-            gift_db_id, from_user_id, to_user_id
-        )
+        if existing is None:
+            raise ValueError("Gift not found")
         try:
-            gift_id = GiftID(transferred.gift_id)
+            gift_id = GiftID(existing.gift_id)
         except ValueError:
             gift_id = GiftID.OTHERWORLDLY_FLOWER
         gift_def = get_gift_by_id(gift_id)
-        bonus_each = 0
         base_bonus = int(gift_def.effects.get("transfer_bonus_coins", 0))
-        if base_bonus > 0 and not already_transferred:
-            bonus_each = base_bonus * int(transferred.rarity)
-            await database.add_user_coins(from_user_id, bonus_each)
-            await database.add_user_coins(to_user_id, bonus_each)
+        transferred, bonus_each, already_transferred = (
+            await database.transfer_gift_owner(
+                gift_db_id,
+                from_user_id,
+                to_user_id,
+                bonus_per_rarity=base_bonus,
+            )
+        )
         return GiftTransferResult(
             gift=transferred,
             display_name=get_display_name(gift_def.id),
@@ -284,20 +282,21 @@ async def maybe_grant_activity_gift(
     picker = rng or random
     if picker.random() >= chance:
         return None
-    drop_key = _daily_drop_key(user_id)
-    if await common.memttlcache.get(drop_key):
-        return None
-    gift_id = picker.choice(SMALL_DROP_GIFT_POOL)
-    rarity = picker.choices(
-        [GiftRarity.COMMON, GiftRarity.ENCHANTED, GiftRarity.RARE],
-        weights=[70.0, 25.0, 5.0],
-        k=1,
-    )[0]
-    row = await database.add_gift_to_user(
-        user_id, gift_id, rarity=int(rarity), source=source
-    )
-    await common.memttlcache.set(drop_key, True, ttl=86400)
-    return row
+    async with _gift_op_lock:
+        drop_key = _daily_drop_key(user_id)
+        if await common.memttlcache.get(drop_key):
+            return None
+        gift_id = picker.choice(SMALL_DROP_GIFT_POOL)
+        rarity = picker.choices(
+            [GiftRarity.COMMON, GiftRarity.ENCHANTED, GiftRarity.RARE],
+            weights=[70.0, 25.0, 5.0],
+            k=1,
+        )[0]
+        row = await database.add_gift_to_user(
+            user_id, gift_id, rarity=int(rarity), source=source
+        )
+        await common.memttlcache.set(drop_key, True, ttl=86400)
+        return row
 
 
 async def grant_bot_return_gift(

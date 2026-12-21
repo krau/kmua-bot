@@ -59,6 +59,15 @@ def upgrade() -> None:
             unique=False,
         )
 
+    # Backfill sent_at for pre-existing sent gifts so PostgreSQL `ORDER BY sent_at DESC`
+    # does not rank legacy NULL rows ahead of newly sent gifts.
+    op.execute(
+        sa.text(
+            "UPDATE gifts SET sent_at = created_at "
+            "WHERE sent_to_bot = TRUE AND sent_at IS NULL"
+        )
+    )
+
     # Clear derived affection_histogram so startup rebuilds it with the fixed
     # monotonic buckets (0 isolated in bucket 0, symmetric negative buckets).
     if insp.has_table("affection_histogram"):
@@ -82,3 +91,8 @@ def downgrade() -> None:
         for col in ("sent_at", "from_user_id", "source"):
             if col in existing_cols:
                 batch_op.drop_column(col)
+
+    # Also clear re-bucketed affection_histogram on downgrade so rolled-back code
+    # rebuilds with the previous bucketing scheme instead of reading mismatched buckets.
+    if insp.has_table("affection_histogram"):
+        op.execute(sa.text("DELETE FROM affection_histogram"))

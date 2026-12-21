@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ _BUFF_STORAGE_TTL = 86400  # 24 hours max cache envelope; individual buffs expir
 
 EffectHandler = Callable[[int, Any, Gift], Awaitable[str | None]]
 _EFFECT_REGISTRY: dict[GiftID, EffectHandler] = {}
+_clover_lock = asyncio.Lock()
 
 
 def register_effect(gift_id: GiftID) -> Callable[[EffectHandler], EffectHandler]:
@@ -145,43 +147,52 @@ async def get_active_buffs(user_id: int) -> list[ActiveGiftBuff]:
     return buffs
 
 
+async def has_lucky_clover_charge(user_id: int) -> bool:
+    """Return True if `user_id` currently has an unexpired Lucky Clover charge."""
+    raw = await common.memttlcache.get(_lucky_clover_key(user_id), None)
+    if not isinstance(raw, dict):
+        return False
+    return float(raw.get("expires_at", 0)) > time.time() and int(raw.get("charges", 0)) > 0
+
+
 async def consume_lucky_clover_charge(user_id: int) -> int | None:
-    """Consume 1 free-bottle charge from an active Lucky Clover buff.
+    """Atomically consume 1 free-bottle charge from an active Lucky Clover buff.
 
     Returns the remaining charge count (>= 0) when consumed, or `None` when
     no active Lucky Clover charges remain.
     """
-    raw = await common.memttlcache.get(_lucky_clover_key(user_id), None)
-    if not isinstance(raw, dict):
-        return None
-    now = time.time()
-    expires_at = float(raw.get("expires_at", 0))
-    charges = int(raw.get("charges", 0))
-    if expires_at <= now or charges <= 0:
-        await common.memttlcache.delete(_lucky_clover_key(user_id))
-        await remove_active_buff(user_id, "lucky_clover")
-        return None
+    async with _clover_lock:
+        raw = await common.memttlcache.get(_lucky_clover_key(user_id), None)
+        if not isinstance(raw, dict):
+            return None
+        now = time.time()
+        expires_at = float(raw.get("expires_at", 0))
+        charges = int(raw.get("charges", 0))
+        if expires_at <= now or charges <= 0:
+            await common.memttlcache.delete(_lucky_clover_key(user_id))
+            await remove_active_buff(user_id, "lucky_clover")
+            return None
 
-    remaining = charges - 1
-    ttl = max(1, int(expires_at - now))
-    if remaining > 0:
-        await common.memttlcache.set(
-            _lucky_clover_key(user_id),
-            {"charges": remaining, "expires_at": expires_at},
-            ttl=ttl,
-        )
-        await set_active_buff(
-            user_id,
-            key="lucky_clover",
-            gift_id=GiftID.LUCKY_CLOVER,
-            name="幸运草免币",
-            summary=f"漂流瓶免币剩余 {remaining} 次",
-            duration_seconds=ttl,
-        )
-    else:
-        await common.memttlcache.delete(_lucky_clover_key(user_id))
-        await remove_active_buff(user_id, "lucky_clover")
-    return remaining
+        remaining = charges - 1
+        ttl = max(1, int(expires_at - now))
+        if remaining > 0:
+            await common.memttlcache.set(
+                _lucky_clover_key(user_id),
+                {"charges": remaining, "expires_at": expires_at},
+                ttl=ttl,
+            )
+            await set_active_buff(
+                user_id,
+                key="lucky_clover",
+                gift_id=GiftID.LUCKY_CLOVER,
+                name="幸运草免币",
+                summary=f"漂流瓶免币剩余 {remaining} 次",
+                duration_seconds=ttl,
+            )
+        else:
+            await common.memttlcache.delete(_lucky_clover_key(user_id))
+            await remove_active_buff(user_id, "lucky_clover")
+        return remaining
 
 
 async def record_recent_gift(user_id: int, gift_def: Gift, rarity: int) -> None:
@@ -267,6 +278,7 @@ async def _effect_amaranth_heart_lamp(
         user_id=user_id,
         delta=add_affection,
         ttl=duration,
+        source="temp_affection",
     )
     minutes = duration // 60
     await set_active_buff(
@@ -310,26 +322,27 @@ async def _effect_lucky_clover(
     duration = int(gift_def.effects.get("duration", 86400))
     aff_gain = int(gift_def.effects.get("affection_change", 5))
 
-    now = time.time()
-    existing = await common.memttlcache.get(_lucky_clover_key(user_id), None)
-    prev_charges = 0
-    if isinstance(existing, dict) and float(existing.get("expires_at", 0)) > now:
-        prev_charges = max(0, int(existing.get("charges", 0)))
-    total_charges = prev_charges + add_charges
-    expires_at = now + duration
-    await common.memttlcache.set(
-        _lucky_clover_key(user_id),
-        {"charges": total_charges, "expires_at": expires_at},
-        ttl=duration,
-    )
-    await set_active_buff(
-        user_id,
-        key="lucky_clover",
-        gift_id=gift_def.id,
-        name="幸运草免币",
-        summary=f"漂流瓶免币剩余 {total_charges} 次",
-        duration_seconds=duration,
-    )
+    async with _clover_lock:
+        now = time.time()
+        existing = await common.memttlcache.get(_lucky_clover_key(user_id), None)
+        prev_charges = 0
+        if isinstance(existing, dict) and float(existing.get("expires_at", 0)) > now:
+            prev_charges = max(0, int(existing.get("charges", 0)))
+        total_charges = prev_charges + add_charges
+        expires_at = now + duration
+        await common.memttlcache.set(
+            _lucky_clover_key(user_id),
+            {"charges": total_charges, "expires_at": expires_at},
+            ttl=duration,
+        )
+        await set_active_buff(
+            user_id,
+            key="lucky_clover",
+            gift_id=gift_def.id,
+            name="幸运草免币",
+            summary=f"漂流瓶免币剩余 {total_charges} 次",
+            duration_seconds=duration,
+        )
     before, after = await affection.update_user_affection(
         user_id=user_id, change=aff_gain
     )
@@ -480,8 +493,11 @@ async def _effect_severed_grass_silence(
     await common.memttlcache.delete(state.memory_key(user_id))
     parts = ["🌾 已清空对你的印象记忆。"]
     if rarity >= GiftRarity.RARE:
-        await common.memttlcache.delete(state.history_key(user_id, user_id))
-        await state.clear_conversation_session(user_id, user_id)
+        from kmua.plugins.agent import agent as agent_plugin
+
+        await agent_plugin._clear_conversation_session(
+            user_id, user_id, is_private=True
+        )
         parts.append("同时清空了私聊对话记录。")
     if rarity >= GiftRarity.LEGENDARY:
         rebirth_ttl = int(gift_def.effects.get("rebirth_duration", 3600))
@@ -518,6 +534,7 @@ async def _effect_stardust_tuberose(
         user_id=user_id,
         delta=temp_gain,
         ttl=duration,
+        source="starlight_blessing",
     )
     await set_active_buff(
         user_id,
@@ -558,6 +575,7 @@ __all__ = [
     "consume_lucky_clover_charge",
     "get_active_buffs",
     "get_recent_gift",
+    "has_lucky_clover_charge",
     "record_recent_gift",
     "register_effect",
     "remove_active_buff",

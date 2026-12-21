@@ -44,7 +44,7 @@ async def get_user_gifts(
     session: AsyncSession | None = None,
 ) -> list[Gift]:
     assert session is not None, "Session must be provided"
-    order_col = Gift.sent_at.desc() if sent else Gift.created_at.desc()
+    order_col = Gift.sent_at.desc().nulls_last() if sent else Gift.created_at.desc()
     result = await session.execute(
         sa.select(Gift)
         .where(Gift.owner_id == owner_id)
@@ -131,23 +131,15 @@ async def consume_and_mint_gift(
     if not consume_ids:
         raise ValueError("No gifts selected to craft")
     unique_ids = list(dict.fromkeys(consume_ids))
-    rows = list(
-        (
-            await session.execute(
-                sa.select(Gift).where(
-                    Gift.id.in_(unique_ids),
-                    Gift.owner_id == owner_id,
-                    Gift.sent_to_bot.is_(False),
-                )
-            )
+    delete_result = await session.execute(
+        sa.delete(Gift).where(
+            Gift.id.in_(unique_ids),
+            Gift.owner_id == owner_id,
+            Gift.sent_to_bot.is_(False),
         )
-        .scalars()
-        .all()
     )
-    if len(rows) != len(unique_ids):
+    if (delete_result.rowcount or 0) != len(unique_ids):
         raise ValueError("Required gifts are missing or already used")
-    for row in rows:
-        await session.delete(row)
     await session.flush()
     return await add_gift_to_user(
         owner_id, new_gift_id, new_rarity, source=source, session=session
@@ -159,12 +151,22 @@ async def transfer_gift_owner(
     gift_db_id: int,
     from_user_id: int,
     to_user_id: int,
+    *,
+    bonus_per_rarity: int = 0,
     session: AsyncSession | None = None,
-) -> Gift:
-    """Atomically transfer an unsent gift from `from_user_id` to `to_user_id`."""
+) -> tuple[Gift, int, bool]:
+    """Atomically transfer an unsent gift and optionally pay first-transfer coin bonus.
+
+    Returns `(transferred_gift, bonus_coins_each, already_transferred)`.
+    All mutations (conditional ownership UPDATE + coin payouts to both users)
+    run in a single transaction so partial failures roll back completely.
+    """
     assert session is not None, "Session must be provided"
     if from_user_id == to_user_id:
         raise ValueError("Cannot transfer a gift to yourself")
+    sender = await session.get(UserData, from_user_id)
+    if sender is None:
+        raise ValueError("User not found")
     target = await session.get(UserData, to_user_id)
     if target is None:
         raise ValueError("Recipient user not found")
@@ -175,11 +177,41 @@ async def transfer_gift_owner(
         raise ValueError("This is not your gift")
     if gift_entry.sent_to_bot:
         raise ValueError("Gift was already sent")
-    gift_entry.owner_id = to_user_id
-    gift_entry.from_user_id = from_user_id
-    gift_entry.source = "transfer"
+
+    already_transferred = bool(
+        gift_entry.from_user_id is not None or gift_entry.source == "transfer"
+    )
+    rarity = int(gift_entry.rarity)
+
+    update_result = await session.execute(
+        sa.update(Gift)
+        .where(
+            Gift.id == gift_db_id,
+            Gift.owner_id == from_user_id,
+            Gift.sent_to_bot.is_(False),
+        )
+        .values(
+            owner_id=to_user_id,
+            from_user_id=from_user_id,
+            source="transfer",
+        )
+    )
+    if (update_result.rowcount or 0) != 1:
+        raise ValueError("This is not your gift")
+
+    bonus_each = 0
+    if bonus_per_rarity > 0 and not already_transferred:
+        bonus_each = bonus_per_rarity * rarity
+        sender_cfg = sender.user_config
+        sender_cfg.coins += bonus_each
+        sender.user_config = sender_cfg
+        target_cfg = target.user_config
+        target_cfg.coins += bonus_each
+        target.user_config = target_cfg
+
     await session.flush()
-    return gift_entry
+    await session.refresh(gift_entry)
+    return gift_entry, bonus_each, already_transferred
 
 
 @with_session
