@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_ai import ModelMessage
 from pyrogram.client import Client as PyrogramClient
 from pyrogram.enums import ChatType
@@ -13,51 +13,252 @@ from kmua.common.utils import GROUP_CHAT_TYPES
 if TYPE_CHECKING:
     from .group_memory import GroupMemoryService
 
+# Field limits for the prompt-injected user portrait.
+MEMORY_SCALAR_FIELDS = ("identity", "personality", "relationship")
+MEMORY_LIST_FIELDS = ("interests", "current_focus", "notes")
+MEMORY_PUBLIC_FIELDS = ("personality", "interests", "relationship")
+MEMORY_ALL_FIELDS = (
+    "identity",
+    "personality",
+    "interests",
+    "current_focus",
+    "relationship",
+    "notes",
+)
+_SCALAR_MAX_CHARS: dict[str, int] = {
+    "identity": 220,
+    "personality": 220,
+    "relationship": 260,
+}
+_LIST_MAX_ITEMS: dict[str, int] = {
+    "interests": 6,
+    "current_focus": 4,
+    "notes": 6,
+}
+_LIST_ITEM_MAX_CHARS = 80
 
-def _memory_text(value: list[str] | str | None) -> str:
-    """Render one memory field without splitting a string into characters."""
-    if isinstance(value, str):
-        return value
-    return ";".join(value or [])
+# Maps pre-refactor 10-field ChatMemoryy names to the 6-field UserMemoryProfile.
+LEGACY_MEMORY_FIELD_MAP: dict[str, str] = {
+    "disposition": "personality",
+    "interests": "interests",
+    "skills": "interests",
+    "works": "identity",
+    "doings": "current_focus",
+    "wishes": "current_focus",
+    "worries": "current_focus",
+    "attitudes_to_you": "relationship",
+    "experiences_with_you": "relationship",
+    "extra_info": "notes",
+}
 
 
-class ChatMemoryy(BaseModel):
-    disposition: list[str] | str | None = Field(description="性格")
-    interests: list[str] | str | None = Field(description="兴趣爱好")
-    doings: list[str] | str | None = Field(description="正在做的事情")
-    works: list[str] | str | None = Field(description="工作/职业")
-    wishes: list[str] | str | None = Field(description="愿望/目标")
-    worries: list[str] | str | None = Field(description="担忧/烦恼")
-    skills: list[str] | str | None = Field(description="技能/专长")
-    attitudes_to_you: list[str] | str | None = Field(description="对你的态度")
-    experiences_with_you: list[str] | str | None = Field(description="与你的经历")
-    extra_info: list[str] | str | None = Field(description="其他补充信息, 若无可不填")
+def resolve_memory_field(field_name: str) -> str:
+    """Resolve a portrait field name (accepting legacy aliases) or raise ValueError."""
+    normalized = field_name.strip().lower()
+    if normalized in MEMORY_ALL_FIELDS:
+        return normalized
+    if normalized in LEGACY_MEMORY_FIELD_MAP:
+        return LEGACY_MEMORY_FIELD_MAP[normalized]
+    raise ValueError(
+        f"Unknown memory field {field_name!r}; supported: {', '.join(MEMORY_ALL_FIELDS)}."
+    )
+
+
+def _clean_scalar(value: Any, max_chars: int) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, list):
+        parts = [str(item).strip() for item in value if item and str(item).strip()]
+        text = "；".join(dict.fromkeys(parts))
+    else:
+        text = str(value).strip()
+    if not text:
+        return None
+    return text[:max_chars].strip() or None
+
+
+def _clean_list(value: Any, max_items: int) -> list[str]:
+    if value is None:
+        return []
+    raw_items = [value] if isinstance(value, str) else list(value)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        text = str(item).strip() if item is not None else ""
+        if not text:
+            continue
+        text = text[:_LIST_ITEM_MAX_CHARS].strip()
+        key = text.casefold()
+        if text and key not in seen:
+            seen.add(key)
+            cleaned.append(text)
+    return cleaned[-max_items:]
+
+
+class UserMemoryProfile(BaseModel):
+    """Compact, persistent user persona portrait injected at conversation start.
+
+    Public fields (`personality`, `interests`, `relationship`) are safe to
+    surface in group chats; private fields (`identity`, `current_focus`,
+    `notes`) are restricted to private chats with the user themselves.
+    """
+
+    identity: str | None = Field(
+        default=None,
+        description="称呼/身份背景（如偏好的昵称、职业/专业、生活状态等）",
+    )
+    personality: str | None = Field(
+        default=None,
+        description="性格特点与沟通风格（如直爽/内向、喜欢简短或详细回复等）",
+    )
+    interests: list[str] = Field(
+        default_factory=list,
+        description="兴趣爱好、擅长技能与日常习惯（短条目列表，最多 6 条）",
+    )
+    current_focus: list[str] = Field(
+        default_factory=list,
+        description="近期正在做的事、目标或烦恼（随时间更新，最多 4 条）",
+    )
+    relationship: str | None = Field(
+        default=None,
+        description="对 AI 助手的态度、共同经历或相处的默契/梗",
+    )
+    notes: list[str] = Field(
+        default_factory=list,
+        description="用户明确要求记住的事实、边界或特殊偏好（最多 6 条）",
+    )
+
+    @field_validator("identity", "personality", "relationship", mode="before")
+    @classmethod
+    def _normalize_scalar(cls, v: Any, info: Any) -> str | None:
+        max_chars = _SCALAR_MAX_CHARS.get(info.field_name, 220)
+        return _clean_scalar(v, max_chars)
+
+    @field_validator("interests", "current_focus", "notes", mode="before")
+    @classmethod
+    def _normalize_list(cls, v: Any, info: Any) -> list[str]:
+        max_items = _LIST_MAX_ITEMS.get(info.field_name, 6)
+        return _clean_list(v, max_items)
+
+    def is_empty(self) -> bool:
+        return not any(
+            (
+                self.identity,
+                self.personality,
+                self.interests,
+                self.current_focus,
+                self.relationship,
+                self.notes,
+            )
+        )
+
+    def to_dict(self, *, is_group_chat: bool = False) -> dict[str, Any]:
+        """Serialize non-empty fields, filtering private fields in group chats."""
+        allowed = MEMORY_PUBLIC_FIELDS if is_group_chat else MEMORY_ALL_FIELDS
+        data: dict[str, Any] = {}
+        for name in allowed:
+            val = getattr(self, name)
+            if val:
+                data[name] = list(val) if isinstance(val, list) else val
+        return data
 
     def to_text(self, is_group_chat: bool = False) -> str:
-        parts = []
-        disposition = _memory_text(self.disposition)
-        if disposition:
-            parts.append(f"性格: {disposition}")
-        attitudes = _memory_text(self.attitudes_to_you)
-        if attitudes:
-            parts.append(f"对你的态度: {attitudes}")
-
-        # 仅在私聊时输出完整信息
-        if not is_group_chat:
-            for label, value in (
-                ("兴趣爱好", self.interests),
-                ("正在做的事情", self.doings),
-                ("工作/职业", self.works),
-                ("愿望/目标", self.wishes),
-                ("担忧/烦恼", self.worries),
-                ("技能/专长", self.skills),
-                ("与你的经历", self.experiences_with_you),
-                ("其他补充信息", self.extra_info),
-            ):
-                text = _memory_text(value)
-                if text:
-                    parts.append(f"{label}: {text}")
+        """Render a concise portrait block for prompt injection or user display."""
+        labels: tuple[tuple[str, str], ...] = (
+            (
+                ("personality", "性格与风格"),
+                ("interests", "兴趣习惯"),
+                ("relationship", "与你的关系"),
+            )
+            if is_group_chat
+            else (
+                ("identity", "身份称呼"),
+                ("personality", "性格与风格"),
+                ("interests", "兴趣习惯"),
+                ("current_focus", "近期动态"),
+                ("relationship", "与你的关系"),
+                ("notes", "重要备忘"),
+            )
+        )
+        parts: list[str] = []
+        for field_name, label in labels:
+            val = getattr(self, field_name)
+            if not val:
+                continue
+            text = "；".join(val) if isinstance(val, list) else val
+            parts.append(f"{label}: {text}")
         return "\n".join(parts)
+
+    @classmethod
+    def from_any(cls, raw: Any) -> "UserMemoryProfile":
+        """Build a profile from either new JSON dicts or legacy pickled ChatMemoryy objects."""
+        if raw is None:
+            return cls()
+        if isinstance(raw, cls):
+            raw_dict = dict(raw.__dict__)
+            # Legacy Redis pickles unpickle under the ChatMemoryy alias with old keys.
+            if any(k in raw_dict for k in LEGACY_MEMORY_FIELD_MAP if k not in MEMORY_ALL_FIELDS):
+                return cls.from_legacy_dict(raw_dict)
+            return cls.model_validate(raw.model_dump())
+        if isinstance(raw, dict):
+            if any(k in raw for k in LEGACY_MEMORY_FIELD_MAP if k not in MEMORY_ALL_FIELDS):
+                return cls.from_legacy_dict(raw)
+            return cls.model_validate(raw)
+        if hasattr(raw, "__dict__"):
+            return cls.from_legacy_dict(dict(raw.__dict__))
+        return cls()
+
+    @classmethod
+    def from_legacy_dict(cls, data: dict[str, Any]) -> "UserMemoryProfile":
+        """Losslessly convert a legacy 10-field ChatMemoryy payload."""
+
+        def _items(key: str) -> list[str]:
+            val = data.get(key)
+            if val is None:
+                return []
+            if isinstance(val, str):
+                return [val.strip()] if val.strip() else []
+            if isinstance(val, list):
+                return [str(x).strip() for x in val if x and str(x).strip()]
+            return []
+
+        identity = _clean_scalar(
+            _items("identity") or _items("works"), _SCALAR_MAX_CHARS["identity"]
+        )
+        personality = _clean_scalar(
+            _items("personality") or _items("disposition"),
+            _SCALAR_MAX_CHARS["personality"],
+        )
+        relationship = _clean_scalar(
+            _items("relationship")
+            or (_items("attitudes_to_you") + _items("experiences_with_you")),
+            _SCALAR_MAX_CHARS["relationship"],
+        )
+        interests = _clean_list(
+            _items("interests") + _items("skills"), _LIST_MAX_ITEMS["interests"]
+        )
+        current_focus = _clean_list(
+            _items("current_focus")
+            + _items("doings")
+            + _items("wishes")
+            + _items("worries"),
+            _LIST_MAX_ITEMS["current_focus"],
+        )
+        notes = _clean_list(
+            _items("notes") + _items("extra_info"), _LIST_MAX_ITEMS["notes"]
+        )
+        return cls(
+            identity=identity,
+            personality=personality,
+            interests=interests,
+            current_focus=current_focus,
+            relationship=relationship,
+            notes=notes,
+        )
+
+
+# Backwards-compatible alias so legacy Redis pickles can still unpickle cleanly.
+ChatMemoryy = UserMemoryProfile
 
 
 class AffectionOption(StrEnum):
@@ -76,69 +277,125 @@ class AffectionChangeAmplitude(StrEnum):
 
 
 class UserMemoryResult(BaseModel):
-    disposition: str | None = Field(description="性格")
-    interests: str | None = Field(description="兴趣爱好")
-    doings: str | None = Field(description="正在做的事情")
-    works: str | None = Field(description="工作/职业")
-    wishes: str | None = Field(description="愿望/目标")
-    worries: str | None = Field(description="担忧/烦恼")
-    skills: str | None = Field(description="技能/专长")
-    attitudes_to_model: str | None = Field(
-        description="对聊天中的AI助手的态度, 若消息记录中没有AI助手的则保持不变"
+    """Consolidated user portrait update and affection delta from memory_agent.
+
+    Semantics for portrait fields:
+    - `None`: keep existing field unchanged.
+    - Non-None value: replace that field with the newly consolidated,
+      deduplicated portrait content (superseding outdated facts).
+    - `clear_fields`: explicitly clear fields whose prior content is no longer valid.
+    """
+
+    profile_changed: bool = Field(
+        default=True,
+        description="本次对话是否包含值得更新画像的新信息；纯闲聊寒暄填 false",
     )
-    experiences_with_model: str | None = Field(
-        description="与聊天中的AI助手的经历, 若消息记录中没有AI助手的则保持不变"
+    identity: str | None = Field(
+        default=None,
+        description="更新后的身份/称呼画像；无变化填 null",
     )
-    extra_info: str | None = Field(description="其他补充信息, 若无可不填")
-    affection_option: str = Field(
-        description="好感度变化选项, 枚举值 increase,decrease,no_change"
+    personality: str | None = Field(
+        default=None,
+        description="更新后的性格与沟通风格；无变化填 null",
     )
-    affection_change_amplitude: str | None = Field(
-        description="好感度变化幅度, 枚举值 small,medium,large"
+    interests: list[str] | None = Field(
+        default=None,
+        description="更新后的完整兴趣/技能/习惯列表（最多 6 条，合并去重）；无变化填 null",
+    )
+    current_focus: list[str] | None = Field(
+        default=None,
+        description="更新后的近期动态/目标/烦恼列表（最多 4 条，替换过时项）；无变化填 null",
+    )
+    relationship: str | None = Field(
+        default=None,
+        description="更新后的与 AI 助手的关系与互动印象；无变化填 null",
+    )
+    notes: list[str] | None = Field(
+        default=None,
+        description="更新后的重要备忘与偏好列表（最多 6 条，保留有效旧项）；无变化填 null",
+    )
+    clear_fields: list[str] = Field(
+        default_factory=list,
+        description="需要清空的过时或错误字段名列表（通常为空）",
+    )
+    affection_option: AffectionOption = Field(
+        description="好感度变化选项，枚举值 increase / decrease / no_change",
+    )
+    affection_change_amplitude: AffectionChangeAmplitude | None = Field(
+        default=None,
+        description="好感度变化幅度，枚举值 small / medium / large；no_change 时可填 null",
     )
 
-    def get_memory(self) -> ChatMemoryy:
-        return ChatMemoryy(
-            disposition=self.disposition,
-            interests=self.interests,
-            doings=self.doings,
-            works=self.works,
-            wishes=self.wishes,
-            worries=self.worries,
-            skills=self.skills,
-            attitudes_to_you=self.attitudes_to_model,
-            experiences_with_you=self.experiences_with_model,
-            extra_info=self.extra_info,
-        )
+    @field_validator("affection_option", mode="before")
+    @classmethod
+    def _coerce_option(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().lower()
+        return v
+
+    @field_validator("affection_change_amplitude", mode="before")
+    @classmethod
+    def _coerce_amplitude(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            stripped = v.strip().lower()
+            return stripped or None
+        return v
+
+    @model_validator(mode="after")
+    def _check_amplitude_for_change(self) -> "UserMemoryResult":
+        if (
+            self.affection_option != AffectionOption.NO_CHANGE
+            and self.affection_change_amplitude is None
+        ):
+            raise ValueError(
+                "affection_change_amplitude ('small', 'medium', or 'large') is required "
+                "when affection_option is 'increase' or 'decrease'."
+            )
+        return self
+
+    def apply_to(self, existing: UserMemoryProfile | None) -> UserMemoryProfile:
+        """Consolidate this delta onto `existing` without duplicating stale entries."""
+        base = existing.model_copy(deep=True) if existing is not None else UserMemoryProfile()
+        if not self.profile_changed:
+            return base
+
+        data = base.model_dump()
+        for raw_field in self.clear_fields:
+            try:
+                canonical = resolve_memory_field(raw_field)
+            except ValueError:
+                continue
+            data[canonical] = [] if canonical in MEMORY_LIST_FIELDS else None
+
+        for field_name in MEMORY_ALL_FIELDS:
+            incoming = getattr(self, field_name)
+            if incoming is None:
+                continue
+            data[field_name] = incoming
+
+        return UserMemoryProfile.model_validate(data)
 
     def get_affection_change(self) -> int:
-        affection_change: int = 0
-        affection_option = AffectionOption(self.affection_option)
-        affection_amplitude = None
-        if self.affection_change_amplitude is not None:
-            affection_amplitude = AffectionChangeAmplitude(
-                self.affection_change_amplitude
-            )
-        match affection_option:
+        match self.affection_option:
             case AffectionOption.INCREASE:
-                if affection_amplitude is not None:
-                    match affection_amplitude:
-                        case AffectionChangeAmplitude.SMALL:
-                            affection_change = 8
-                        case AffectionChangeAmplitude.MEDIUM:
-                            affection_change = 16
-                        case AffectionChangeAmplitude.LARGE:
-                            affection_change = 28
+                match self.affection_change_amplitude:
+                    case AffectionChangeAmplitude.SMALL:
+                        return 8
+                    case AffectionChangeAmplitude.MEDIUM:
+                        return 16
+                    case AffectionChangeAmplitude.LARGE:
+                        return 28
             case AffectionOption.DECREASE:
-                if affection_amplitude is not None:
-                    match affection_amplitude:
-                        case AffectionChangeAmplitude.SMALL:
-                            affection_change = -8
-                        case AffectionChangeAmplitude.MEDIUM:
-                            affection_change = -16
-                        case AffectionChangeAmplitude.LARGE:
-                            affection_change = -28
-        return affection_change
+                match self.affection_change_amplitude:
+                    case AffectionChangeAmplitude.SMALL:
+                        return -8
+                    case AffectionChangeAmplitude.MEDIUM:
+                        return -16
+                    case AffectionChangeAmplitude.LARGE:
+                        return -28
+        return 0
 
 
 class EndTurn(BaseModel):
@@ -189,7 +446,7 @@ class UserData:
 @dataclass
 class ContextInfo:
     user_data: UserData | None = None
-    memory_about_user: ChatMemoryy | None = None
+    memory_about_user: UserMemoryProfile | None = None
     append_prompt: str | None = None
     gift_context: str | None = None
     is_group_chat: bool = False
@@ -211,7 +468,7 @@ class ContextInfo:
                 is_group_chat=self.is_group_chat
             )
             if memory_text:
-                parts.append(f"关于用户的记忆: ({memory_text})")
+                parts.append(f"关于用户的画像与记忆:\n{memory_text}")
         if self.gift_context:
             parts.append(f"最近礼物与效果: {self.gift_context}")
         if self.append_prompt:

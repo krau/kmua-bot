@@ -1,10 +1,16 @@
+from __future__ import annotations
+
 import asyncio
+import json
 import random
+import time
+from datetime import UTC, datetime
+from typing import Any
 from weakref import WeakValueDictionary
 
-from pydantic_ai import Agent, ModelRetry
+from pydantic_ai import Agent
 
-from kmua import affection
+from kmua import affection, database
 from kmua.common.memory_store import memttlcache
 from kmua.config import app_config
 from kmua.logger import logger
@@ -13,38 +19,12 @@ from kmua.plugins.agent import datatype, quota, state, trace
 _user_memory_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 _user_memory_locks_lock = asyncio.Lock()
 
-_MEMORY_ITEMS_PER_FIELD = 3
 _MAX_MEMORY_FACT_CHARS = 500
-
-
-def _empty_memory() -> datatype.ChatMemoryy:
-    return datatype.ChatMemoryy(
-        **{field: None for field in datatype.ChatMemoryy.model_fields}
-    )
-
-
-def _memory_items(value: list[str] | str | None) -> list[str]:
-    if value is None:
-        return []
-    items = [value] if isinstance(value, str) else value
-    return [item.strip() for item in items if item and item.strip()]
-
-
-def _merge_memory_field(
-    old_value: list[str] | str | None,
-    new_value: list[str] | str | None,
-) -> list[str]:
-    """Merge one field, evicting the oldest entries first.
-
-    Entries the model mentions again move to the newest end, so a full field
-    makes room for new information instead of discarding it.
-    """
-    old_items = _memory_items(old_value)
-    new_items = _memory_items(new_value)
-    merged = [item for item in old_items if item not in new_items]
-    merged.extend(new_items)
-    merged = list(dict.fromkeys(merged))
-    return merged[-_MEMORY_ITEMS_PER_FIELD:]
+_UPDATE_THROTTLE_SECONDS = 300
+_FOCUS_STALE_SECONDS = 86400 * 30  # 30 days soft expiry for `current_focus`
+_TOUCH_INTERVAL_SECONDS = 86400 * 7  # refresh `updated_at` at most once per 7 days
+_META_FOCUS_UPDATED_AT = "_focus_updated_at"
+_META_PROFILE_UPDATED_AT = "_profile_updated_at"
 
 
 async def _get_user_memory_lock(user_id: int) -> asyncio.Lock:
@@ -56,13 +36,115 @@ async def _get_user_memory_lock(user_id: int) -> asyncio.Lock:
         return lock
 
 
+def _as_utc_ts(dt: datetime | None) -> float | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _serialize_profile_for_db(
+    profile: datatype.UserMemoryProfile,
+    *,
+    previous_raw: dict[str, Any] | None = None,
+    previous_profile: datatype.UserMemoryProfile | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Attach lightweight internal timestamps alongside the portrait payload."""
+    ts = int(now_ts if now_ts is not None else time.time())
+    payload = profile.to_dict(is_group_chat=False)
+    payload[_META_PROFILE_UPDATED_AT] = ts
+
+    prev_focus = previous_profile.current_focus if previous_profile is not None else []
+    if profile.current_focus:
+        if profile.current_focus != prev_focus or not previous_raw:
+            payload[_META_FOCUS_UPDATED_AT] = ts
+        else:
+            prev_ts = previous_raw.get(_META_FOCUS_UPDATED_AT)
+            payload[_META_FOCUS_UPDATED_AT] = int(prev_ts) if prev_ts else ts
+    return payload
+
+
+async def get_user_memory(
+    user_id: int,
+    *,
+    for_prompt: bool = False,
+    touch: bool = False,
+) -> datatype.UserMemoryProfile | None:
+    """Load the user's persistent persona portrait from DB.
+
+    - Seamlessly migrates any legacy `memttlcache` entry into `user_memories`.
+    - When `touch=True`, refreshes `updated_at` if untouched for >= 7 days so
+      active users are protected from the dormant-memory retention sweep.
+    - When `for_prompt=True`, hides stale `current_focus` entries older than
+      30 days so outdated short-term plans do not pollute new conversations.
+    """
+    row = await database.get_user_memory_row(user_id)
+    if row is not None:
+        raw = row.profile if isinstance(row.profile, dict) else {}
+        profile = datatype.UserMemoryProfile.from_any(raw)
+        if profile.is_empty():
+            return None
+
+        now_ts = time.time()
+        row_ts = _as_utc_ts(row.updated_at)
+        if touch and row_ts is not None and (now_ts - row_ts) >= _TOUCH_INTERVAL_SECONDS:
+            try:
+                await database.touch_user_memory_row(user_id)
+            except Exception as e:
+                logger.debug(f"touch_user_memory_row skipped for {user_id}: {e}")
+
+        if for_prompt and profile.current_focus:
+            focus_ts = raw.get(_META_FOCUS_UPDATED_AT)
+            ref_ts = float(focus_ts) if focus_ts is not None else row_ts
+            if ref_ts is not None and (now_ts - ref_ts) >= _FOCUS_STALE_SECONDS:
+                profile = profile.model_copy(update={"current_focus": []})
+                if profile.is_empty():
+                    return None
+        return profile
+
+    legacy_key = state.memory_key(user_id)
+    legacy = await memttlcache.get(legacy_key)
+    if legacy is None:
+        return None
+
+    profile = datatype.UserMemoryProfile.from_any(legacy)
+    await memttlcache.delete(legacy_key)
+    if profile.is_empty():
+        return None
+    try:
+        await database.upsert_user_memory(
+            user_id, _serialize_profile_for_db(profile)
+        )
+    except Exception as e:
+        logger.debug(f"Legacy user memory migration skipped for {user_id}: {e}")
+    return profile
+
+
+async def clear_user_memory(user_id: int) -> bool:
+    """Delete a user's persistent portrait, any legacy cache entry, and buffered turns."""
+    lock = await _get_user_memory_lock(user_id)
+    async with lock:
+        deleted = await database.delete_user_memory_row(user_id)
+        await memttlcache.delete(state.memory_key(user_id))
+    try:
+        from kmua.plugins.agent import memory as memory_plugin
+
+        memory_plugin.clear_pending_user_turns(user_id)
+    except Exception:
+        pass
+    return deleted
+
+
 async def store_user_memory_fact(
     user_id: int, field: str, content: str
-) -> datatype.ChatMemoryy:
-    """Merge one fact into a field of a user's long-term memory.
+) -> datatype.UserMemoryProfile:
+    """Write one explicit fact into a user's persistent persona portrait.
 
-    Uses the same per-user lock as the inference path, so an explicit write
-    and a background memory update cannot lose each other's entries.
+    Accepts both the 6 canonical portrait fields and legacy field aliases.
+    List fields append/deduplicate (evicting the oldest item when full); scalar
+    fields update cleanly.
     """
     text = content.strip()
     if not text:
@@ -71,89 +153,184 @@ async def store_user_memory_fact(
         raise ValueError(
             f"Memory content is too long (max {_MAX_MEMORY_FACT_CHARS} characters)."
         )
-    if field not in datatype.ChatMemoryy.model_fields:
-        raise ValueError(f"Unknown memory field: {field}")
+    canonical = datatype.resolve_memory_field(field)
+
     lock = await _get_user_memory_lock(user_id)
     async with lock:
-        cached = await memttlcache.get(state.memory_key(user_id))
-        memory = (
-            cached.model_copy()
-            if isinstance(cached, datatype.ChatMemoryy)
-            else _empty_memory()
+        row = await database.get_user_memory_row(user_id)
+        prev_raw = row.profile if (row is not None and isinstance(row.profile, dict)) else None
+        prev_profile = (await get_user_memory(user_id)) or datatype.UserMemoryProfile()
+        data = prev_profile.model_dump()
+        if canonical in datatype.MEMORY_LIST_FIELDS:
+            items: list[str] = list(data.get(canonical) or [])
+            items = [it for it in items if it.casefold() != text.casefold()]
+            items.append(text)
+            data[canonical] = items
+        else:
+            data[canonical] = text
+
+        updated = datatype.UserMemoryProfile.model_validate(data)
+        await database.upsert_user_memory(
+            user_id,
+            _serialize_profile_for_db(
+                updated, previous_raw=prev_raw, previous_profile=prev_profile
+            ),
         )
-        setattr(
-            memory,
-            field,
-            _merge_memory_field(getattr(memory, field, None), text),
+        return updated
+
+
+async def delete_user_memory_fact(
+    user_id: int,
+    field: str | None = None,
+    *,
+    match: str | None = None,
+) -> tuple[datatype.UserMemoryProfile | None, str]:
+    """Delete part or all of a user's persistent persona portrait."""
+    if field is None:
+        await clear_user_memory(user_id)
+        return None, "Cleared all personal memory."
+
+    canonical = datatype.resolve_memory_field(field)
+    needle = match.strip().casefold() if match else None
+
+    lock = await _get_user_memory_lock(user_id)
+    async with lock:
+        row = await database.get_user_memory_row(user_id)
+        prev_raw = row.profile if (row is not None and isinstance(row.profile, dict)) else None
+        profile = await get_user_memory(user_id)
+        if profile is None:
+            return None, "No personal memory stored for this user."
+
+        data = profile.model_dump()
+        if canonical in datatype.MEMORY_LIST_FIELDS:
+            old_items: list[str] = list(data.get(canonical) or [])
+            if not old_items:
+                return profile, f"Memory field [{canonical}] is already empty."
+            if needle:
+                kept = [it for it in old_items if needle not in it.casefold()]
+                removed = len(old_items) - len(kept)
+                if removed == 0:
+                    return profile, f"No item matching {match!r} in memory [{canonical}]."
+                data[canonical] = kept
+                summary = f"Removed {removed} item(s) from memory [{canonical}]."
+            else:
+                data[canonical] = []
+                summary = f"Cleared memory [{canonical}]."
+        else:
+            old_val: str | None = data.get(canonical)
+            if not old_val:
+                return profile, f"Memory field [{canonical}] is already empty."
+            if needle and needle not in old_val.casefold():
+                return profile, f"Memory [{canonical}] does not match {match!r}."
+            data[canonical] = None
+            summary = f"Cleared memory [{canonical}]."
+
+        updated = datatype.UserMemoryProfile.model_validate(data)
+        if updated.is_empty():
+            await database.delete_user_memory_row(user_id)
+            return None, summary
+        await database.upsert_user_memory(
+            user_id,
+            _serialize_profile_for_db(
+                updated, previous_raw=prev_raw, previous_profile=profile
+            ),
         )
-        await memttlcache.set(
-            state.memory_key(user_id),
-            memory,
-            ttl=86400 * 30,
-        )
-        return memory
+        return updated, summary
+
+
+def _build_consolidation_prompt(
+    old_profile: datatype.UserMemoryProfile | None,
+    dialogue_text: str,
+    *,
+    age_days: int = 0,
+) -> str:
+    old_json = (
+        json.dumps(old_profile.to_dict(is_group_chat=False), ensure_ascii=False)
+        if old_profile is not None and not old_profile.is_empty()
+        else "{}"
+    )
+    age_hint = (
+        f"（上次画像更新距今约 {age_days} 天，请淘汰已过时的 current_focus）"
+        if age_days >= 1
+        else ""
+    )
+    return (
+        "请根据现有用户画像和最新对话记录，维护一份精炼、准确的个人画像，并判断好感度变化。\n"
+        "规则:\n"
+        "1. 未发生变化的字段填 null（保留原内容）；有变化的字段输出整理去重后的完整内容，用新事实替换过时信息，避免换措辞重复堆积。\n"
+        "2. 仅保留长期有价值的画像信息（称呼/身份、性格风格、兴趣习惯、近期动态、与你的关系、明确要求记住的备忘），每条尽量简短（≤80字），忽略纯寒暄与一次性碎语。\n"
+        "3. 如果本次对话没有任何值得写入画像的新信息，将 profile_changed 设为 false。\n"
+        "4. 根据用户在对话中对你的实际态度判断 affection_option（increase / decrease / no_change）与幅度（small / medium / large）。\n\n"
+        f"现有用户画像 (JSON){age_hint}: {old_json}\n\n"
+        f"最新对话记录:\n{dialogue_text}"
+    )
 
 
 async def update_user_memory(
     agent: Agent[None, datatype.UserMemoryResult],
-    message_text: str,
+    dialogue_text: str,
     user_id: int,
     subject: quota.Subject,
+    *,
+    turns_count: int = 0,
 ) -> bool:
-    """Update one user's memory.
+    """Consolidate new dialogue turns into the user's persistent portrait + affection.
 
-    Returns True only when the new memory was stored; False means the caller
-    should keep its pending message batch for a later retry.
+    Returns True when the update ran cleanly; False when skipped (no quota,
+    throttled, or timed out) so the caller can retain the batch for retry.
     """
     if not await quota.can_start(subject):
-        # 没额度就不更新记忆, 静默跳过: 这是后台工作, 不需要打扰用户。
         logger.debug(f"Skip updating memory for user {user_id}: no quota")
         return False
+
     lock = await _get_user_memory_lock(user_id)
     async with lock:
-        # 防止 spammer 刷记忆
         throttle_key = f"user_memory_update_throttle:{user_id}"
         if await memttlcache.get(throttle_key):
             logger.debug(
-                f"Skip updating memory for user {user_id} due to 300s rate limit"
+                f"Skip updating memory for user {user_id} due to "
+                f"{_UPDATE_THROTTLE_SECONDS}s rate limit"
             )
             return False
-        await memttlcache.set(throttle_key, True, ttl=300)
+        await memttlcache.set(throttle_key, True, ttl=_UPDATE_THROTTLE_SECONDS)
 
-        logger.debug(f"Updating memory for user {user_id}")
-        old_memory = await memttlcache.get(state.memory_key(user_id))
-        if not isinstance(old_memory, datatype.ChatMemoryy):
-            old_memory = None
-        if old_memory:
-            message_text = f"根据已有的记忆和新的聊天消息, 更新对用户的记忆, 并决定对用户的好感变化.\n旧的记忆: {old_memory}\n新的聊天消息: {message_text}"
+        logger.debug(f"Updating user portrait memory for user {user_id}")
+        row = await database.get_user_memory_row(user_id)
+        prev_raw = row.profile if (row is not None and isinstance(row.profile, dict)) else None
+        old_profile = await get_user_memory(user_id)
+        age_days = 0
+        if prev_raw and prev_raw.get(_META_PROFILE_UPDATED_AT):
+            age_days = max(
+                0,
+                int((time.time() - float(prev_raw[_META_PROFILE_UPDATED_AT])) // 86400),
+            )
+        elif row is not None and row.updated_at is not None:
+            ref_ts = _as_utc_ts(row.updated_at)
+            if ref_ts is not None:
+                age_days = max(0, int((time.time() - ref_ts) // 86400))
 
-        # 使用超时控制防止模型调用阻塞事件循环
+        user_prompt = _build_consolidation_prompt(
+            old_profile, dialogue_text, age_days=age_days
+        )
+
         session = await trace.start_trace("memory", user_id=user_id)
         try:
             timeout = app_config.agent_model_timeout
             coro = agent.run(
                 output_type=datatype.UserMemoryResult,
-                user_prompt=(
-                    "根据以下聊天记录, 总结出关于用户的重要信息, 并决定对用户的好感变化. "
-                    "记录已按聊天分组并标注时间, 注意区分用户在不同聊天中的表现:\n"
-                    f" {message_text}"
-                ),
+                user_prompt=user_prompt,
             )
-
             if timeout > 0:
                 try:
                     memory_result = await asyncio.wait_for(coro, timeout=timeout)
                 except TimeoutError as e:
                     trace.mark_trace(session, status="timeout", error=e)
                     logger.warning(f"update_user_memory timed out for user {user_id}")
-                    return False  # 超时后静默返回，不影响主流程
+                    return False
             else:
                 memory_result = await coro
 
-            # 这一次模型调用照常花 token, 按触发它的那条消息结算 —— 记忆是这次调用
-            # 的产物, 不记的话这段开销在任何地方都看不见。
             await quota.settle(subject, memory_result.usage)
-            # 记录只覆盖这次模型调用: 之后的记忆合并与好感度更新都不是它的一部分。
             trace.mark_trace(
                 session, usage=memory_result.usage, output=str(memory_result.output)
             )
@@ -163,31 +340,29 @@ async def update_user_memory(
         finally:
             trace.finish_trace(session)
 
-        logger.debug(f"Agent memory history: {memory_result.output}")
         result = memory_result.output
-        try:
-            affection_change = result.get_affection_change()
-            if affection_change != 0:
-                affection_change += random.randint(-2, 2)
-        except ValueError:
-            raise ModelRetry(
-                "Invalid affection change value from agent, please provide 'affection_option' and 'affection_change_amplitude' fields correctly."
-                "The 'affection_option' should be one of 'increase', 'decrease', or 'no_change'."
-                "The 'affection_change_amplitude' should be one of 'small', 'medium', or 'large'."
-            )
-        try:
-            if affection_change != 0:
+        logger.debug(f"User memory consolidation result for {user_id}: {result}")
+
+        affection_change = result.get_affection_change()
+        if affection_change != 0:
+            affection_change += random.randint(-2, 2)
+            try:
                 await affection.update_user_affection(user_id, affection_change)
-        except Exception as e:
-            logger.exception(f"Error updating user affection: {e}")
-        new_memory = result.get_memory()
-        for field in datatype.ChatMemoryy.model_fields:
-            old_value = getattr(old_memory, field, None) if old_memory else None
-            merged = _merge_memory_field(old_value, getattr(new_memory, field, None))
-            setattr(new_memory, field, merged)
-        await memttlcache.set(
-            state.memory_key(user_id),
-            new_memory,
-            ttl=86400 * 30,  # 30 days
-        )
+            except Exception as e:
+                logger.exception(f"Error updating user affection: {e}")
+
+        if result.profile_changed:
+            new_profile = result.apply_to(old_profile)
+            if new_profile.is_empty():
+                await database.delete_user_memory_row(user_id)
+            else:
+                await database.upsert_user_memory(
+                    user_id,
+                    _serialize_profile_for_db(
+                        new_profile,
+                        previous_raw=prev_raw,
+                        previous_profile=old_profile,
+                    ),
+                    turns_delta=turns_count,
+                )
         return True

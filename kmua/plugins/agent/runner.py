@@ -447,6 +447,30 @@ async def _run_agent_impl(
                     )
                 if coverage_meta is not None:
                     await advance_prompt_coverage(chat_id, user_id, coverage_meta)
+                if not deps.is_scheduled_run and full_output and message is not None:
+                    try:
+                        from kmua.plugins.agent import memory as memory_plugin
+
+                        is_group = bool(
+                            message.chat and message.chat.type in GROUP_CHAT_TYPES
+                        )
+                        chat_name = (
+                            (getattr(message.chat, "title", None) or f"chat {chat_id}")
+                            if is_group
+                            else ""
+                        )
+                        memory_plugin.record_dialogue_turn(
+                            user_id=user_id,
+                            chat_id=chat_id,
+                            chat_name=chat_name,
+                            is_group=is_group,
+                            user_text=message.text or message.caption or "",
+                            bot_reply=full_output,
+                            subject=subject,
+                            date=getattr(message, "date", None),
+                        )
+                    except Exception as e:
+                        logger.debug(f"record_dialogue_turn skipped: {e}")
                 log_run_cache_stats(use_model.model_name, agent_run.usage)
         finally:
             if ctx is not None and ctx_owned:

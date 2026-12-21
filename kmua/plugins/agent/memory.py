@@ -1,12 +1,13 @@
+from __future__ import annotations
+
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import pyrogram
-from pyrogram.client import Client
-
 from pydantic_ai.usage import RunUsage
+from pyrogram.client import Client
 
 from kmua import common, database, enums
 from kmua.common.memory_store import memttlcache
@@ -16,33 +17,44 @@ from kmua.logger import logger
 from kmua.plugins.agent import quota, state
 from kmua.plugins.agent.user_memory import update_user_memory
 
-from .agent import memory_agent, powermemory
-from .myfilter import (
-    base_filter,
-    mention_me_filter,
-    not_bottle_reply_filter,
-    reply_me_filter,
-)
 from .whitelist import is_chat_allowed
 
-_AGENT_MEMORY_TRIGGER_COUNT = 100
+
+def _get_memory_agent():
+    from . import agent as agent_module
+
+    return agent_module.memory_agent
+
+
+def _get_powermemory():
+    from . import agent as agent_module
+
+    return agent_module.powermemory
+
+# Paired user<->assistant dialogue trigger parameters for personal portrait memory.
+_USER_MEMORY_TURN_TRIGGER = 20
+_USER_MEMORY_IDLE_MIN_TURNS = 5
+_USER_MEMORY_IDLE_SECONDS = 1800  # 30 minutes idle flush
+_USER_MEMORY_COOLDOWN_SECONDS = 3600  # at most 1 background consolidation per hour
+_USER_MEMORY_MAX_BUFFERED_TURNS = 30
+_TURN_USER_TEXT_MAX_CHARS = 500
+_TURN_BOT_REPLY_MAX_CHARS = 400
+
 # Pyrogram stops dispatching within a group after the first matching handler.
-# These paths overlap on group messages, so each memory path needs its own group.
 _MEMORY_HANDLER_GROUP = 100
-_AGENT_MEMORY_HANDLER_GROUP = 101
 _GROUP_MEMORY_HANDLER_GROUP = 102
 
 # Chats/users whose background memory update is currently running.
 _group_memory_inflight_chats: set[int] = set()
 _user_memory_inflight: set[int] = set()
-_agent_memory_inflight: set[int] = set()
+_dialogue_memory_inflight: set[int] = set()
 
-# Process-local bounded buffers so ordinary group messages append in O(1)
-# instead of pickle-deserializing and re-serializing 100-item lists in
-# memttlcache/Redis on every single message (O(N^2) serialization I/O).
+# Process-local bounded buffers so ordinary messages append in O(1).
 _MAX_MEMORY_BUCKETS = 4096
 _user_messages_buf: OrderedDict[int, list["UserMessageGlobal"]] = OrderedDict()
-_agent_messages_buf: OrderedDict[int, list["AgentMessage"]] = OrderedDict()
+_dialogue_turns_buf: OrderedDict[int, list["DialogueTurn"]] = OrderedDict()
+_dialogue_last_subject: dict[int, quota.Subject] = {}
+_dialogue_idle_timers: dict[int, asyncio.TimerHandle] = {}
 _group_messages_buf: OrderedDict[int, list["GroupMessage"]] = OrderedDict()
 
 
@@ -50,12 +62,29 @@ def _get_buffer[T](buf: OrderedDict[int, list[T]], key: int) -> list[T]:
     items = buf.get(key)
     if items is None:
         if len(buf) >= _MAX_MEMORY_BUCKETS:
-            buf.popitem(last=False)
+            evicted_key, _ = buf.popitem(last=False)
+            if buf is _dialogue_turns_buf:
+                _cancel_idle_timer(evicted_key)
+                _dialogue_last_subject.pop(evicted_key, None)
         items = []
         buf[key] = items
     else:
         buf.move_to_end(key)
     return items
+
+
+def _cancel_idle_timer(user_id: int) -> None:
+    handle = _dialogue_idle_timers.pop(user_id, None)
+    if handle is not None:
+        handle.cancel()
+
+
+def clear_pending_user_turns(user_id: int) -> None:
+    """Drop buffered dialogue turns and cancel any scheduled idle flush for `user_id`."""
+    _cancel_idle_timer(user_id)
+    _dialogue_turns_buf.pop(user_id, None)
+    _dialogue_last_subject.pop(user_id, None)
+    _user_messages_buf.pop(user_id, None)
 
 
 _GROUP_MEMORY_MAX_CHARS = 2000
@@ -65,17 +94,21 @@ _GROUP_MEMORY_PREFIX = "群聊消息记录:\n"
 @dataclass
 class UserMessageGlobal:
     chat_id: int
+    chat_name: str
+    is_group: bool
     message_id: int
+    date: datetime
     text: str
 
 
 @dataclass
-class AgentMessage:
+class DialogueTurn:
     chat_id: int
     chat_name: str
     is_group: bool
     date: datetime
-    text: str
+    user_text: str
+    bot_reply: str
 
 
 @dataclass
@@ -159,33 +192,182 @@ async def _base_memory_filter_func(
 
 
 base_memory_filter = pyrogram.filters.create(_base_memory_filter_func)
-
-agent_memory_filter = (
-    base_memory_filter
-    & base_filter
-    & (reply_me_filter | pyrogram.filters.private | mention_me_filter)
-    & not_bottle_reply_filter
-)
-
 group_memory_filter = base_memory_filter & pyrogram.filters.group
 
 
-def format_user_messages(messages: list[AgentMessage]) -> str:
-    """按聊天分组、带时间戳的紧凑格式, 供 memory agent 阅读。"""
+def format_dialogue_turns(turns: list[DialogueTurn]) -> str:
+    """Format paired user/AI dialogue turns grouped by chat with UTC timestamps."""
+    if not turns:
+        return ""
+    grouped: dict[int, list[DialogueTurn]] = {}
+    for turn in turns:
+        grouped.setdefault(turn.chat_id, []).append(turn)
+    parts: list[str] = ["用户与你的双向对话记录(按聊天分组, 时间为 UTC):"]
+    for chat_turns in grouped.values():
+        first = chat_turns[0]
+        header = "私聊" if not first.is_group else f"群聊「{first.chat_name}」"
+        parts.append(f"[{header}]")
+        for turn in chat_turns:
+            u_text = turn.user_text.replace("\n", " ").strip()
+            b_text = turn.bot_reply.replace("\n", " ").strip()
+            parts.append(f"  {turn.date:%Y-%m-%d %H:%M} 用户: {u_text}")
+            if b_text:
+                parts.append(f"  {turn.date:%Y-%m-%d %H:%M} 你(AI): {b_text}")
+    return "\n".join(parts)
+
+
+def format_cross_group_messages(messages: list[UserMessageGlobal]) -> str:
+    """Format passive cross-group user messages grouped by chat with UTC timestamps."""
     if not messages:
         return ""
-    grouped: dict[int, list[AgentMessage]] = {}
+    grouped: dict[int, list[UserMessageGlobal]] = {}
     for msg in messages:
         grouped.setdefault(msg.chat_id, []).append(msg)
-    parts: list[str] = ["用户与 AI 的聊天记录(按聊天分组, 时间为 UTC):"]
+    parts: list[str] = ["用户在群聊中的近期发言记录(按聊天分组, 时间为 UTC):"]
     for msgs in grouped.values():
         first = msgs[0]
         header = "私聊" if not first.is_group else f"群聊「{first.chat_name}」"
         parts.append(f"[{header}]")
         for msg in msgs:
-            text = msg.text.replace("\n", " ")
-            parts.append(f"  {msg.date:%Y-%m-%d %H:%M} {text}")
+            text = msg.text.replace("\n", " ").strip()
+            parts.append(f"  {msg.date:%Y-%m-%d %H:%M} 用户: {text}")
     return "\n".join(parts)
+
+
+def _restore_dialogue_batch(user_id: int, batch: list[DialogueTurn]) -> None:
+    buf = _get_buffer(_dialogue_turns_buf, user_id)
+    if len(buf) < _USER_MEMORY_MAX_BUFFERED_TURNS:
+        buf[:] = (batch + buf)[-_USER_MEMORY_MAX_BUFFERED_TURNS:]
+
+
+async def _run_dialogue_memory_update(
+    user_id: int,
+    batch: list[DialogueTurn],
+    subject: quota.Subject,
+    cooldown_key: str,
+) -> None:
+    try:
+        updated = False
+        mem_agent = _get_memory_agent()
+        if mem_agent is not None:
+            formatted = format_dialogue_turns(batch)
+            updated = await update_user_memory(
+                mem_agent,
+                formatted,
+                user_id,
+                subject,
+                turns_count=len(batch),
+            )
+        if updated:
+            await memttlcache.set(
+                cooldown_key, True, ttl=_USER_MEMORY_COOLDOWN_SECONDS
+            )
+        else:
+            _restore_dialogue_batch(user_id, batch)
+    except Exception as e:
+        logger.warning(
+            f"dialogue user memory update failed for {user_id}: "
+            f"{e.__class__.__name__} - {e}"
+        )
+        _restore_dialogue_batch(user_id, batch)
+    finally:
+        _dialogue_memory_inflight.discard(user_id)
+
+
+async def flush_user_dialogue_turns(user_id: int) -> bool:
+    """Attempt to dispatch buffered dialogue turns for `user_id` to `memory_agent`."""
+    _cancel_idle_timer(user_id)
+    if _get_memory_agent() is None:
+        return False
+    if user_id in _dialogue_memory_inflight:
+        return False
+    buf = _dialogue_turns_buf.get(user_id)
+    if not buf:
+        return False
+    subject = _dialogue_last_subject.get(user_id)
+    if subject is None:
+        return False
+
+    cooldown_key = state.agent_memory_update_key(user_id)
+    if await memttlcache.get(cooldown_key):
+        return False
+
+    batch = list(buf[-_USER_MEMORY_MAX_BUFFERED_TURNS:])
+    buf.clear()
+    _dialogue_memory_inflight.add(user_id)
+    common.spawn(
+        _run_dialogue_memory_update(user_id, batch, subject, cooldown_key),
+        name=f"dialogue-memory-{user_id}",
+    )
+    return True
+
+
+def _schedule_idle_flush(user_id: int) -> None:
+    _cancel_idle_timer(user_id)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    def _on_idle() -> None:
+        _dialogue_idle_timers.pop(user_id, None)
+        common.spawn(
+            flush_user_dialogue_turns(user_id),
+            name=f"dialogue-memory-idle-{user_id}",
+        )
+
+    _dialogue_idle_timers[user_id] = loop.call_later(
+        _USER_MEMORY_IDLE_SECONDS, _on_idle
+    )
+
+
+def record_dialogue_turn(
+    *,
+    user_id: int,
+    chat_id: int,
+    chat_name: str,
+    is_group: bool,
+    user_text: str,
+    bot_reply: str,
+    subject: quota.Subject,
+    date: datetime | None = None,
+) -> None:
+    """Record one completed user<->AI turn and trigger portrait consolidation.
+
+    Dispatches immediately when `_USER_MEMORY_TURN_TRIGGER` turns accumulate,
+    or after `_USER_MEMORY_IDLE_SECONDS` of silence once at least
+    `_USER_MEMORY_IDLE_MIN_TURNS` turns are buffered.
+    """
+    if not app_config.agent or _get_memory_agent() is None:
+        return
+    clean_user = (user_text or "").strip()[:_TURN_USER_TEXT_MAX_CHARS]
+    clean_bot = (bot_reply or "").strip()[:_TURN_BOT_REPLY_MAX_CHARS]
+    if not clean_user:
+        return
+
+    turns = _get_buffer(_dialogue_turns_buf, user_id)
+    turns.append(
+        DialogueTurn(
+            chat_id=chat_id,
+            chat_name=chat_name,
+            is_group=is_group,
+            date=date or datetime.now(UTC),
+            user_text=clean_user,
+            bot_reply=clean_bot,
+        )
+    )
+    if len(turns) > _USER_MEMORY_MAX_BUFFERED_TURNS:
+        turns[:] = turns[-_USER_MEMORY_MAX_BUFFERED_TURNS:]
+    _dialogue_last_subject[user_id] = subject
+
+    if len(turns) >= _USER_MEMORY_TURN_TRIGGER:
+        _cancel_idle_timer(user_id)
+        common.spawn(
+            flush_user_dialogue_turns(user_id),
+            name=f"dialogue-memory-flush-{user_id}",
+        )
+    elif len(turns) >= _USER_MEMORY_IDLE_MIN_TURNS:
+        _schedule_idle_flush(user_id)
 
 
 async def _run_user_memory_update(
@@ -197,12 +379,14 @@ async def _run_user_memory_update(
 ) -> None:
     try:
         updated = False
-        if memory_agent is not None:
-            updated = await update_user_memory(memory_agent, texts, user_id, subject)
+        mem_agent = _get_memory_agent()
+        if mem_agent is not None:
+            updated = await update_user_memory(
+                mem_agent, texts, user_id, subject, turns_count=len(batch)
+            )
         if updated:
             await memttlcache.set(last_update_key, True, ttl=3600)
         else:
-            # Keep the attempted batch for retry when update skipped/failed.
             buf = _get_buffer(_user_messages_buf, user_id)
             if len(buf) < 100:
                 buf[:] = (batch + buf)[-100:]
@@ -211,36 +395,11 @@ async def _run_user_memory_update(
             f"cross-group user memory update failed for {user_id}: "
             f"{e.__class__.__name__} - {e}"
         )
+        buf = _get_buffer(_user_messages_buf, user_id)
+        if len(buf) < 100:
+            buf[:] = (batch + buf)[-100:]
     finally:
         _user_memory_inflight.discard(user_id)
-
-
-async def _run_agent_memory_update(
-    user_id: int,
-    formatted: str,
-    subject: quota.Subject,
-    last_update_key: str,
-    batch: list[AgentMessage],
-) -> None:
-    try:
-        updated = False
-        if memory_agent is not None:
-            updated = await update_user_memory(
-                memory_agent, formatted, user_id, subject
-            )
-        if updated:
-            await memttlcache.set(last_update_key, True, ttl=3600)
-        else:
-            buf = _get_buffer(_agent_messages_buf, user_id)
-            if len(buf) < _AGENT_MEMORY_TRIGGER_COUNT:
-                buf[:] = (batch + buf)[-_AGENT_MEMORY_TRIGGER_COUNT:]
-    except Exception as e:
-        logger.warning(
-            f"agent user memory update failed for {user_id}: "
-            f"{e.__class__.__name__} - {e}"
-        )
-    finally:
-        _agent_memory_inflight.discard(user_id)
 
 
 async def _run_group_memory_update(
@@ -249,6 +408,7 @@ async def _run_group_memory_update(
     subject: quota.Subject,
     last_update_key: str,
 ) -> None:
+    powermemory = _get_powermemory()
     assert powermemory is not None
     chunks = _group_memory_chunks(batch_messages)
     logger.debug(
@@ -313,26 +473,31 @@ async def record_memory(client: Client, message: pyrogram.types.Message):
         chat_config = await database.get_chat_config(chat.id)
         if not chat_config.ai_reply:
             return
+        chat_name = chat.title or f"chat {chat.id}"
+    else:
+        chat_name = ""
 
     user_messages = _get_buffer(_user_messages_buf, user.id)
     user_messages.append(
         UserMessageGlobal(
             chat_id=chat.id,
+            chat_name=chat_name,
+            is_group=in_group,
             message_id=message.id,
+            date=message.date or datetime.now(UTC),
             text=text,
         )
     )
     if len(user_messages) > 100:
         batch = user_messages[-100:]
         user_messages[:] = batch
-        # 每个用户每小时最多成功更新一次记忆
         last_update_key = state.user_memory_update_key(user.id)
         if user.id not in _user_memory_inflight and not await memttlcache.get(
             last_update_key
         ):
             _user_memory_inflight.add(user.id)
             user_messages.clear()
-            texts = "\n".join(um.text for um in batch)
+            texts = format_cross_group_messages(batch)
             common.spawn(
                 _run_user_memory_update(
                     user.id,
@@ -345,68 +510,11 @@ async def record_memory(client: Client, message: pyrogram.types.Message):
             )
 
 
-@Client.on_message(agent_memory_filter, group=_AGENT_MEMORY_HANDLER_GROUP)
-async def record_agent_memory(client: Client, message: pyrogram.types.Message):
-    if not app_config.agent:
-        return
-    user = message.from_user
-    chat = message.chat
-    text = message.caption or message.text
-    assert (
-        user is not None
-        and chat is not None
-        and text is not None
-        and user.id is not None
-        and chat.id is not None
-    ), "Invalid message state in record_agent_memory"
-    if not is_chat_allowed(chat.id):
-        return
-    in_group = chat.type in GROUP_CHAT_TYPES
-    if in_group:
-        chat_config = await database.get_chat_config(chat.id)
-        if not chat_config.ai_reply:
-            return
-        chat_name = chat.title or f"chat {chat.id}"
-    else:
-        chat_name = ""
-
-    agent_messages = _get_buffer(_agent_messages_buf, user.id)
-    agent_messages.append(
-        AgentMessage(
-            chat_id=chat.id,
-            chat_name=chat_name,
-            is_group=in_group,
-            date=message.date or datetime.now(UTC),
-            text=text,
-        )
-    )
-    if len(agent_messages) >= _AGENT_MEMORY_TRIGGER_COUNT:
-        batch = agent_messages[-_AGENT_MEMORY_TRIGGER_COUNT:]
-        agent_messages[:] = batch
-        # 每个用户每小时最多成功更新一次记忆
-        last_update_key = state.agent_memory_update_key(user.id)
-        if user.id not in _agent_memory_inflight and not await memttlcache.get(
-            last_update_key
-        ):
-            _agent_memory_inflight.add(user.id)
-            agent_messages.clear()
-            common.spawn(
-                _run_agent_memory_update(
-                    user.id,
-                    format_user_messages(batch),
-                    quota.subject_of(message),
-                    last_update_key,
-                    batch,
-                ),
-                name=f"agent-memory-{user.id}",
-            )
-
-
 @Client.on_message(group_memory_filter, group=_GROUP_MEMORY_HANDLER_GROUP)
 async def record_group_memory(client: Client, message: pyrogram.types.Message):
     if not app_config.agent or not app_config.agent_group_memory:
         return
-    if powermemory is None:
+    if _get_powermemory() is None:
         return
     user = message.from_user
     chat = message.chat
@@ -420,7 +528,6 @@ async def record_group_memory(client: Client, message: pyrogram.types.Message):
     ), "Invalid message state in record_group_memory"
     if not is_chat_allowed(chat.id):
         return
-    # 利用缓存的 chat config，避免重复 DB 查询
     chat_config = await database.get_chat_config(chat.id)
     if not chat_config.ai_reply or not chat_config.group_memory_enabled:
         return
@@ -438,15 +545,12 @@ async def record_group_memory(client: Client, message: pyrogram.types.Message):
     )
     if len(group_messages) > 100:
         batch_messages = group_messages[-100:]
-        # 每个群组每小时最多通过此函数更新一次记忆
         last_update_key = state.group_memory_update_key(chat.id)
         last_updated = await memttlcache.get(last_update_key)
         subject = quota.Subject(user_id=None, chat_id=chat.id, in_group=True)
         if last_updated or chat.id in _group_memory_inflight_chats:
             group_messages.clear()
         elif not await quota.can_start(subject):
-            # 群没额度就别总结, 静默跳过: 保留这批消息(截到最近 100 条), 等有额度时再补,
-            # 也不消耗"每小时一次"的名额。
             logger.debug(f"Skip group memory update for chat {chat.id}: no quota")
             group_messages[:] = batch_messages
         else:
