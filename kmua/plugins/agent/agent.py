@@ -35,7 +35,12 @@ from . import (
 from .history import compact_history
 from .model_log import ModelActivityLog
 from .output import TypingKeepAlive
-from .prompt import _download_media_with_timeout, build_ctx_info, get_input_prompt
+from .prompt import (
+    _download_media_with_timeout,
+    build_ctx_info,
+    get_input_prompt,
+    get_user_affection_prompt,
+)
 from .runner import (
     get_chat_model_override,
     get_chat_prompt_override,
@@ -1140,6 +1145,9 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
         prompt_override = await get_chat_prompt_override(chat_id)
         if prompt_override:
             instructions = prompt_override
+        affection_prompt = await get_user_affection_prompt(user_data.id)
+        if affection_prompt:
+            instructions = f"{instructions}\n\n{affection_prompt}" if instructions else affection_prompt
         ctx_info = await build_ctx_info(
             message=message,
             user=user,

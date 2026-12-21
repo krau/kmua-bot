@@ -781,7 +781,7 @@ async def build_group_prompt(
         if ctx.memory_about_user is not None:
             memory_text = ctx.memory_about_user.to_text(is_group_chat=ctx.is_group_chat)
             if memory_text:
-                current_lines.append(f"关于用户的记忆: ({memory_text})")
+                current_lines.append(f"<user_profile>\n{memory_text}\n</user_profile>")
         if ctx.gift_context:
             current_lines.append(f"最近礼物与效果: {ctx.gift_context}")
         if ctx.append_prompt:

@@ -11,7 +11,11 @@ from kmua.common.utils import GROUP_CHAT_TYPES, is_explicit_reply
 from kmua.config import app_config
 from kmua.logger import logger
 from kmua.plugins.agent import datatype, jev, provider, quota, state, trace
-from kmua.plugins.agent.prompt import build_ctx_info, get_input_prompt
+from kmua.plugins.agent.prompt import (
+    build_ctx_info,
+    get_input_prompt,
+    get_user_affection_prompt,
+)
 from kmua.plugins.agent.runner import (
     get_chat_model_override,
     run_agent,
@@ -297,6 +301,9 @@ Bot回复: {bot_full_output}
         chat_prompt = await memttlcache.get(state.chat_prompt_override_key(chat.id))
         if chat_prompt:
             instructions = chat_prompt
+        affection_prompt = await get_user_affection_prompt(user_data.id)
+        if affection_prompt:
+            instructions = f"{instructions}\n\n{affection_prompt}" if instructions else affection_prompt
         history: list[ModelMessage] = await memttlcache.get(
             state.history_key(chat.id, user.id), []
         )

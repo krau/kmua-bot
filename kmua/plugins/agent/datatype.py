@@ -468,7 +468,7 @@ class ContextInfo:
                 is_group_chat=self.is_group_chat
             )
             if memory_text:
-                parts.append(f"关于用户的画像与记忆:\n{memory_text}")
+                parts.append(f"<user_profile>\n{memory_text}\n</user_profile>")
         if self.gift_context:
             parts.append(f"最近礼物与效果: {self.gift_context}")
         if self.append_prompt:

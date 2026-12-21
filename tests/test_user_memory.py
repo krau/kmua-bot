@@ -62,6 +62,8 @@ async def memory_db(monkeypatch):
             state.memory_key(uid),
             f"user_memory_update_throttle:{uid}",
             state.agent_memory_update_key(uid),
+            f"gift_recent_event:{uid}",
+            f"gift_active_buffs:{uid}",
         ):
             await common.memttlcache.delete(key)
 
@@ -407,3 +409,67 @@ async def test_focus_soft_expiry_touch_renewal_and_dormant_eviction(memory_db) -
     assert removed == 1
     assert await database.get_user_memory_row(2002) is None
     assert await database.get_user_memory_row(1001) is not None
+
+
+async def test_portrait_reinjected_after_handoff_compaction(memory_db) -> None:
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+    from pydantic_ai_harness.compaction._summary import summary_request
+
+    from kmua.plugins.agent import prompt as agent_prompt
+
+    await user_memory.store_user_memory_fact(1001, "identity", "叫小爱")
+    fake_user = SimpleNamespace(id=1001, full_name="Alice", username="alice")
+    fake_user_data = SimpleNamespace(
+        id=1001,
+        full_name="Alice",
+        username="alice",
+        user_config=SimpleNamespace(lang="zh-CN"),
+    )
+
+    # 1. Empty history (first turn): injects <user_profile> and user_data, no append_prompt.
+    c1 = await agent_prompt.build_ctx_info(
+        message=None,  # type: ignore[arg-type]
+        user=fake_user,  # type: ignore[arg-type]
+        user_data=fake_user_data,
+        history=[],
+        is_group_chat=False,
+    )
+    assert c1 is not None and c1.append_prompt is None
+    assert "<user_profile>" in c1.to_text() and "叫小爱" in c1.to_text()
+
+    # 2. Normal follow-up turn (no compaction): returns None (preserves KV cache).
+    normal_hist = [ModelRequest(parts=[UserPromptPart(content="hello")])]
+    c2 = await agent_prompt.build_ctx_info(
+        message=None,  # type: ignore[arg-type]
+        user=fake_user,  # type: ignore[arg-type]
+        user_data=fake_user_data,
+        history=normal_hist,
+        is_group_chat=False,
+    )
+    assert c2 is None
+
+    # 3. Right after handoff compaction: automatically re-injects <user_profile> once!
+    compacted_hist = [summary_request("Earlier chat summary")]
+    c3 = await agent_prompt.build_ctx_info(
+        message=None,  # type: ignore[arg-type]
+        user=fake_user,  # type: ignore[arg-type]
+        user_data=fake_user_data,
+        history=compacted_hist,
+        is_group_chat=False,
+    )
+    assert c3 is not None and c3.user_data is None
+    assert "<user_profile>" in c3.to_text() and "叫小爱" in c3.to_text()
+
+    # 4. Subsequent turn after <user_profile> was already re-injected: stops repeating!
+    post_reinject_hist = [
+        summary_request("Earlier chat summary"),
+        ModelRequest(parts=[UserPromptPart(content=f"{c3.to_text()}\n继续聊")]),
+    ]
+    c4 = await agent_prompt.build_ctx_info(
+        message=None,  # type: ignore[arg-type]
+        user=fake_user,  # type: ignore[arg-type]
+        user_data=fake_user_data,
+        history=post_reinject_hist,
+        is_group_chat=False,
+    )
+    assert c4 is None

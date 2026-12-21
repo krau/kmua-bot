@@ -163,6 +163,41 @@ def get_agent_affection_prompt(rank: float) -> str | None:
     return None
 
 
+async def get_user_affection_prompt(user_id: int) -> str | None:
+    """Resolve the static admin-configured affection prompt for `user_id`."""
+    affection_rank = await affection.get_affection_rank(user_id)
+    return get_agent_affection_prompt(affection_rank)
+
+
+def _needs_fresh_portrait(history: list[ModelMessage]) -> bool:
+    """True on the first turn OR on the first turn after handoff compaction.
+
+    Ensures `<user_profile>` is injected once at session start and re-injected
+    once after handoff compaction without repeating on ordinary follow-up turns.
+    """
+    if not history:
+        return True
+    from pydantic_ai_harness.compaction._summary import is_summary_part
+
+    last_summary_idx = -1
+    for idx, msg in enumerate(history):
+        if any(is_summary_part(part) for part in getattr(msg, "parts", ())):
+            last_summary_idx = idx
+    if last_summary_idx == -1:
+        return False
+    # Check whether any message after the latest compaction already injected <user_profile>.
+    for msg in history[last_summary_idx + 1 :]:
+        for part in getattr(msg, "parts", ()):
+            content = getattr(part, "content", None)
+            if isinstance(content, str) and "<user_profile>" in content:
+                return False
+            if isinstance(content, list) and any(
+                isinstance(item, str) and "<user_profile>" in item for item in content
+            ):
+                return False
+    return True
+
+
 _MEDIA_TYPE_LABELS = {
     pyrogram.enums.MessageMediaType.PHOTO: "图片",
     pyrogram.enums.MessageMediaType.VIDEO: "视频",
@@ -658,7 +693,7 @@ async def build_ctx_info(
         gift_parts.append(f"当前生效效果: {buff_str}")
     gift_context = "；".join(gift_parts) if gift_parts else None
 
-    if len(history) != 0:
+    if not _needs_fresh_portrait(history):
         if gift_context is None:
             return None
         return datatype.ContextInfo(
@@ -666,14 +701,19 @@ async def build_ctx_info(
             is_group_chat=is_group_chat,
         )
 
+    is_first_turn = len(history) == 0
     ctx_info = datatype.ContextInfo(
-        user_data=datatype.UserData(
-            user_id=user.id,
-            full_name=user_data.full_name,
-            username=user_data.username,
-            config={"lang": user_data.user_config.lang}
-            if user_data.user_config
-            else None,
+        user_data=(
+            datatype.UserData(
+                user_id=user.id,
+                full_name=user_data.full_name,
+                username=user_data.username,
+                config={"lang": user_data.user_config.lang}
+                if user_data.user_config
+                else None,
+            )
+            if is_first_turn
+            else None
         ),
         gift_context=gift_context,
         is_group_chat=is_group_chat,
@@ -685,11 +725,13 @@ async def build_ctx_info(
     )
     if memory is not None:
         ctx_info.memory_about_user = memory
-    affection_rank = await affection.get_affection_rank(user_data.id)
-    append_prompt = get_agent_affection_prompt(affection_rank)
-    if append_prompt:
-        ctx_info.append_prompt = append_prompt
 
+    if (
+        ctx_info.user_data is None
+        and ctx_info.memory_about_user is None
+        and ctx_info.gift_context is None
+    ):
+        return None
     return ctx_info
 
 
