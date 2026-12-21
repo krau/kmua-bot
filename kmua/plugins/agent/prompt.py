@@ -156,7 +156,7 @@ async def _download_media_with_timeout(
 
 def get_agent_affection_prompt(rank: float) -> str | None:
     prompts = app_config.agent_affection_prompts
-    sorted_ranks = sorted(prompts.keys(), reverse=True)
+    sorted_ranks = sorted(prompts.keys(), key=lambda k: float(k), reverse=True)
     for r in sorted_ranks:
         if rank >= float(r):
             return prompts[r]
@@ -632,13 +632,39 @@ async def build_ctx_info(
     history: list[ModelMessage],
     is_group_chat: bool,
 ) -> datatype.ContextInfo | None:
-    """Build ContextInfo for the current message; None once history is
-    non-empty (ctx_info is only sent at the start of a conversation).
+    """Build ContextInfo for the current turn.
+
+    Full user profile, memory, and affection prompt are included on the first
+    turn (`history` empty). Recent gift / active buff context is always checked
+    so mid-conversation gifts are visible without waiting for `/forget`.
     """
-    if len(history) != 0:
-        return None
     if user.id is None:
         return None
+
+    from kmua.gift import effects as gift_effects
+
+    gift_parts: list[str] = []
+    recent_gift = await gift_effects.get_recent_gift(user.id)
+    if recent_gift is not None:
+        gift_parts.append(
+            f"用户刚刚送了你一件「{recent_gift.rarity_name}·{recent_gift.emoji}{recent_gift.display_name}」"
+        )
+    active_buffs = await gift_effects.get_active_buffs(user.id)
+    if active_buffs:
+        buff_str = "、".join(
+            f"{b.name}({b.summary}, 剩余{max(1, b.remaining_seconds // 60)}分钟)"
+            for b in active_buffs
+        )
+        gift_parts.append(f"当前生效效果: {buff_str}")
+    gift_context = "；".join(gift_parts) if gift_parts else None
+
+    if len(history) != 0:
+        if gift_context is None:
+            return None
+        return datatype.ContextInfo(
+            gift_context=gift_context,
+            is_group_chat=is_group_chat,
+        )
 
     ctx_info = datatype.ContextInfo(
         user_data=datatype.UserData(
@@ -649,6 +675,7 @@ async def build_ctx_info(
             if user_data.user_config
             else None,
         ),
+        gift_context=gift_context,
         is_group_chat=is_group_chat,
     )
     memory = await memttlcache.get(state.memory_key(user.id))
@@ -658,6 +685,7 @@ async def build_ctx_info(
     append_prompt = get_agent_affection_prompt(affection_rank)
     if append_prompt:
         ctx_info.append_prompt = append_prompt
+
     return ctx_info
 
 

@@ -12,17 +12,26 @@ from .models import Base, UserConfig, UserData
 
 
 def affection_bucket(x: int) -> int:
-    if x < -200:
-        return x // 50
-    if x < 200:
-        return x // 2
-    if x < 500:
-        return 100 + (x - 200) // 5
-    if x < 1000:
-        return 160 + (x - 500) // 10
-    if x < 2000:
-        return 210 + (x - 1000) // 20
-    return 260 + (x - 2000) // 50
+    """Strictly monotonic, mirror-symmetric bucketing identical in Python and PG.
+
+    `0` occupies bucket `0` exclusively so `SUM(cnt)` equals total users (for
+    panel stats) while active-user percentile queries simply exclude bucket `0`.
+    """
+    if x == 0:
+        return 0
+    sign = 1 if x > 0 else -1
+    ax = abs(x)
+    if ax < 200:
+        mag = 1 + (ax - 1) // 2
+    elif ax < 500:
+        mag = 101 + (ax - 200) // 5
+    elif ax < 1000:
+        mag = 161 + (ax - 500) // 10
+    elif ax < 2000:
+        mag = 211 + (ax - 1000) // 20
+    else:
+        mag = 261 + (ax - 2000) // 50
+    return sign * mag
 
 
 class AffectionHistogram(Base):
@@ -56,8 +65,8 @@ async def _get_affection_percentile_fast(
 
     bucket = affection_bucket(affection)
 
-    # Single scan over the tiny ~350-row histogram table instead of 3 queries
-    # including a full COUNT(*) scan of the 2.6M-row user_data table.
+    # Single scan over the tiny ~350-row histogram table, excluding bucket 0
+    # (untouched 0-affection users) so active users aren't crushed to 0.1%/99.9%.
     row = (
         await session.execute(
             sqlalchemy.select(
@@ -80,15 +89,21 @@ async def _get_affection_percentile_fast(
                     0,
                 ),
                 sqlalchemy.func.coalesce(sqlalchemy.func.sum(AffectionHistogram.cnt), 0),
-            )
+            ).where(AffectionHistogram.bucket != 0)
         )
     ).one()
-    sum_before, bucket_cnt, total = int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)
+    sum_before, bucket_cnt, active_total = (
+        int(row[0] or 0),
+        int(row[1] or 0),
+        int(row[2] or 0),
+    )
 
-    if total <= 0:
-        return 0.0
+    if active_total <= 0:
+        return 0.5
+    if bucket == 0:
+        return min(1.0, max(0.0, float(sum_before) / active_total))
 
-    return min(1.0, max(0.0, (float(sum_before) + bucket_cnt * 0.5) / total))
+    return min(1.0, max(0.0, (float(sum_before) + bucket_cnt * 0.5) / active_total))
 
 
 @with_session
@@ -101,26 +116,36 @@ async def _get_affection_percentile_fallback(
     if runtime_config.db_is_sqlite:
         stmt = text("""
             SELECT
-                CAST(SUM(CASE WHEN json_extract(config, '$.affection') <= :affection THEN 1 ELSE 0 END) AS REAL)
-                / NULLIF(COUNT(*), 0)
+                CAST(SUM(CASE WHEN COALESCE(CAST(json_extract(config, '$.affection') AS INTEGER), 0) < :affection THEN 1 ELSE 0 END) AS REAL)
+                + 0.5 * CAST(SUM(CASE WHEN COALESCE(CAST(json_extract(config, '$.affection') AS INTEGER), 0) = :affection THEN 1 ELSE 0 END) AS REAL),
+                COUNT(*)
             FROM user_data
+            WHERE COALESCE(CAST(json_extract(config, '$.affection') AS INTEGER), 0) != 0
         """)
     elif runtime_config.db_is_mysql:
         stmt = text("""
-            SELECT COUNT(*) / NULLIF((SELECT COUNT(*) FROM user_data), 0)
+            SELECT
+                SUM(CASE WHEN COALESCE(CAST(JSON_EXTRACT(config, '$.affection') AS SIGNED), 0) < :affection THEN 1 ELSE 0 END)
+                + 0.5 * SUM(CASE WHEN COALESCE(CAST(JSON_EXTRACT(config, '$.affection') AS SIGNED), 0) = :affection THEN 1 ELSE 0 END),
+                COUNT(*)
             FROM user_data
-            WHERE JSON_EXTRACT(config, '$.affection') <= :affection
+            WHERE COALESCE(CAST(JSON_EXTRACT(config, '$.affection') AS SIGNED), 0) != 0
         """)
     else:
         stmt = text("""
             SELECT
-                COUNT(*) FILTER (WHERE (config->>'affection')::int <= :affection)::float
-                / NULLIF(COUNT(*), 0)::float
+                (COUNT(*) FILTER (WHERE COALESCE((config->>'affection')::int, 0) < :affection))::float
+                + 0.5 * (COUNT(*) FILTER (WHERE COALESCE((config->>'affection')::int, 0) = :affection))::float,
+                COUNT(*)
             FROM user_data
+            WHERE COALESCE((config->>'affection')::int, 0) != 0
         """)
 
-    result = await session.execute(stmt, {"affection": affection})
-    return float(result.scalar() or 0.0)
+    row = (await session.execute(stmt, {"affection": affection})).one()
+    weighted, active_total = float(row[0] or 0.0), int(row[1] or 0)
+    if active_total <= 0:
+        return 0.5
+    return min(1.0, max(0.0, weighted / active_total))
 
 
 @with_session
@@ -148,6 +173,32 @@ async def rebuild_histogram(session: AsyncSession | None = None) -> int:
 
     await session.execute(sqlalchemy.delete(AffectionHistogram))
 
+    if runtime_config.db_is_postgres:
+        # Aggregate directly in PostgreSQL instead of streaming millions of rows into Python.
+        await session.execute(
+            text("""
+                INSERT INTO affection_histogram(bucket, cnt)
+                SELECT affection_bucket(COALESCE((config->>'affection')::int, 0)), COUNT(*)
+                FROM user_data
+                GROUP BY 1
+            """)
+        )
+        bucket_num = int(
+            (
+                await session.execute(
+                    sqlalchemy.select(sqlalchemy.func.count()).select_from(
+                        AffectionHistogram
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        await session.execute(
+            text("ALTER TABLE user_data ENABLE TRIGGER trg_update_affection_histogram")
+        )
+        logger.info(f"Histogram rebuilt in PostgreSQL ({bucket_num} buckets)")
+        return bucket_num
+
     result = await session.execute(sqlalchemy.select(UserData.config))
 
     bucket_counts: dict[int, int] = {}
@@ -159,11 +210,6 @@ async def rebuild_histogram(session: AsyncSession | None = None) -> int:
 
     for bucket, cnt in bucket_counts.items():
         session.add(AffectionHistogram(bucket=bucket, cnt=cnt))
-
-    if runtime_config.db_is_postgres:
-        await session.execute(
-            text("ALTER TABLE user_data ENABLE TRIGGER trg_update_affection_histogram")
-        )
 
     logger.info("Histogram rebuilt")
     return len(bucket_counts)
@@ -178,14 +224,19 @@ async def install_postgres_trigger() -> None:
             text("""
         CREATE OR REPLACE FUNCTION affection_bucket(x INT)
         RETURNS INT IMMUTABLE AS $$
+        DECLARE
+            ax INT;
+            mag INT;
         BEGIN
-            IF x < -200 THEN RETURN x / 50;
-            ELSIF x < 200 THEN RETURN x / 2;
-            ELSIF x < 500 THEN RETURN 100 + (x - 200) / 5;
-            ELSIF x < 1000 THEN RETURN 160 + (x - 500) / 10;
-            ELSIF x < 2000 THEN RETURN 210 + (x - 1000) / 20;
-            ELSE RETURN 260 + (x - 2000) / 50;
+            IF x = 0 THEN RETURN 0; END IF;
+            ax := ABS(x);
+            IF ax < 200 THEN mag := 1 + (ax - 1) / 2;
+            ELSIF ax < 500 THEN mag := 101 + (ax - 200) / 5;
+            ELSIF ax < 1000 THEN mag := 161 + (ax - 500) / 10;
+            ELSIF ax < 2000 THEN mag := 211 + (ax - 1000) / 20;
+            ELSE mag := 261 + (ax - 2000) / 50;
             END IF;
+            IF x < 0 THEN RETURN -mag; ELSE RETURN mag; END IF;
         END;
         $$ LANGUAGE plpgsql;
         """)

@@ -57,7 +57,7 @@ async def add_bottle(
     if user is None:
         raise ValueError("User not found")
     config = user.user_config
-    if config.coins < 0:
+    if cost > 0 and config.coins < 0:
         raise ValueError("Not enough coins to throw a bottle")
     if cost > 0:
         config.coins = max(-144 * 16, config.coins - cost)

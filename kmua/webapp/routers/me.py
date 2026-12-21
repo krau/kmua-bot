@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import html
-import random
 
 from fastapi import APIRouter, Path, Query, Request
 from pyrogram.enums import ParseMode
@@ -19,7 +18,7 @@ from kmua.bot.client import client
 from kmua.common import ops
 from kmua.config import app_config
 from kmua.gift import define as gift_define
-from kmua.gift.service import send_gift_to_bot
+from kmua.gift import service as gift_service
 from kmua.i18n import i18n
 from kmua.logger import logger
 from kmua.services import rss as rss_service
@@ -30,9 +29,18 @@ from kmua.webapp.errors import ApiError, ErrorCode, forbidden, not_found
 from kmua.webapp.ratelimit import write_limiter
 from kmua.webapp.schemas import (
     ChatBriefOut,
+    GiftBuffOut,
     GiftCatalogOut,
+    GiftCraftHybridIn,
+    GiftCraftHybridOptionOut,
+    GiftCraftUpgradeIn,
+    GiftCraftUpgradeOptionOut,
+    GiftHerbariumEntryOut,
     GiftOut,
+    GiftOverviewOut,
     GiftPurchaseIn,
+    GiftTransferIn,
+    GiftTransferOut,
     GiftUseOut,
     MeConfigPatch,
     MeOut,
@@ -53,15 +61,27 @@ def gift_out(gift_entry) -> GiftOut:
     try:
         gift_id = gift_define.GiftID(gift_entry.gift_id)
         display = gift_define.get_display_name(gift_id)
+        gdef = gift_define.get_gift_by_id(gift_id)
+        emoji = gdef.emoji
+        category = str(gdef.category)
     except ValueError:
         display = gift_entry.gift_id
+        emoji = "🌸"
+        category = "ritual"
+    sent_at = getattr(gift_entry, "sent_at", None)
     return GiftOut(
         id=gift_entry.id,
         gift_id=gift_entry.gift_id,
         display_name=display,
+        emoji=emoji,
+        category=category,
         rarity=gift_entry.rarity,
         rarity_name=gift_define.get_rarity_display_name(gift_entry.rarity),
+        rarity_emoji=gift_define.get_rarity_emoji(gift_entry.rarity),
         sent_to_bot=gift_entry.sent_to_bot,
+        source=getattr(gift_entry, "source", "shop") or "shop",
+        from_user_id=getattr(gift_entry, "from_user_id", None),
+        sent_at=timestamp(sent_at) if sent_at is not None else None,
         created_at=timestamp(gift_entry.created_at),
     )
 
@@ -414,17 +434,98 @@ async def list_my_gifts(
 
 @router.get("/gifts/catalog", response_model=list[GiftCatalogOut])
 async def list_gift_catalog(user: CurrentUser) -> list[GiftCatalogOut]:
-    del user  # The catalog is public to signed-in users, not to anonymous callers.
+    base_aff = int(user.data.user_config.affection)
+    discount_rate, _ = gift_define.get_shop_discount(base_aff)
     return [
         GiftCatalogOut(
             gift_id=item.id,
             display_name=gift_define.get_display_name(item.id),
+            emoji=item.emoji,
+            category=str(item.category),
             description=item.description,
             comment=item.comment,
-            price=item.price,
+            effect_scaling=item.effect_scaling,
+            purchasable=item.purchasable,
+            price=gift_define.compute_gift_price(item, base_aff),
+            original_price=item.price if discount_rate < 1.0 else None,
         )
-        for item in gift_define.list_all_gifts()
+        for item in gift_define.list_shop_gifts()
     ]
+
+
+@router.get("/gifts/overview", response_model=GiftOverviewOut)
+async def read_gift_overview(user: CurrentUser) -> GiftOverviewOut:
+    ov = await gift_service.get_gift_overview(user.id)
+    return GiftOverviewOut(
+        coins=ov.coins,
+        discount_rate=ov.discount_rate,
+        discount_label=ov.discount_label,
+        pity_count=ov.pity_count,
+        pity_hard_cap=ov.pity_hard_cap,
+        unlocked_count=ov.unlocked_count,
+        total_species=ov.total_species,
+        active_buffs=[
+            GiftBuffOut(
+                key=b.key,
+                gift_id=b.gift_id,
+                name=b.name,
+                summary=b.summary,
+                remaining_seconds=b.remaining_seconds,
+            )
+            for b in ov.active_buffs
+        ],
+        herbarium=[
+            GiftHerbariumEntryOut(
+                gift_id=str(e.gift_id),
+                display_name=e.display_name,
+                emoji=e.emoji,
+                category=e.category,
+                description=e.description,
+                comment=e.comment,
+                effect_scaling=e.effect_scaling,
+                purchasable=e.purchasable,
+                price=e.price,
+                unlocked=e.unlocked,
+                in_bag=e.in_bag,
+                sent_count=e.sent_count,
+                max_rarity=e.max_rarity,
+                max_rarity_name=e.max_rarity_name,
+            )
+            for e in ov.herbarium
+        ],
+        upgrade_options=[
+            GiftCraftUpgradeOptionOut(
+                gift_id=str(u.gift_id),
+                display_name=u.display_name,
+                emoji=u.emoji,
+                from_rarity=u.from_rarity,
+                from_rarity_name=u.from_rarity_name,
+                to_rarity=u.to_rarity,
+                to_rarity_name=u.to_rarity_name,
+                owned_count=u.owned_count,
+                required_count=u.required_count,
+            )
+            for u in ov.upgrade_options
+        ],
+        hybrid_options=[
+            GiftCraftHybridOptionOut(
+                recipe_id=h.recipe.id,
+                name=h.recipe.name,
+                description=h.recipe.description,
+                ingredient_a_name=h.ingredient_a_name,
+                ingredient_b_name=h.ingredient_b_name,
+                min_rarity_name=gift_define.get_rarity_display_name(
+                    int(h.recipe.min_rarity)
+                ),
+                result_display_name=h.result_display_name,
+                result_emoji=h.result_emoji,
+                has_a=h.has_a,
+                has_b=h.has_b,
+                craftable=h.craftable,
+            )
+            for h in ov.hybrid_options
+        ],
+    )
 
 
 @router.post("/gifts/buy", response_model=GiftOut)
@@ -436,26 +537,52 @@ async def buy_gift(
         gift_id = gift_define.GiftID(payload.gift_id)
     except ValueError as e:
         raise ApiError(ErrorCode.GIFT_NOT_FOUND, "Gift not found", 404) from e
-    if gift_id not in gift_define.ALL_GIFTS:
-        # GiftID also contains an internal sentinel used for corrupted legacy rows.
-        # It is intentionally not a purchasable catalog item.
-        raise ApiError(ErrorCode.GIFT_NOT_FOUND, "Gift not found", 404)
-    item = gift_define.get_gift_by_id(gift_id)
-    if user.data.user_config.coins < item.price:
-        raise ApiError(ErrorCode.INSUFFICIENT_COINS, "Not enough coins", 409)
-    gift_entry = await database.buy_gift_for_user(
-        user.id, gift_id, rarity=random.randint(1, 5)
-    )
-    return gift_out(gift_entry)
+    try:
+        res = await gift_service.buy_gift(user.id, gift_id)
+    except ValueError as e:
+        msg = str(e)
+        if msg == "Not enough coins to buy gift":
+            raise ApiError(ErrorCode.INSUFFICIENT_COINS, "Not enough coins", 409) from e
+        raise ApiError(ErrorCode.GIFT_NOT_FOUND, msg, 404) from e
+    return gift_out(res.gift)
+
+
+@router.post("/gifts/craft/upgrade", response_model=GiftOut)
+async def craft_upgrade_gift(
+    request: Request, payload: GiftCraftUpgradeIn, user: CurrentUser
+) -> GiftOut:
+    write_limiter.check(client_key(request, user.id))
+    try:
+        gift_id = gift_define.GiftID(payload.gift_id)
+        minted = await gift_service.craft_upgrade(user.id, gift_id, payload.from_rarity)
+    except ValueError as e:
+        raise ApiError(ErrorCode.GIFT_CRAFT_FAILED, str(e), 409) from e
+    return gift_out(minted)
+
+
+@router.post("/gifts/craft/hybrid", response_model=GiftOut)
+async def craft_hybrid_gift(
+    request: Request, payload: GiftCraftHybridIn, user: CurrentUser
+) -> GiftOut:
+    write_limiter.check(client_key(request, user.id))
+    try:
+        minted = await gift_service.craft_hybrid(user.id, payload.recipe_id)
+    except ValueError as e:
+        raise ApiError(ErrorCode.GIFT_CRAFT_FAILED, str(e), 409) from e
+    return gift_out(minted)
 
 
 @router.post("/gifts/{gift_db_id}/send", response_model=GiftUseOut)
 async def send_gift(request: Request, gift_db_id: int, user: CurrentUser) -> GiftUseOut:
     write_limiter.check(client_key(request, user.id))
     try:
-        result = await send_gift_to_bot(user.id, gift_db_id)
+        result = await gift_service.send_gift_to_bot(user.id, gift_db_id)
     except ValueError as e:
         message = str(e)
+        if "Weekly credit" in message or "Daily credit" in message:
+            raise ApiError(ErrorCode.GIFT_DAILY_LIMIT, message, 429) from e
+        if "currently disabled" in message:
+            raise ApiError(ErrorCode.FEATURE_DISABLED, message, 403) from e
         code = (
             ErrorCode.GIFT_ALREADY_SENT
             if message == "Gift was already sent"
@@ -474,6 +601,35 @@ async def send_gift(request: Request, gift_db_id: int, user: CurrentUser) -> Gif
     gift_entry = await database.get_gift_by_db_id(gift_db_id)
     assert gift_entry is not None
     return GiftUseOut(gift=gift_out(gift_entry), detail=result.detail)
+
+
+@router.post("/gifts/{gift_db_id}/transfer", response_model=GiftTransferOut)
+async def transfer_gift_endpoint(
+    request: Request,
+    gift_db_id: int,
+    payload: GiftTransferIn,
+    user: CurrentUser,
+) -> GiftTransferOut:
+    write_limiter.check(client_key(request, user.id))
+    try:
+        result = await gift_service.transfer_gift(
+            user.id, payload.to_user_id, gift_db_id
+        )
+    except ValueError as e:
+        msg = str(e)
+        if msg == "Recipient user not found":
+            raise ApiError(ErrorCode.USER_NOT_FOUND, msg, 404) from e
+        if msg == "Gift not found":
+            raise ApiError(ErrorCode.GIFT_NOT_FOUND, msg, 404) from e
+        if msg == "This is not your gift":
+            raise ApiError(ErrorCode.FORBIDDEN, msg, 403) from e
+        if msg == "Gift was already sent":
+            raise ApiError(ErrorCode.GIFT_ALREADY_SENT, msg, 409) from e
+        raise ApiError(ErrorCode.VALIDATION_FAILED, msg, 400) from e
+    return GiftTransferOut(
+        gift=gift_out(result.gift),
+        bonus_coins_each=result.bonus_coins_each,
+    )
 
 
 @router.post("/avatar/refresh")

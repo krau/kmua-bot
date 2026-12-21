@@ -122,31 +122,41 @@ async def throw_bottle(client: Client, message: types.Message):
     if db_user is None:
         return
     count: int = 0
+    clover_remaining: int | None = None
     try:
+        from kmua.gift import effects as gift_effects
+
         count = (
             await common.memttlcache.get(f"user:{sender.id}:throw_bottle_count") or 0
         )
+        cost = app_config.cost_throw_bottle_base * (
+            count**app_config.cost_throw_bottle_pow
+        )
+        use_clover = cost > 0 and await gift_effects.has_lucky_clover_charge(sender.id)
+        effective_cost = 0 if use_clover else cost
         coins = db_user.user_config.coins
-        if coins < app_config.cost_throw_bottle_base:
+        if effective_cost > 0 and coins < app_config.cost_throw_bottle_base:
             await message.reply_text(
                 i18n.t("bot.msg.bottle.not_enough_coins", locale=lang)
             )
             return
-        cost = app_config.cost_throw_bottle_base * (
-            count**app_config.cost_throw_bottle_pow
-        )
         await database.add_bottle(
             sender_id=sender.id,
             text=text,
             file_id=file_id,
             media_type=media_type,
-            cost=cost,
+            cost=effective_cost,
         )
+        if use_clover:
+            clover_remaining = await gift_effects.consume_lucky_clover_charge(sender.id)
     except Exception as e:
         await message.reply_text(i18n.t("bot.msg.bottle.throw_failed", locale=lang))
         logger.exception(f"Failed to add bottle: {e}")
         return
-    await message.reply_text(i18n.t("bot.msg.bottle.throw_success", locale=lang))
+    reply_text = i18n.t("bot.msg.bottle.throw_success", locale=lang)
+    if clover_remaining is not None:
+        reply_text += f"\n🍀 幸运草生效：本次免硬币（剩余 {clover_remaining} 次）"
+    await message.reply_text(reply_text)
     await common.memttlcache.set(
         f"user:{sender.id}:throw_bottle_count", count + 1, ttl=600
     )
@@ -190,7 +200,10 @@ async def pick_bottle(client: Client, message: types.Message):
         await message.reply_text(
             i18n.t("bot.msg.bottle.not_enough_coins_to_pick", locale=lang)
         )
+    clover_remaining: int | None = None
     try:
+        from kmua.gift import effects as gift_effects
+
         count = await common.memttlcache.get(f"user:{user.id}:pick_bottle_count") or 0
         cost = app_config.cost_pick_bottle_base * (
             count**app_config.cost_pick_bottle_pow
@@ -202,7 +215,10 @@ async def pick_bottle(client: Client, message: types.Message):
         await common.memttlcache.set(
             f"user:{user.id}:pick_bottle_count", count + 1, ttl=60
         )
-        await database.cost_user_coins(user.id, cost)
+        if cost > 0:
+            clover_remaining = await gift_effects.consume_lucky_clover_charge(user.id)
+            if clover_remaining is None:
+                await database.cost_user_coins(user.id, cost)
     except Exception as e:
         await message.reply_text(i18n.t("bot.msg.bottle.pick_failed", locale=lang))
         logger.exception(f"Failed to pick bottle: {e}")
@@ -297,6 +313,24 @@ async def pick_bottle(client: Client, message: types.Message):
             original_data,
             ttl=86400,
         )
+
+    # Opt-in easter egg: tiny chance (5%, max 1/day) to find a small gift alongside a bottle.
+    try:
+        from kmua.gift import service as gift_service
+
+        dropped = await gift_service.maybe_grant_activity_gift(
+            user.id, "bottle", chance=0.05
+        )
+        notices: list[str] = []
+        if clover_remaining is not None:
+            notices.append(f"🍀 幸运草生效：本次免硬币（剩余 {clover_remaining} 次）")
+        if dropped is not None:
+            label = gift_service.format_gift_label(dropped.gift_id, dropped.rarity)
+            notices.append(f"🎁 捞瓶子时顺手捡到一件 {label}，已放入背包（私聊 /gift 查看）")
+        if notices:
+            await message.reply_text("\n".join(notices))
+    except Exception as e:
+        logger.debug(f"bottle gift hook skipped: {e}")
 
 
 @Client.on_callback_query(filters.regex(r"^throw_back"), group=0)

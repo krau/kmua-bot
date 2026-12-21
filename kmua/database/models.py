@@ -671,6 +671,21 @@ class Gift(Base):
     sent_to_bot: Mapped[bool] = mapped_column(Boolean, default=False)
 
     gift_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="shop",
+        server_default=sa.text("'shop'"),
+    )
+    from_user_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+        index=True,
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

@@ -70,6 +70,20 @@ async def today_waifu(client: PyrogramClient, message: pyrogram.types.Message):
                 waifu=await common.mention_html(waifu),
             )
             waifu_markup = None
+        if not is_got:
+            try:
+                from kmua.gift import service as gift_service
+
+                dropped = await gift_service.maybe_grant_activity_gift(
+                    user.id, "waifu", chance=0.05
+                )
+                if dropped is not None:
+                    label = html.escape(
+                        gift_service.format_gift_label(dropped.gift_id, dropped.rarity)
+                    )
+                    text += f"\n\n🎁 顺手捡到一件 <b>{label}</b>，已放入背包（私聊 /gift 查看）"
+            except Exception as e:
+                logger.debug(f"waifu gift drop skipped: {e}")
         photo = await common.ChatAvatar(waifu.id).get_big_photo()
         if not photo:
             await message.reply_text(

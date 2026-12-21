@@ -578,6 +578,8 @@ class _AppConfig(pydantic.BaseModel):
     coin_add_chance_on_message: float = 0.02
     coin_add_chance_for_quote_user: float = 0.7
     coin_add_chance_for_user_make_quote: float = 0.5
+    # Allow gifts like Amber Time Dew / Stardust Tuberose to grant AI credits (weekly capped).
+    gift_credit_exchange_enabled: bool = True
     coin_add_on_randquote_max_pb: float = 0.4  # 防止某些群组设置过高的主动引用概率
     coin_add_chance_on_randquote: float = 0.5
     coin_add_chance_on_slash: float = 0.05

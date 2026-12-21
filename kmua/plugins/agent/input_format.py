@@ -484,7 +484,7 @@ def _env_header(
     chat = message.chat
     title = getattr(chat, "title", None) or "未知群组"
     lines = [f"# 群聊 - {title}", f"当前时间: {_now_text()}"]
-    if ctx is None:
+    if ctx is None or ctx.user_data is None:
         return "\n".join(lines)
     info_lines = _chat_info_lines(chat)
     if info_lines:
@@ -782,6 +782,8 @@ async def build_group_prompt(
             memory_text = ctx.memory_about_user.to_text(is_group_chat=ctx.is_group_chat)
             if memory_text:
                 current_lines.append(f"关于用户的记忆: ({memory_text})")
+        if ctx.gift_context:
+            current_lines.append(f"最近礼物与效果: {ctx.gift_context}")
         if ctx.append_prompt:
             current_lines.append(f"附加提示: {ctx.append_prompt}")
     current_text = message_plain_text(message)

@@ -124,20 +124,20 @@ class UserMemoryResult(BaseModel):
                 if affection_amplitude is not None:
                     match affection_amplitude:
                         case AffectionChangeAmplitude.SMALL:
-                            affection_change = 10
+                            affection_change = 8
                         case AffectionChangeAmplitude.MEDIUM:
-                            affection_change = 18
+                            affection_change = 16
                         case AffectionChangeAmplitude.LARGE:
-                            affection_change = 30
+                            affection_change = 28
             case AffectionOption.DECREASE:
                 if affection_amplitude is not None:
                     match affection_amplitude:
                         case AffectionChangeAmplitude.SMALL:
-                            affection_change = -10
+                            affection_change = -8
                         case AffectionChangeAmplitude.MEDIUM:
-                            affection_change = -18
+                            affection_change = -16
                         case AffectionChangeAmplitude.LARGE:
-                            affection_change = -30
+                            affection_change = -28
         return affection_change
 
 
@@ -191,6 +191,7 @@ class ContextInfo:
     user_data: UserData | None = None
     memory_about_user: ChatMemoryy | None = None
     append_prompt: str | None = None
+    gift_context: str | None = None
     is_group_chat: bool = False
 
     def to_text(self) -> str:
@@ -211,6 +212,8 @@ class ContextInfo:
             )
             if memory_text:
                 parts.append(f"关于用户的记忆: ({memory_text})")
+        if self.gift_context:
+            parts.append(f"最近礼物与效果: {self.gift_context}")
         if self.append_prompt:
             parts.append(f"附加提示: {self.append_prompt}")
         return "\n".join(parts)

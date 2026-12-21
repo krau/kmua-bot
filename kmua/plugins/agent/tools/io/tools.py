@@ -46,7 +46,7 @@ async def read(
       ?reply_chain_of=<id> for the full reply chain of message <id> (oldest
       ancestor first, <id> last)
     - user://current | user://<id|@username>[/avatar]
-      ?include=affection,memory,coins,marriage,stats,account|all
+      ?include=affection,memory,coins,marriage,gifts,stats,account|all
     - https://example.com — a web page or binary resource
 
     Text targets support start_line/max_lines paging (1-indexed; max_lines up
