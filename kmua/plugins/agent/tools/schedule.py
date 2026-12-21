@@ -135,49 +135,27 @@ async def manage_scheduled_tasks(
     timezone: str | None = None,
     max_runs: int | None = None,
 ) -> str:
-    """Create, list, update, pause, resume, or delete scheduled tasks and reminders.
+    """Manage scheduled tasks and reminders (`create`, `list`, `update`, `pause`, `resume`, `delete`).
 
-    Supports two execution modes:
-    - `mode="message"` (static reminder, 0 token cost): sends `prompt` verbatim
-      to this chat at the scheduled time without invoking the LLM. Use this for
-      simple one-shot or recurring reminders (e.g. "remind me in 30 minutes to
-      join the meeting" or "remind me every night at 23:00 to sleep").
-    - `mode="agent"` (AI task): wakes the background AI agent at the scheduled
-      time to search the web, fetch pages, or synthesize an answer and send the
-      result back to this chat (similar to Gemini Scheduled Actions).
+    Modes:
+    - `message` (0 token): sends `prompt` verbatim; prefer when no live data or AI reasoning is needed.
+    - `agent` (default on create): runs AI with tools; write a self-contained `prompt` (no unresolved
+      pronouns). For conditional alerts, tell the future run to call `EndTurn` if nothing to report.
 
-    IMPORTANT guidelines when creating or updating a task:
-    - Always pick `mode="message"` when no live data or AI reasoning is needed
-      at trigger time; pick `mode="agent"` when the task needs web search,
-      live status checks, or dynamic summarization.
-    - Always resolve relative times (like "tomorrow at 8am" or "in 2 hours")
-      against the current time first (call `time_info` if unsure).
-    - For `mode="agent"`, rewrite `prompt` into a completely self-contained
-      instruction that makes sense without prior conversation history (expand
-      pronouns like "it" or "that repo" into explicit names/URLs).
-    - For `mode="agent"`, if the user only wants to be notified when a condition
-      is met (e.g. "tell me only if there's a new release"), instruct the future
-      run in `prompt` to call `EndTurn` without sending a message when there is nothing to report.
-    - Treat `task_id` as an internal identifier for tool calls; refer to tasks
-      by their title when replying to the user rather than exposing raw IDs.
+    Resolve relative times against current time first (`time_info` if unsure).
+    Refer to tasks by `title` in replies; keep `task_id` internal.
 
     Args:
-        operation: Action to perform: "create", "list", "update", "pause",
-            "resume", or "delete".
-        task_id: Required for "update", "pause", "resume", and "delete".
-        mode: "message" for static text reminders (0 token cost) or "agent" for
-            AI-executed tasks (defaults to "agent" on create if omitted).
-        title: Short human-readable title (required for "create").
-        prompt: Exact reminder text (for mode="message") or self-contained AI
-            instruction (for mode="agent"). Required for "create".
-        schedule_type: "once" for a one-time run, or "cron" for recurring
-            (required for "create").
-        run_at: ISO-8601 datetime string for "once" tasks, e.g.
-            "2026-12-20T09:00:00+08:00" (required when schedule_type="once").
-        cron_expr: Standard 5-field crontab expression (min hour dom mon dow),
-            e.g. "0 8 * * *" for daily at 08:00 (required when schedule_type="cron").
-        timezone: IANA timezone name (defaults to bot config, e.g. "Asia/Shanghai").
-        max_runs: Optional maximum number of executions for recurring tasks.
+        operation: create | list | update | pause | resume | delete.
+        task_id: Required for update, pause, resume, delete.
+        mode: "message" or "agent" (defaults to "agent" on create).
+        title: Short title (required on create).
+        prompt: Verbatim reminder text (`message`) or self-contained instruction (`agent`).
+        schedule_type: "once" or "cron" (required on create).
+        run_at: Future ISO-8601 datetime for "once" (e.g. "2026-12-20T09:00:00+08:00").
+        cron_expr: 5-field crontab for "cron" (e.g. "0 8 * * *").
+        timezone: Optional IANA timezone (e.g. "Asia/Shanghai").
+        max_runs: Optional max executions for "cron".
     """
     user_id = ctx.deps.user_id
     chat_id = ctx.deps.chat_id
