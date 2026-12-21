@@ -29,20 +29,38 @@ from .. import datatype
 _PREVIEW_MAX_CHARS = 70
 _SNIPPET_RADIUS = 80
 _SEARCH_SCAN_LIMIT = 300
+_TURN_TEXT_MAX_CHARS = 1200
 
-# Lines emitted by ContextInfo / prompt wrappers that shouldn't pollute transcripts.
-_DM_CONTEXT_PREFIXES = (
+_USER_PROFILE_TAG_RE = re.compile(
+    r"<user_profile>.*?</user_profile>\s*", re.DOTALL
+)
+
+# Both current 6-field portrait labels and legacy 10-field ChatMemoryy labels
+# (stored in historical `agent_run_events` before the memory v2 refactor).
+_CONTEXT_AND_MEMORY_PREFIXES = (
     "用户信息:",
     "关于用户的画像与记忆:",
     "关于用户的记忆:",
     "最近礼物与效果:",
     "附加提示:",
+    # Current 6-field portrait labels
     "身份称呼:",
     "性格与风格:",
     "兴趣习惯:",
     "近期动态:",
     "与你的关系:",
     "重要备忘:",
+    # Legacy 10-field ChatMemoryy labels (must be stripped from historical runs)
+    "性格:",
+    "对你的态度:",
+    "兴趣爱好:",
+    "正在做的事情:",
+    "工作/职业:",
+    "愿望/目标:",
+    "担忧/烦恼:",
+    "技能/专长:",
+    "与你的经历:",
+    "其他补充信息:",
 )
 
 
@@ -75,8 +93,13 @@ def _flatten_prompt_content(content: Any) -> str:
     return ""
 
 
+def _strip_profile_tags(text: str) -> str:
+    return _USER_PROFILE_TAG_RE.sub("", text)
+
+
 def _clean_group_prompt(raw: str) -> str:
     """Extract only the current user's message from a formatted group prompt."""
+    raw = _strip_profile_tags(raw)
     marker = "## 当前消息"
     idx = raw.find(marker)
     if idx == -1:
@@ -84,11 +107,28 @@ def _clean_group_prompt(raw: str) -> str:
     section = raw[idx + len(marker) :].strip()
     kept: list[str] = []
     in_reply = False
+    in_legacy_memory = False
     for line in section.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
-        if stripped.startswith(("当前用户:", "关于用户的记忆:", "关于用户的画像与记忆:", "最近礼物与效果:", "附加提示:", "消息 ID:", "消息媒体编号:", "reply_chain_depth=")):
+        if in_legacy_memory:
+            if stripped.endswith(")"):
+                in_legacy_memory = False
+            continue
+        if stripped.startswith("关于用户的记忆: ("):
+            if not stripped.endswith(")"):
+                in_legacy_memory = True
+            continue
+        if stripped.startswith(
+            (
+                "当前用户:",
+                "消息 ID:",
+                "消息媒体编号:",
+                "reply_chain_depth=",
+                *_CONTEXT_AND_MEMORY_PREFIXES,
+            )
+        ):
             in_reply = False
             continue
         if stripped == "当前用户所回复的消息:":
@@ -107,29 +147,38 @@ def _clean_group_prompt(raw: str) -> str:
             kept.append(val)
         elif stripped.startswith(("消息媒体:", "消息文件名:", "文件内容:")):
             kept.append(stripped)
-    return "\n".join(kept).strip() or section[:400]
+    return "\n".join(kept).strip()
 
 
 def _clean_dm_prompt(raw: str) -> str:
-    """Strip injected ContextInfo headers from a private-chat prompt block."""
-    lines = raw.splitlines()
+    """Strip injected ContextInfo headers and legacy/new memory blocks from DM prompts."""
+    cleaned = _strip_profile_tags(raw)
+    lines = cleaned.splitlines()
     out: list[str] = []
-    skipping_ctx = False
+    in_legacy_memory = False
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("[当前消息|"):
-            skipping_ctx = True
-            continue
-        if stripped.startswith("[被引用的消息|"):
-            skipping_ctx = False
-            out.append(stripped)
-            continue
-        if skipping_ctx:
-            if not stripped or stripped.startswith(_DM_CONTEXT_PREFIXES):
+        if in_legacy_memory:
+            if stripped.endswith(")") and not stripped.startswith("["):
+                in_legacy_memory = False
                 continue
-            skipping_ctx = False
+            if stripped.startswith(_CONTEXT_AND_MEMORY_PREFIXES):
+                if stripped.endswith(")"):
+                    in_legacy_memory = False
+                continue
+            # Defensive exit if closing paren was truncated before the actual message.
+            in_legacy_memory = False
+
+        if stripped.startswith("[当前消息|"):
+            continue
+        if stripped.startswith("关于用户的记忆: ("):
+            if not stripped.endswith(")"):
+                in_legacy_memory = True
+            continue
+        if stripped.startswith(_CONTEXT_AND_MEMORY_PREFIXES):
+            continue
         out.append(line)
-    return "\n".join(out).strip() or raw.strip()
+    return "\n".join(out).strip()
 
 
 def _clean_user_prompt(raw: str, *, is_group: bool) -> str:
@@ -138,7 +187,14 @@ def _clean_user_prompt(raw: str, *, is_group: bool) -> str:
         return ""
     if "## 当前消息" in text:
         return _clean_group_prompt(text)
-    if "[当前消息|" in text:
+    if (
+        "[当前消息|" in text
+        or "<user_profile>" in text
+        or any(
+            line.strip().startswith(_CONTEXT_AND_MEMORY_PREFIXES)
+            for line in text.splitlines()[:4]
+        )
+    ):
         return _clean_dm_prompt(text)
     if is_group:
         return _clean_group_prompt(text)
@@ -292,10 +348,22 @@ async def _list_sessions(ctx: RunContext[datatype.ContextDeps], rest: str) -> st
     return "\n".join(lines)
 
 
+def _clip_turn_text(text: str, *, clip: bool) -> str:
+    if not clip or len(text) <= _TURN_TEXT_MAX_CHARS:
+        return text
+    omitted = len(text) - _TURN_TEXT_MAX_CHARS
+    return (
+        f"{text[:_TURN_TEXT_MAX_CHARS]}… "
+        f"[已截断 {omitted} 字，完整内容可用 read('session://run/<id>') 查看]"
+    )
+
+
 def _render_session_transcript(
     session_label: str,
     chat_label: str,
     runs_with_events: Sequence[tuple[AgentRun, list[AgentRunEvent]]],
+    *,
+    clip_turns: bool = True,
 ) -> str:
     lines = [
         f"# 会话 {session_label} | 位置: {chat_label} | 共 {len(runs_with_events)} 轮",
@@ -303,8 +371,8 @@ def _render_session_transcript(
     ]
     for idx, (run, events) in enumerate(runs_with_events, start=1):
         ts = _fmt_time(run.started_at)
-        user_text = _extract_user_text(run, events)
-        bot_text = _extract_assistant_text(run, events)
+        user_text = _clip_turn_text(_extract_user_text(run, events), clip=clip_turns)
+        bot_text = _clip_turn_text(_extract_assistant_text(run, events), clip=clip_turns)
         lines.append(f"## 第 {idx} 轮 [{ts} UTC] (run #{run.id}, {run.kind})")
         lines.append(f"用户:\n{user_text or '(无文本/仅媒体)'}")
         if bot_text:
@@ -342,7 +410,10 @@ async def _read_session(
         labels = await _resolve_chat_labels([run.chat_id], user_id)
         chat_label = labels.get(run.chat_id, "未知") if run.chat_id is not None else "未知"
         transcript = _render_session_transcript(
-            run.session_id or f"run/{run.id}", chat_label, [(run, events)]
+            run.session_id or f"run/{run.id}",
+            chat_label,
+            [(run, events)],
+            clip_turns=False,
         )
         if raw:
             return transcript

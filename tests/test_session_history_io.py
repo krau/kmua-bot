@@ -290,3 +290,116 @@ async def test_session_protocol_disabled_when_trace_off(session_db, monkeypatch)
         dm_ctx, ToolDefinition(name="read", description=io_read.__doc__ or "")
     )
     assert dm_def is not None and "session://" not in (dm_def.description or "")
+
+
+async def test_session_strips_legacy_10_field_and_user_profile_memory_and_clips_long_turns(
+    session_db,
+) -> None:
+    t1 = datetime(2026, 12, 21, 9, 0, tzinfo=UTC)
+    long_log = "LOG_LINE_" + ("A" * 1800) + "_TAIL_END"
+    await database.record_trace(
+        [
+            AgentRunDraft(
+                kind="chat",
+                status="ok",
+                session_id="alice_legacy_mem_sess",
+                chat_id=1001,
+                user_id=1001,
+                started_at=t1,
+                finished_at=t1 + timedelta(seconds=1),
+                duration_ms=1000,
+                output_text="好的，帮你看下。",
+                events=(
+                    AgentRunEventDraft(
+                        seq=1,
+                        kind="model_request",
+                        payload={
+                            "messages": [
+                                {
+                                    "kind": "request",
+                                    "parts": [
+                                        {
+                                            "part_kind": "user-prompt",
+                                            "content": (
+                                                "[当前消息|发送者:Alice|消息ID:50]\n"
+                                                "用户信息: 姓名: Alice, 用户名: @alice\n"
+                                                "关于用户的记忆: (性格: 直爽\n"
+                                                "对你的态度: 亲近但爱吐槽 legacy_mem_token\n"
+                                                "兴趣爱好: Minecraft 模组\n"
+                                                "正在做的事情: 折腾机器人\n"
+                                                "工作/职业: 开发者\n"
+                                                "愿望/目标: 买手办\n"
+                                                "担忧/烦恼: 怕代码报错\n"
+                                                "技能/专长: Python\n"
+                                                "与你的经历: 聊过很多次\n"
+                                                "其他补充信息: 爱喝美式)\n"
+                                                "附加提示: 你很喜欢这个用户\n"
+                                                "<user_profile>\n身份称呼: 小爱 new_profile_token\n</user_profile>\n"
+                                                "真正的问题：帮我看看今天的天气"
+                                            ),
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                    ),
+                ),
+            ),
+            AgentRunDraft(
+                kind="chat",
+                status="ok",
+                session_id="alice_legacy_mem_sess",
+                chat_id=1001,
+                user_id=1001,
+                started_at=t1 + timedelta(minutes=1),
+                finished_at=t1 + timedelta(minutes=1, seconds=1),
+                duration_ms=1000,
+                output_text="收到日志。",
+                events=(
+                    AgentRunEventDraft(
+                        seq=1,
+                        kind="model_request",
+                        payload={
+                            "messages": [
+                                {
+                                    "kind": "request",
+                                    "parts": [
+                                        {
+                                            "part_kind": "user-prompt",
+                                            "content": long_log,
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                    ),
+                ),
+            ),
+        ]
+    )
+
+    dm_ctx = _make_ctx(user_id=1001, chat_id=1001, chat_type=ChatType.PRIVATE)
+    transcript = await io_read(dm_ctx, "session://alice_legacy_mem_sess")
+    assert "真正的问题：帮我看看今天的天气" in transcript
+    assert "legacy_mem_token" not in transcript
+    assert "new_profile_token" not in transcript
+    assert "对你的态度:" not in transcript
+    assert "兴趣爱好:" not in transcript
+    assert "工作/职业:" not in transcript
+    # Long turn is clipped in multi-turn session view...
+    assert "已截断" in transcript
+    assert "_TAIL_END" not in transcript
+
+    # ...and search does NOT falsely match stripped legacy or new memory blocks.
+    assert "No past sessions matched" in await io_search(
+        dm_ctx, "legacy_mem_token", path="session://"
+    )
+    assert "No past sessions matched" in await io_search(
+        dm_ctx, "new_profile_token", path="session://"
+    )
+
+    # Reading the single run directly returns the full unclipped message.
+    runs = await database.list_user_session_runs_with_events(1001, "alice_legacy_mem_sess")
+    second_run_id = runs[1][0].id
+    single = await io_read(dm_ctx, f"session://run/{second_run_id}")
+    assert "_TAIL_END" in single
