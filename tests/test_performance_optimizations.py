@@ -509,13 +509,14 @@ async def test_affection_histogram_and_panel_stats_fast_path(temp_db, monkeypatc
     assert st["dashboard"]["user_structure"]["global_admins"] == 1
     assert st["dashboard"]["user_structure"]["real_users"] == 2
 
-    # Populate full histogram and test percentile + Postgres fast path
+    # Populate full histogram and test active-user percentile (bucket 0 excluded)
+    # + Postgres fast path (total users still includes bucket 0)
     async with temp_db() as s:
         async with s.begin():
             s.add(AffectionHistogram(bucket=10, cnt=2))
 
     pct = await aff_db._get_affection_percentile_fast(20)  # bucket 10
-    assert abs(pct - ((1 + 2 * 0.5) / 3)) < 1e-6
+    assert abs(pct - 0.5) < 1e-6
 
     monkeypatch.setattr(runtime_config, "db_is_postgres", True)
     stats_db._stats_cache = None

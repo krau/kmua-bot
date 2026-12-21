@@ -115,7 +115,7 @@ async def update_user_memory(
         throttle_key = f"user_memory_update_throttle:{user_id}"
         if await memttlcache.get(throttle_key):
             logger.debug(
-                f"Skip updating memory for user {user_id} due to 30s rate limit"
+                f"Skip updating memory for user {user_id} due to 300s rate limit"
             )
             return False
         await memttlcache.set(throttle_key, True, ttl=300)
@@ -167,7 +167,8 @@ async def update_user_memory(
         result = memory_result.output
         try:
             affection_change = result.get_affection_change()
-            affection_change += random.randint(-4, 4)
+            if affection_change != 0:
+                affection_change += random.randint(-2, 2)
         except ValueError:
             raise ModelRetry(
                 "Invalid affection change value from agent, please provide 'affection_option' and 'affection_change_amplitude' fields correctly."
