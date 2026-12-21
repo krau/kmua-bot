@@ -385,19 +385,89 @@ async def search(
         return f"Error: {e}"
 
 
+async def _delete_chat_message(
+    ctx: RunContext[datatype.ContextDeps], path: str, rest: str
+) -> str:
+    """Delete a Telegram message in the current chat (`chat://message/<id>`).
+
+    Groups: only the bot's own messages may be deleted.
+    Private chats: both the bot's own and the other user's messages may be deleted.
+    """
+    if ctx.deps.is_scheduled_run:
+        return "Error: Deleting messages is disabled during scheduled runs."
+
+    cleaned = rest.rstrip("/")
+    if cleaned.startswith("/message/"):
+        msg_id_str = cleaned.removeprefix("/message/")
+    elif cleaned.startswith("/messages/"):
+        msg_id_str = cleaned.removeprefix("/messages/")
+    else:
+        return f"Error: Invalid chat:// delete target {path!r}; use chat://message/<message_id>."
+
+    if not msg_id_str.isdigit() or int(msg_id_str) <= 0:
+        return f"Error: Invalid message id in {path!r}; expected a positive integer."
+    msg_id = int(msg_id_str)
+
+    client = ctx.deps.client
+    chat_id = ctx.deps.chat_id
+    msg = await client.get_messages(chat_id, msg_id)
+    if msg is None or getattr(msg, "empty", False):
+        return f"Error: Message {msg_id} not found in this chat."
+
+    msg_chat = getattr(msg, "chat", None)
+    msg_chat_id = getattr(msg_chat, "id", None)
+    if msg_chat_id is not None and msg_chat_id != chat_id:
+        return f"Error: Message {msg_id} does not belong to this chat."
+
+    if not ctx.deps.is_private:
+        bot_id = client.me.id if getattr(client, "me", None) is not None else None
+        if bot_id is None:
+            return "Error: Cannot verify bot identity to delete message in group."
+        sender = getattr(msg, "from_user", None)
+        is_own = bool(
+            getattr(msg, "outgoing", False)
+            or (sender is not None and getattr(sender, "id", None) == bot_id)
+        )
+        if not is_own:
+            return "Error: In group chats, you can only delete your own messages."
+
+    import pyrogram.errors
+
+    try:
+        deleted_count = await client.delete_messages(chat_id, msg_id)
+    except pyrogram.errors.MessageDeleteForbidden:
+        return (
+            f"Error: Telegram refused to delete message {msg_id} "
+            "(it may be too old or lack permission)."
+        )
+    if isinstance(deleted_count, int) and deleted_count <= 0:
+        return f"Error: Could not delete message {msg_id}."
+    return f"Deleted message {msg_id}."
+
+
 async def delete(
     ctx: RunContext[datatype.ContextDeps],
     path: str,
 ) -> str:
-    """Delete a file from the workspace or the persisted set."""
+    """Delete a file or a message in the current chat.
+
+    Protocols:
+    - work://notes/hello.html — delete a file from this chat's workspace
+    - persist://report.txt    — remove a file from the persisted set (chat message stays)
+    - sandbox://tmp.txt       — delete a file from the sandbox
+    - chat://message/<id>     — delete a message in this chat (groups: own messages only; private chats: own or the other user's messages)
+    """
     try:
         protocol, rest = _split_target(path)
     except ValueError as e:
         return f"Error: {e}"
-    denied = _require(protocol, ctx.deps)
-    if denied:
-        return denied
+    if protocol != "chat://":
+        denied = _require(protocol, ctx.deps)
+        if denied:
+            return denied
     try:
+        if protocol == "chat://":
+            return await _delete_chat_message(ctx, path, rest)
         if protocol == "persist://":
             from kmua.database import persistent_file as pf_db
 
@@ -411,7 +481,7 @@ async def delete(
             target.unlink(missing_ok=True)
             return f"Deleted {path}."
         if protocol != "work://":
-            return f"Error: {path} is not deletable; only work://, sandbox:// and persist:// targets can be deleted."
+            return f"Error: {path} is not deletable; only work://, sandbox://, persist:// and chat://message/<id> targets can be deleted."
         await workspace.delete_file(_session_key(ctx), rest)
     except Exception as e:
         logger.error(f"delete error for {path}: {e}")

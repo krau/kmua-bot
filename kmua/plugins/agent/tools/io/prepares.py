@@ -128,6 +128,7 @@ async def prepare_delete(
             "work://": bool(app_config.agent_workspace_enabled),
             "persist://": True,
             "sandbox://": await _sandbox_enabled(ctx),
+            "chat://": True,
         },
     )
 
