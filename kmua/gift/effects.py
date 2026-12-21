@@ -26,6 +26,7 @@ from kmua.plugins.agent import state
 # flood AI quota (weekly cap: 2 uses / 80 credits per ISO week).
 MAX_WEEKLY_CREDIT_USES = 2
 MAX_WEEKLY_CREDIT_AMOUNT = 80
+DAWN_BELL_COOLDOWN_SECONDS = 86400
 _WEEKLY_CAP_TTL = 86400 * 8
 _RECENT_GIFT_TTL = 7200  # 2 hours for Agent conversational awareness
 _BUFF_STORAGE_TTL = 86400  # 24 hours max cache envelope; individual buffs expire by ts
@@ -82,6 +83,22 @@ def _weekly_credit_cap_key(user_id: int) -> str:
 
 def _lucky_clover_key(user_id: int) -> str:
     return f"gift_lucky_clover:{user_id}"
+
+
+def _dawn_bell_cooldown_key(user_id: int) -> str:
+    return f"gift_dawn_bell_cd:{user_id}"
+
+
+def _format_cooldown_remaining(seconds: int) -> str:
+    seconds = max(60, seconds)
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = max(1, rem // 60)
+    if days > 0:
+        return f"{days} 天 {hours} 小时" if hours > 0 else f"{days} 天"
+    if hours > 0:
+        return f"{hours} 小时 {mins} 分钟"
+    return f"{mins} 分钟"
 
 
 async def set_active_buff(
@@ -459,6 +476,16 @@ async def _effect_frost_flower_whisper(
 async def _effect_dawn_bell_herb(
     user_id: int, gift_item: Any, gift_def: Gift
 ) -> str:
+    now = time.time()
+    cd_key = _dawn_bell_cooldown_key(user_id)
+    expires_at = await common.memttlcache.get(cd_key, None)
+    if expires_at is not None and float(expires_at) > now:
+        remaining = _format_cooldown_remaining(int(float(expires_at) - now))
+        raise ValueError(f"Dawn bell herb cooldown active ({remaining})")
+
+    cooldown = int(
+        gift_def.effects.get("cooldown_seconds", DAWN_BELL_COOLDOWN_SECONDS)
+    )
     rarity = int(gift_item.rarity)
     await common.memttlcache.delete(state.user_blocked_key(user_id))
     immune_duration = int(gift_def.effects.get("immune_duration", 1800)) * rarity
@@ -474,6 +501,8 @@ async def _effect_dawn_bell_herb(
             summary="免疫被拉黑",
             duration_seconds=immune_duration,
         )
+    if cooldown > 0:
+        await common.memttlcache.set(cd_key, now + cooldown, ttl=cooldown)
     minutes = immune_duration // 60
     extra = ""
     if rarity >= GiftRarity.LEGENDARY:
@@ -482,7 +511,7 @@ async def _effect_dawn_bell_herb(
             user_id=user_id, change=heal
         )
         extra = f"；禁华品质额外回复好感 {before} → {after}（{after - before:+d}）"
-    return f"🔔 已解除拉黑，接下来 {minutes} 分钟内免疫拉黑{extra}。"
+    return f"🔔 已解除 AI 拉黑，接下来 {minutes} 分钟内免疫拉黑{extra}（每天限用 1 次）。"
 
 
 @register_effect(GiftID.SEVERED_GRASS_SILENCE)
@@ -568,6 +597,7 @@ async def _effect_stardust_tuberose(
 
 __all__ = [
     "ActiveGiftBuff",
+    "DAWN_BELL_COOLDOWN_SECONDS",
     "MAX_WEEKLY_CREDIT_AMOUNT",
     "MAX_WEEKLY_CREDIT_USES",
     "RecentGiftEvent",

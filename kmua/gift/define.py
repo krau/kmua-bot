@@ -201,7 +201,7 @@ ALL_GIFTS: dict[GiftID, Gift] = {
     GiftID.LUCKY_CLOVER: Gift(
         id=GiftID.LUCKY_CLOVER,
         description="难得一见的四叶小草，带着一点顺手的小运气",
-        price=1500,
+        price=1499,
         effects={
             "free_bottle_charges": 1,
             "duration": 86400,
@@ -217,7 +217,7 @@ ALL_GIFTS: dict[GiftID, Gift] = {
     GiftID.MIRROR_BUTTERFLY: Gift(
         id=GiftID.MIRROR_BUTTERFLY,
         description="一茎两朵的小花，首次转赠给群友时双方都能分到硬币奖励",
-        price=2000,
+        price=1999,
         effects={"affection_change": 10, "transfer_bonus_coins": 150},
         consumable=True,
         comment="首次转赠给群友时双方各得硬币奖励；送给 kmua 也能加好感",
@@ -253,18 +253,6 @@ ALL_GIFTS: dict[GiftID, Gift] = {
         purchasable=True,
         effect_scaling="仪花+额外显示好感数值与生效效果；禁华附带图鉴统计",
     ),
-    GiftID.DAWN_BELL_HERB: Gift(
-        id=GiftID.DAWN_BELL_HERB,
-        description="晓钟一响，夜障皆消；草叶拂霜，晨光不灭",
-        price=4549,
-        effects={"unblock": True, "immune_duration": 1800, "legendary_heal": 25},
-        consumable=True,
-        comment="解除拉黑并在一段时间内免疫拉黑",
-        emoji="🔔",
-        category=GiftCategory.RITUAL,
-        purchasable=True,
-        effect_scaling="免疫拉黑 30×品阶 分钟；禁华额外回复少量好感",
-    ),
     GiftID.SEVERED_GRASS_SILENCE: Gift(
         id=GiftID.SEVERED_GRASS_SILENCE,
         description="花色褪尽，草根断离；记忆并非被抹去，只是再也无人能够指认它曾经存在",
@@ -280,7 +268,7 @@ ALL_GIFTS: dict[GiftID, Gift] = {
     GiftID.AMBER_TIME_DEW: Gift(
         id=GiftID.AMBER_TIME_DEW,
         description="甜甜的一小瓶花蜜，可以换成个人 AI 对话额度",
-        price=12000,
+        price=12007,
         effects={"credits_by_rarity": {1: 10, 2: 18, 3: 28, 4: 42, 5: 60}},
         consumable=True,
         comment="兑换个人 AI 额度（credits），每周最多用 2 次、上限 80",
@@ -288,6 +276,23 @@ ALL_GIFTS: dict[GiftID, Gift] = {
         category=GiftCategory.ENERGY,
         purchasable=True,
         effect_scaling="按品阶兑换 10 / 18 / 28 / 42 / 60 AI credits",
+    ),
+    GiftID.DAWN_BELL_HERB: Gift(
+        id=GiftID.DAWN_BELL_HERB,
+        description="晓钟一响，夜障皆消；草叶拂霜，晨光不灭",
+        price=15013,
+        effects={
+            "unblock": True,
+            "immune_duration": 1800,
+            "legendary_heal": 25,
+            "cooldown_seconds": 86400,
+        },
+        consumable=True,
+        comment="解除 AI 拉黑并在一段时间内免疫拉黑（每天限用 1 次）",
+        emoji="🔔",
+        category=GiftCategory.RITUAL,
+        purchasable=True,
+        effect_scaling="免疫拉黑 30×品阶 分钟；禁华额外回复少量好感；每天限用 1 次",
     ),
     GiftID.STARDUST_TUBEROSE: Gift(
         id=GiftID.STARDUST_TUBEROSE,

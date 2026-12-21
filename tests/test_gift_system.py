@@ -71,6 +71,7 @@ async def gift_db(monkeypatch):
             f"gift_recent_event:{uid}",
             f"gift_credit_week_cap:{uid}:{week}",
             f"gift_lucky_clover:{uid}",
+            f"gift_dawn_bell_cd:{uid}",
             f"gift_activity_drop:{uid}:{day}",
             f"gift_bot_return_cd:{uid}",
             f"user_affection_bonus:{uid}",
@@ -254,16 +255,25 @@ async def test_buy_gift_affection_discounts_and_pity_transitions(gift_db) -> Non
     assert res.pity_triggered is True
     assert res.rarity >= int(gift.GiftRarity.RARE)
     assert res.pity_count == 0
-    assert res.price_paid == round(1500 * 0.9)
-    assert (await database.get_user_config(1001)).coins == alice_before - 1350
+    assert res.price_paid == round(1499 * 0.9)
+    assert (await database.get_user_config(1001)).coins == alice_before - round(1499 * 0.9)
 
     # Carol (base affection=320) gets 20% discount.
     carol_before = (await database.get_user_config(3003)).coins
     res_carol = await gift_service.buy_gift(
         3003, gift.GiftID.LUCKY_CLOVER, rng=random.Random(1)
     )
-    assert res_carol.price_paid == round(1500 * 0.8)
-    assert (await database.get_user_config(3003)).coins == carol_before - 1200
+    assert res_carol.price_paid == round(1499 * 0.8)
+    assert (await database.get_user_config(3003)).coins == carol_before - round(1499 * 0.8)
+
+
+def test_all_shop_gift_prices_are_prime() -> None:
+    def _is_prime(n: int) -> bool:
+        return n > 1 and all(n % i != 0 for i in range(2, int(n**0.5) + 1))
+
+    for item in gift.list_shop_gifts():
+        assert _is_prime(item.price), f"{item.id} price {item.price} is not prime"
+    assert gift.get_gift_by_id(gift.GiftID.DAWN_BELL_HERB).price == 15013
 
 
 async def test_craft_upgrade_and_hybrid_consume_ingredients(gift_db) -> None:
@@ -370,13 +380,20 @@ async def test_all_other_gift_effects_overview_and_herbarium(gift_db, monkeypatc
     assert "亲密度:" in r_frost.detail
     assert "当前好感数值:" in r_frost.detail
 
-    # Dawn Bell Herb (Legendary): unblocks, sets immunity, heals affection.
+    # Dawn Bell Herb (Legendary): unblocks, sets immunity, heals affection, then enters 24h cooldown.
     await common.memttlcache.set(agent_state.user_blocked_key(1001), True, ttl=600)
     bell = await database.add_gift_to_user(1001, gift.GiftID.DAWN_BELL_HERB, rarity=5)
+    bell2 = await database.add_gift_to_user(1001, gift.GiftID.DAWN_BELL_HERB, rarity=1)
     r_bell = await gift_service.send_gift_to_bot(1001, bell.id)
     assert r_bell.detail is not None and "免疫拉黑" in r_bell.detail
     assert await common.memttlcache.get(agent_state.user_blocked_key(1001)) is None
     assert await common.memttlcache.get(agent_state.user_block_immune_key(1001)) is True
+
+    # Second use within 24 hours must be rejected without consuming bell2.
+    with pytest.raises(ValueError, match="Dawn bell herb cooldown"):
+        await gift_service.send_gift_to_bot(1001, bell2.id)
+    bell2_after = await database.get_gift_by_db_id(bell2.id)
+    assert bell2_after is not None and bell2_after.sent_to_bot is False
 
     # Severed Grass Silence (Legendary): clears memory, invokes full private session cleanup, sets boost.
     cleared_calls: list[tuple[int, int, bool]] = []

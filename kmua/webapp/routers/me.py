@@ -581,6 +581,8 @@ async def send_gift(request: Request, gift_db_id: int, user: CurrentUser) -> Gif
         message = str(e)
         if "Weekly credit" in message or "Daily credit" in message:
             raise ApiError(ErrorCode.GIFT_DAILY_LIMIT, message, 429) from e
+        if "Dawn bell herb cooldown" in message:
+            raise ApiError(ErrorCode.COOLDOWN, message, 429) from e
         if "currently disabled" in message:
             raise ApiError(ErrorCode.FEATURE_DISABLED, message, 403) from e
         code = (
