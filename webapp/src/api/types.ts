@@ -90,23 +90,104 @@ export interface Gift {
   id: number;
   gift_id: string;
   display_name: string;
+  emoji: string;
+  category: string;
   rarity: number;
   rarity_name: string;
+  rarity_emoji: string;
   sent_to_bot: boolean;
+  source: string;
+  from_user_id: number | null;
+  sent_at: string | null;
   created_at: string;
 }
 
 export interface GiftCatalogItem {
   gift_id: string;
   display_name: string;
+  emoji: string;
+  category: string;
   description: string;
   comment: string;
+  effect_scaling: string;
+  purchasable: boolean;
   price: number;
+  original_price?: number | null;
 }
 
 export interface GiftUseResult {
   gift: Gift;
   detail: string | null;
+}
+
+export interface GiftBuff {
+  key: string;
+  gift_id: string;
+  name: string;
+  summary: string;
+  remaining_seconds: number;
+}
+
+export interface GiftHerbariumEntry {
+  gift_id: string;
+  display_name: string;
+  emoji: string;
+  category: string;
+  description: string;
+  comment: string;
+  effect_scaling: string;
+  purchasable: boolean;
+  price: number;
+  unlocked: boolean;
+  in_bag: number;
+  sent_count: number;
+  max_rarity: number;
+  max_rarity_name: string;
+}
+
+export interface GiftCraftUpgradeOption {
+  gift_id: string;
+  display_name: string;
+  emoji: string;
+  from_rarity: number;
+  from_rarity_name: string;
+  to_rarity: number;
+  to_rarity_name: string;
+  owned_count: number;
+  required_count: number;
+}
+
+export interface GiftCraftHybridOption {
+  recipe_id: string;
+  name: string;
+  description: string;
+  ingredient_a_name: string;
+  ingredient_b_name: string;
+  min_rarity_name: string;
+  result_display_name: string;
+  result_emoji: string;
+  has_a: boolean;
+  has_b: boolean;
+  craftable: boolean;
+}
+
+export interface GiftOverview {
+  coins: number;
+  discount_rate: number;
+  discount_label: string | null;
+  pity_count: number;
+  pity_hard_cap: number;
+  unlocked_count: number;
+  total_species: number;
+  active_buffs: GiftBuff[];
+  herbarium: GiftHerbariumEntry[];
+  upgrade_options: GiftCraftUpgradeOption[];
+  hybrid_options: GiftCraftHybridOption[];
+}
+
+export interface GiftTransferResult {
+  gift: Gift;
+  bonus_coins_each: number;
 }
 
 export interface VerifyQuestion {

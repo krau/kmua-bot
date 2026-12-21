@@ -3,6 +3,8 @@ import type {
   ChatBrief,
   Gift,
   GiftCatalogItem,
+  GiftOverview,
+  GiftTransferResult,
   GiftUseResult,
   Me,
   MeConfigPatch,
@@ -54,12 +56,35 @@ export function fetchGiftCatalog(signal?: AbortSignal) {
   return api.get<GiftCatalogItem[]>("/api/me/gifts/catalog", signal ? { signal } : {});
 }
 
+export function fetchGiftOverview(signal?: AbortSignal) {
+  return api.get<GiftOverview>("/api/me/gifts/overview", signal ? { signal } : {});
+}
+
 export function buyGift(giftId: string) {
   return api.post<Gift>("/api/me/gifts/buy", { gift_id: giftId });
 }
 
 export function sendGift(giftDbId: number) {
   return api.post<GiftUseResult>(`/api/me/gifts/${giftDbId}/send`);
+}
+
+export function craftUpgradeGift(giftId: string, fromRarity: number) {
+  return api.post<Gift>("/api/me/gifts/craft/upgrade", {
+    gift_id: giftId,
+    from_rarity: fromRarity,
+  });
+}
+
+export function craftHybridGift(recipeId: string) {
+  return api.post<Gift>("/api/me/gifts/craft/hybrid", {
+    recipe_id: recipeId,
+  });
+}
+
+export function transferGift(giftDbId: number, toUserId: number) {
+  return api.post<GiftTransferResult>(`/api/me/gifts/${giftDbId}/transfer`, {
+    to_user_id: toUserId,
+  });
 }
 
 export function refreshMyAvatar() {

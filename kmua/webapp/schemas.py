@@ -155,18 +155,29 @@ class GiftOut(ApiModel):
     id: int
     gift_id: str
     display_name: str
+    emoji: str = "🌸"
+    category: str = "ritual"
     rarity: int
     rarity_name: str
+    rarity_emoji: str = "🌱"
     sent_to_bot: bool
+    source: str = "shop"
+    from_user_id: int | None = None
+    sent_at: str | None = None
     created_at: str
 
 
 class GiftCatalogOut(ApiModel):
     gift_id: str
     display_name: str
+    emoji: str = "🌸"
+    category: str = "ritual"
     description: str
     comment: str
+    effect_scaling: str = ""
+    purchasable: bool = True
     price: int
+    original_price: int | None = None
 
 
 class GiftPurchaseIn(ApiModel):
@@ -176,6 +187,89 @@ class GiftPurchaseIn(ApiModel):
 class GiftUseOut(ApiModel):
     gift: GiftOut
     detail: str | None = None
+
+
+class GiftBuffOut(ApiModel):
+    key: str
+    gift_id: str
+    name: str
+    summary: str
+    remaining_seconds: int
+
+
+class GiftHerbariumEntryOut(ApiModel):
+    gift_id: str
+    display_name: str
+    emoji: str
+    category: str
+    description: str
+    comment: str
+    effect_scaling: str
+    purchasable: bool
+    price: int
+    unlocked: bool
+    in_bag: int
+    sent_count: int
+    max_rarity: int
+    max_rarity_name: str
+
+
+class GiftCraftUpgradeOptionOut(ApiModel):
+    gift_id: str
+    display_name: str
+    emoji: str
+    from_rarity: int
+    from_rarity_name: str
+    to_rarity: int
+    to_rarity_name: str
+    owned_count: int
+    required_count: int
+
+
+class GiftCraftHybridOptionOut(ApiModel):
+    recipe_id: str
+    name: str
+    description: str
+    ingredient_a_name: str
+    ingredient_b_name: str
+    min_rarity_name: str
+    result_display_name: str
+    result_emoji: str
+    has_a: bool
+    has_b: bool
+    craftable: bool
+
+
+class GiftOverviewOut(ApiModel):
+    coins: int
+    discount_rate: float = 1.0
+    discount_label: str | None = None
+    pity_count: int
+    pity_hard_cap: int
+    unlocked_count: int
+    total_species: int
+    active_buffs: list[GiftBuffOut]
+    herbarium: list[GiftHerbariumEntryOut]
+    upgrade_options: list[GiftCraftUpgradeOptionOut]
+    hybrid_options: list[GiftCraftHybridOptionOut]
+
+
+class GiftCraftUpgradeIn(ApiModel):
+    gift_id: str
+    from_rarity: int = Field(ge=1, le=4)
+
+
+class GiftCraftHybridIn(ApiModel):
+    recipe_id: str
+
+
+class GiftTransferIn(ApiModel):
+    to_user_id: int = Field(gt=0)
+
+
+class GiftTransferOut(ApiModel):
+    gift: GiftOut
+    bonus_coins_each: int = 0
 
 
 # -------------------------------------------------------------------------- chats
