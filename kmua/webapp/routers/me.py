@@ -621,6 +621,8 @@ async def transfer_gift_endpoint(
             raise ApiError(ErrorCode.USER_NOT_FOUND, msg, 404) from e
         if msg == "Gift not found":
             raise ApiError(ErrorCode.GIFT_NOT_FOUND, msg, 404) from e
+        if msg == "This is not your gift":
+            raise ApiError(ErrorCode.FORBIDDEN, msg, 403) from e
         if msg == "Gift was already sent":
             raise ApiError(ErrorCode.GIFT_ALREADY_SENT, msg, 409) from e
         raise ApiError(ErrorCode.VALIDATION_FAILED, msg, 400) from e

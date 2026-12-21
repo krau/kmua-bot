@@ -2,7 +2,7 @@
 /**
  * Greenhouse v2: Garden shop, basket, 3-to-1 & hybrid crafting, herbarium, and active buffs.
  */
-import { computed, ref } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 
 import {
   buyGift,
@@ -38,10 +38,38 @@ const { notify, notifyError } = useNotice();
 
 const busyId = ref<string | number | null>(null);
 const lastEffect = ref<string | null>(null);
+const overviewFetchedAt = ref<number>(Date.now());
+const nowMs = ref<number>(Date.now());
+
+watch(
+  () => overview.data.value,
+  () => {
+    overviewFetchedAt.value = Date.now();
+    nowMs.value = overviewFetchedAt.value;
+  },
+);
+
+const countdownTimer = window.setInterval(() => {
+  nowMs.value = Date.now();
+}, 15_000);
+onUnmounted(() => {
+  window.clearInterval(countdownTimer);
+});
 
 const bagItems = computed(() => bag.data.value ?? []);
 const givenItems = computed(() => given.data.value ?? []);
 const ov = computed(() => overview.data.value);
+
+const liveBuffs = computed(() => {
+  if (!ov.value) return [];
+  const elapsedSec = Math.max(0, Math.floor((nowMs.value - overviewFetchedAt.value) / 1000));
+  return ov.value.active_buffs
+    .map((b) => ({
+      ...b,
+      remaining_seconds: b.remaining_seconds - elapsedSec,
+    }))
+    .filter((b) => b.remaining_seconds > 0);
+});
 
 const craftReadyCount = computed(() => {
   if (!ov.value) return 0;
@@ -53,6 +81,7 @@ const craftReadyCount = computed(() => {
 const loading = computed(
   () =>
     (bag.loading.value && !bag.data.value) ||
+    (given.loading.value && !given.data.value) ||
     (overview.loading.value && !overview.data.value) ||
     (catalog.loading.value && !catalog.data.value),
 );
@@ -87,7 +116,7 @@ function sourceLabel(gift: Gift): string {
 }
 
 async function refreshAll(): Promise<void> {
-  await Promise.all([
+  await Promise.allSettled([
     bag.reload(),
     given.reload(),
     catalog.reload(),
@@ -237,26 +266,28 @@ function reload(): void {
       class="mb-related grid grid-cols-3 gap-2 rounded-container bg-surface px-related py-related text-center"
     >
       <div>
-        <div class="text-caption text-hint">{{ t("gifts.coins") }}</div>
-        <div class="font-semibold text-text">{{ ov.coins }}</div>
+        <div class="text-note text-hint">{{ t("gifts.coins") }}</div>
+        <div class="font-semibold text-ink">{{ ov.coins }}</div>
       </div>
       <div>
-        <div class="text-caption text-hint">{{ t("gifts.collection") }}</div>
-        <div class="font-semibold text-text">{{ ov.unlocked_count }}/{{ ov.total_species }}</div>
+        <div class="text-note text-hint">{{ t("gifts.collection") }}</div>
+        <div class="font-semibold text-ink">{{ ov.unlocked_count }}/{{ ov.total_species }}</div>
       </div>
       <div>
-        <div class="text-caption text-hint">{{ t("gifts.pity") }}</div>
-        <div class="font-semibold text-text">{{ ov.pity_count }}/{{ ov.pity_hard_cap }}</div>
+        <div class="text-note text-hint">{{ t("gifts.pity") }}</div>
+        <div class="font-semibold text-ink">{{ ov.pity_count }}/{{ ov.pity_hard_cap }}</div>
       </div>
     </div>
 
-    <div class="mb-related flex gap-1.5 overflow-x-auto pb-1">
+    <div role="tablist" class="mb-related flex gap-1.5 overflow-x-auto pb-1">
       <button
         v-for="tab in tabs"
         :key="tab.key"
         type="button"
+        role="tab"
+        :aria-selected="activeTab === tab.key"
         class="shrink-0 rounded-full px-3 py-1.5 text-sub font-medium transition-colors"
-        :class="activeTab === tab.key ? 'bg-accent text-accent-text' : 'bg-surface text-hint'"
+        :class="activeTab === tab.key ? 'bg-accent text-white' : 'bg-surface text-hint'"
         @click="activeTab = tab.key"
       >
         {{ tab.label }}
@@ -270,9 +301,9 @@ function reload(): void {
       </p>
     </SettingsSection>
 
-    <SettingsSection v-if="ov && ov.active_buffs.length" :label="t('gifts.activeBuffs')">
+    <SettingsSection v-if="liveBuffs.length" :label="t('gifts.activeBuffs')">
       <SettingsRow
-        v-for="buff in ov.active_buffs"
+        v-for="buff in liveBuffs"
         :key="buff.key"
         :label="buff.name"
         :hint="buff.summary"
