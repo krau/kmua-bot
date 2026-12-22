@@ -1,6 +1,6 @@
 from typing import Any
 
-from pyrogram import enums, filters, types
+from pyrogram import enums, errors, filters, types
 from pyrogram.client import Client
 
 from kmua import common, database, i18n
@@ -13,6 +13,15 @@ _BOTTLE_MSG_PREFIX = "bottle_msg:"
 _REPLY_INTENT_PREFIX = "bottle_reply_intent:"
 _REPLY_COOLDOWN_PREFIX = "bottle_reply_cooldown:"
 _BOTTLE_BAN_PREFIX = "bottle_ban:"
+
+_UNREACHABLE_RECIPIENT_ERRORS = (
+    errors.InputUserDeactivated,
+    errors.UserDeactivated,
+    errors.UserIsBlocked,
+    errors.PeerIdInvalid,
+    errors.UserIdInvalid,
+    errors.ChatWriteForbidden,
+)
 
 
 async def _bottle_reply_filter(_, client: Client, message: types.Message) -> bool:
@@ -775,11 +784,19 @@ async def handle_bottle_reply_message(client: Client, message: types.Message):
                 parse_mode=enums.ParseMode.HTML,
                 reply_markup=types.InlineKeyboardMarkup(buttons),
             )
-        await message.reply_text(i18n.t("bot.msg.bottle.reply_sent", locale=lang))
+    except _UNREACHABLE_RECIPIENT_ERRORS as e:
+        logger.warning(
+            f"Bottle reply notification skipped for unreachable sender {sender_id}: "
+            f"{e.__class__.__name__}"
+        )
+        await message.reply_text(
+            i18n.t("bot.msg.bottle.reply_sender_not_found", locale=lang)
+        )
     except Exception as e:
         logger.exception(f"Failed to send reply notification: {e}")
         await message.reply_text(i18n.t("bot.msg.bottle.reply_failed", locale=lang))
-        return
+    else:
+        await message.reply_text(i18n.t("bot.msg.bottle.reply_sent", locale=lang))
 
     original_user_id = bottle_data.get("user_id")
     original_is_owner = bottle_data.get("is_owner")
