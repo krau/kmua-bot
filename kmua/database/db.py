@@ -6,7 +6,6 @@ from contextlib import asynccontextmanager
 from functools import wraps
 from typing import Any, ParamSpec, TypeVar
 
-import orjson
 import sqlalchemy
 from sqlalchemy import create_engine, event
 from sqlalchemy.ext.asyncio import (
@@ -23,15 +22,8 @@ from .models import Base
 
 
 def _json_dumps(value: Any) -> str:
-    """Serialize a JSON column value as UTF-8 text.
-
-    Uses orjson (already UTF-8 without ASCII escaping) for ~10x faster
-    serialization; falls back to stdlib json for non-native types.
-    """
-    try:
-        return orjson.dumps(value).decode("utf-8")
-    except TypeError:
-        return json.dumps(value, ensure_ascii=False)
+    """Serialize a JSON column value as compact UTF-8 text."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 _engine_kwargs: dict[str, Any] = {

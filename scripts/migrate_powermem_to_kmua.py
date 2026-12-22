@@ -52,7 +52,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import orjson
 
 # Ensure repo root is importable when invoked as `python scripts/migrate_powermem_to_kmua.py`.
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -145,12 +144,9 @@ def parse_powermem_row(
 
     if isinstance(raw_payload, str):
         try:
-            payload = orjson.loads(raw_payload)
+            payload = json.loads(raw_payload)
         except Exception:
-            try:
-                payload = json.loads(raw_payload)
-            except Exception:
-                return None, "invalid_payload_json"
+            return None, "invalid_payload_json"
     elif isinstance(raw_payload, dict):
         payload = raw_payload
     else:
@@ -529,7 +525,7 @@ async def _migrate_to_postgres(
                     row.last_reviewed_at,
                     row.next_review_at,
                     row.should_forget,
-                    orjson.dumps(row.extra_meta).decode("utf-8")
+                    json.dumps(row.extra_meta, ensure_ascii=False, separators=(",", ":"))
                     if row.extra_meta is not None
                     else None,
                     row.created_at,
@@ -668,7 +664,7 @@ async def _migrate_to_sqlite(
                     row.last_reviewed_at.isoformat() if row.last_reviewed_at else None,
                     row.next_review_at.isoformat() if row.next_review_at else None,
                     1 if row.should_forget else 0,
-                    orjson.dumps(row.extra_meta).decode("utf-8")
+                    json.dumps(row.extra_meta, ensure_ascii=False, separators=(",", ":"))
                     if row.extra_meta is not None
                     else None,
                     row.created_at.isoformat(),

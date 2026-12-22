@@ -1,6 +1,6 @@
 import glob
+import json
 
-import orjson
 from anyio import Path
 
 from kmua.logger import logger
@@ -16,7 +16,7 @@ def _load_words() -> dict[str, list[str]]:
     for file in glob.glob(f"{internal_path}" + r"/*.json"):
         try:
             with open(file, encoding="utf-8") as f:
-                for k, v in orjson.loads(f.read()).items():
+                for k, v in json.loads(f.read()).items():
                     if k in words:
                         words[k].extend(v)
                     else:

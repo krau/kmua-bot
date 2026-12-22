@@ -34,8 +34,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-import orjson
-
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
 from pydantic_ai.messages import (
@@ -157,12 +155,9 @@ def _truncate(value: Any, limit: int) -> tuple[Any, bool]:
 def _json_chars(payload: Any) -> int:
     """Size of the payload as the JSON column will hold it."""
     try:
-        return len(orjson.dumps(payload).decode("utf-8"))
+        return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     except (TypeError, ValueError):
-        try:
-            return len(json.dumps(payload, ensure_ascii=False))
-        except (TypeError, ValueError):
-            return len(str(payload))
+        return len(str(payload))
 
 
 def _binary_marker(value: dict[str, Any]) -> dict[str, Any]:
@@ -259,10 +254,9 @@ def _common_prefix_len(left: list[dict[str, Any]], right: list[dict[str, Any]]) 
 
 def _digest(doc: dict[str, Any]) -> bytes:
     """Identity of one message, insensitive to the order its keys were built in."""
-    try:
-        raw = orjson.dumps(doc, option=orjson.OPT_SORT_KEYS)
-    except TypeError:
-        raw = json.dumps(doc, sort_keys=True).encode()
+    raw = json.dumps(
+        doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
     return hashlib.blake2b(raw, digest_size=16).digest()
 
 
@@ -270,10 +264,9 @@ def _instruction_dump(value: Any) -> str | None:
     """A comparable form of a request's dumped instructions, None when it has none."""
     if value is None or value == []:
         return None
-    try:
-        return orjson.dumps(value, option=orjson.OPT_SORT_KEYS).decode("utf-8")
-    except TypeError:
-        return json.dumps(value, sort_keys=True)
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
 
 
 def _common_prefix_digests(
