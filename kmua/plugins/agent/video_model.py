@@ -7,7 +7,7 @@ Prompt-cache hit statistics are recorded for every model request via
 """
 
 import base64
-from typing import Any
+from typing import Any, Literal
 
 from pydantic_ai import BinaryContent
 from pydantic_ai.messages import ModelResponse
@@ -33,6 +33,33 @@ class VideoCapableOpenAIChatModel(OpenAIChatModel):
     @property
     def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
         return CacheStatsOpenAIStreamedResponse
+
+    def _missing_finish_reason(
+        self, choice: Any
+    ) -> Literal["stop", "length", "tool_calls", "content_filter", "function_call"]:
+        message = getattr(choice, "message", None)
+        if getattr(message, "tool_calls", None):
+            return "tool_calls"
+        return super()._missing_finish_reason(choice)
+
+    def _fill_missing_finish_reason(self, response: Any) -> bool:
+        # Upstream OpenAIChatModel._fill_missing_finish_reason only replaces
+        # `None`, letting `""` fall through to LenientChatCompletion validation
+        # (`finish_reason: Annotated[str, Field(min_length=1)]`), which breaks
+        # OpenAI-compatible gateways that return empty finish_reason strings.
+        choices = getattr(response, "choices", None)
+        if not choices:
+            return False
+        first_missing = False
+        for idx, choice in enumerate(choices):
+            raw_reason = getattr(choice, "finish_reason", None)
+            if raw_reason is None or (
+                isinstance(raw_reason, str) and not raw_reason.strip()
+            ):
+                choice.finish_reason = self._missing_finish_reason(choice)
+                if idx == 0:
+                    first_missing = True
+        return first_missing
 
     def _process_response(
         self,
