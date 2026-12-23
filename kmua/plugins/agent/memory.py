@@ -6,6 +6,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 import pyrogram
+from pydantic_ai.exceptions import (
+    ContentFilterError,
+    ModelAuthenticationError,
+    ModelNotFoundError,
+    ModelRequestRejectedError,
+)
 from pydantic_ai.usage import RunUsage
 from pyrogram.client import Client
 
@@ -89,6 +95,20 @@ def clear_pending_user_turns(user_id: int) -> None:
 
 _GROUP_MEMORY_MAX_CHARS = 2000
 _GROUP_MEMORY_PREFIX = "群聊消息记录:\n"
+_GROUP_MEMORY_FAILURE_BACKOFF_SECONDS = 300
+
+
+def _is_unrecoverable_content_rejection(exc: BaseException) -> bool:
+    """Return True when the provider rejected the prompt content itself (e.g. safety filter).
+
+    Retrying the exact same batch unchanged will fail again immediately, so callers
+    should drop the rejected batch/chunk instead of re-queuing it into the buffer.
+    """
+    if isinstance(exc, ContentFilterError):
+        return True
+    return isinstance(exc, ModelRequestRejectedError) and not isinstance(
+        exc, (ModelAuthenticationError, ModelNotFoundError)
+    )
 
 
 @dataclass
@@ -265,11 +285,20 @@ async def _run_dialogue_memory_update(
         else:
             _restore_dialogue_batch(user_id, batch)
     except Exception as e:
-        logger.warning(
-            f"dialogue user memory update failed for {user_id}: "
-            f"{e.__class__.__name__} - {e}"
-        )
-        _restore_dialogue_batch(user_id, batch)
+        if _is_unrecoverable_content_rejection(e):
+            logger.warning(
+                f"dialogue user memory batch rejected by model for {user_id}, "
+                f"dropping batch: {e.__class__.__name__}: {e}"
+            )
+            await memttlcache.set(
+                cooldown_key, True, ttl=_USER_MEMORY_COOLDOWN_SECONDS
+            )
+        else:
+            logger.warning(
+                f"dialogue user memory update failed for {user_id}: "
+                f"{e.__class__.__name__} - {e}"
+            )
+            _restore_dialogue_batch(user_id, batch)
     finally:
         _dialogue_memory_inflight.discard(user_id)
 
@@ -391,13 +420,20 @@ async def _run_user_memory_update(
             if len(buf) < 100:
                 buf[:] = (batch + buf)[-100:]
     except Exception as e:
-        logger.warning(
-            f"cross-group user memory update failed for {user_id}: "
-            f"{e.__class__.__name__} - {e}"
-        )
-        buf = _get_buffer(_user_messages_buf, user_id)
-        if len(buf) < 100:
-            buf[:] = (batch + buf)[-100:]
+        if _is_unrecoverable_content_rejection(e):
+            logger.warning(
+                f"cross-group user memory batch rejected by model for {user_id}, "
+                f"dropping batch: {e.__class__.__name__}: {e}"
+            )
+            await memttlcache.set(last_update_key, True, ttl=3600)
+        else:
+            logger.warning(
+                f"cross-group user memory update failed for {user_id}: "
+                f"{e.__class__.__name__} - {e}"
+            )
+            buf = _get_buffer(_user_messages_buf, user_id)
+            if len(buf) < 100:
+                buf[:] = (batch + buf)[-100:]
     finally:
         _user_memory_inflight.discard(user_id)
 
@@ -418,13 +454,23 @@ async def _run_group_memory_update(
     total_usage = RunUsage()
     try:
         for index, batch_text in enumerate(chunks, start=1):
-            coro = powermemory.add(batch_text, infer=True, chat_id=chat_id)
-            if app_config.agent_model_timeout > 0:
-                result = await asyncio.wait_for(
-                    coro, timeout=app_config.agent_model_timeout
-                )
-            else:
-                result = await coro
+            try:
+                coro = powermemory.add(batch_text, infer=True, chat_id=chat_id)
+                if app_config.agent_model_timeout > 0:
+                    result = await asyncio.wait_for(
+                        coro, timeout=app_config.agent_model_timeout
+                    )
+                else:
+                    result = await coro
+            except Exception as chunk_err:
+                if _is_unrecoverable_content_rejection(chunk_err):
+                    logger.warning(
+                        f"group memory chunk {index}/{len(chunks)} rejected by model "
+                        f"for chat {chat_id}, dropping chunk: "
+                        f"{chunk_err.__class__.__name__}: {chunk_err}"
+                    )
+                    continue
+                raise
             if result.usage is not None:
                 total_usage.incr(result.usage)
             logger.debug(
@@ -436,6 +482,9 @@ async def _run_group_memory_update(
         buf = _get_buffer(_group_messages_buf, chat_id)
         if len(buf) < 100:
             buf[:] = (batch_messages + buf)[-100:]
+        await memttlcache.set(
+            last_update_key, True, ttl=_GROUP_MEMORY_FAILURE_BACKOFF_SECONDS
+        )
     except Exception as e:
         logger.exception(
             f"group memory update failed for chat {chat_id}: "
@@ -444,6 +493,9 @@ async def _run_group_memory_update(
         buf = _get_buffer(_group_messages_buf, chat_id)
         if len(buf) < 100:
             buf[:] = (batch_messages + buf)[-100:]
+        await memttlcache.set(
+            last_update_key, True, ttl=_GROUP_MEMORY_FAILURE_BACKOFF_SECONDS
+        )
     else:
         await memttlcache.set(last_update_key, True, ttl=3600)
     finally:
