@@ -45,8 +45,8 @@ CRAFT_UPGRADE_COST = 3
 
 # High-affection shop discount tiers (evaluated against permanent DB affection).
 DISCOUNT_TIERS: tuple[tuple[int, float, str], ...] = (
-    (300, 0.8, "好感≥300 享 8 折"),
-    (100, 0.9, "好感≥100 享 9 折"),
+    (150, 0.8, "好感≥150 享 8 折"),
+    (50, 0.9, "好感≥50 享 9 折"),
 )
 
 
