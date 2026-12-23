@@ -69,9 +69,19 @@ async def make_quote(client: PyrogramClient, message: pyrogram.types.Message):
         text=quote_message.text,
         img=quote_img,
     )
-    if common.random_chance(app_config.coin_add_chance_for_user_make_quote):
+    if (
+        db_user.is_real_user
+        and not db_user.is_bot
+        and db_user.id > 0
+        and common.random_chance(app_config.coin_add_chance_for_user_make_quote)
+    ):
         await database.add_user_coins(db_user.id, 16 * random.randint(1, 9))
-    if common.random_chance(app_config.coin_add_chance_for_quote_user):
+    if (
+        db_quote_user.is_real_user
+        and not db_quote_user.is_bot
+        and db_quote_user.id > 0
+        and common.random_chance(app_config.coin_add_chance_for_quote_user)
+    ):
         await database.add_user_coins(db_quote_user.id, 16 * random.randint(1, 9))
 
 
@@ -304,8 +314,10 @@ async def random_quote(client: PyrogramClient, message: pyrogram.types.Message):
         message_thread_id=message.message_thread_id,
         reply_markup=utils.build_quote_reply_markup(quote),
     )
-    if pb <= app_config.coin_add_on_randquote_max_pb and common.random_chance(
-        app_config.coin_add_chance_on_randquote
+    if (
+        quote.user_id > 0
+        and pb <= app_config.coin_add_on_randquote_max_pb
+        and common.random_chance(app_config.coin_add_chance_on_randquote)
     ):
         await database.add_user_coins(quote.user_id, 16 * random.randint(1, 9))
 

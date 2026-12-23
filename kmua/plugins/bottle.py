@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from typing import Any
 
 from pyrogram import enums, errors, filters, types
@@ -796,6 +797,23 @@ async def handle_bottle_reply_message(client: Client, message: types.Message):
         logger.exception(f"Failed to send reply notification: {e}")
         await message.reply_text(i18n.t("bot.msg.bottle.reply_failed", locale=lang))
     else:
+        if (
+            user_id != sender_id
+            and user_id > 0
+            and app_config.coin_add_on_bottle_reply > 0
+            and app_config.coin_bottle_reply_daily_limit > 0
+        ):
+            try:
+                day = datetime.now(UTC).strftime("%Y-%m-%d")
+                reply_coin_key = f"user:{user_id}:bottle_reply_coins:{day}"
+                rewarded = await memttlcache.get(reply_coin_key) or 0
+                if rewarded < app_config.coin_bottle_reply_daily_limit:
+                    await database.add_user_coins(
+                        user_id, app_config.coin_add_on_bottle_reply
+                    )
+                    await memttlcache.set(reply_coin_key, rewarded + 1, ttl=86400)
+            except Exception as e:
+                logger.debug(f"bottle reply coin reward skipped: {e}")
         await message.reply_text(i18n.t("bot.msg.bottle.reply_sent", locale=lang))
 
     original_user_id = bottle_data.get("user_id")

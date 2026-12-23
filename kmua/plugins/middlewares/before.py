@@ -37,6 +37,38 @@ def _daily_coins_l1_mark(user_id: int, now: float, ttl: int) -> None:
     _daily_coins_l1[user_id] = now + ttl
 
 
+def _is_eligible_coin_user(
+    user: pyrogram.types.User | pyrogram.types.Chat,
+) -> bool:
+    if not isinstance(user, pyrogram.types.User):
+        return False
+    if user.is_bot or user.id is None or user.id <= 0:
+        return False
+    return user.id not in (
+        enums.ChatID.ANONYMOUS_ADMIN,
+        enums.ChatID.SERVICE_CHAT,
+        enums.ChatID.FAKE_CHANNEL,
+    )
+
+
+async def _maybe_grant_daily_coins(user_id: int) -> None:
+    now = time.monotonic()
+    if _daily_coins_l1_active(user_id, now):
+        return
+    if not await common.memttlcache.get(f"user:{user_id}:daily_coins_reset"):
+        await database.add_user_coins(
+            user_id,
+            app_config.coin_daily_add_count,
+            soft_cap=app_config.coin_passive_soft_cap,
+        )
+        await common.memttlcache.set(
+            f"user:{user_id}:daily_coins_reset",
+            True,
+            app_config.coin_daily_add_interval,
+        )
+    _daily_coins_l1_mark(user_id, now, app_config.coin_daily_add_interval)
+
+
 @Client.on_message(group=-100)
 async def on_m(client: Client, message: Message):
     if app_config.debug:
@@ -59,23 +91,21 @@ async def on_m(client: Client, message: Message):
         return
     if chat.type == ChatType.GROUP:
         message.stop_propagation()
+    if chat.type == ChatType.PRIVATE:
+        if _is_eligible_coin_user(user):
+            await _maybe_grant_daily_coins(user_id)
+        return
     if chat.type in (ChatType.SUPERGROUP, ChatType.FORUM):
         chat_config = await database.ensure_chat_synced(chat)
         if chat.id is not None:
             await database.ensure_association_in_chat(chat.id, user_id)
-        if random.uniform(0, 1) < app_config.coin_add_chance_on_message:
-            coins = 16 * random.randint(1, 9)
-            await database.add_user_coins(user_id, coins)
-        now = time.monotonic()
-        if not _daily_coins_l1_active(user_id, now):
-            if not await common.memttlcache.get(f"user:{user_id}:daily_coins_reset"):
-                await database.add_user_coins(user_id, app_config.coin_daily_add_count)
-                await common.memttlcache.set(
-                    f"user:{user_id}:daily_coins_reset",
-                    True,
-                    app_config.coin_daily_add_interval,
+        if _is_eligible_coin_user(user):
+            if random.uniform(0, 1) < app_config.coin_add_chance_on_message:
+                coins = 16 * random.randint(1, 5)
+                await database.add_user_coins(
+                    user_id, coins, soft_cap=app_config.coin_passive_soft_cap
                 )
-            _daily_coins_l1_mark(user_id, now, app_config.coin_daily_add_interval)
+            await _maybe_grant_daily_coins(user_id)
         if app_config.agent and chat_config.ai_reply:
             if (
                 message.outgoing

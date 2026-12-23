@@ -255,7 +255,11 @@ async def get_user_config(user: int | UserData | User) -> UserConfig:
 
 @with_tx
 async def add_user_coins(
-    user_id: int, coins: int, session: AsyncSession | None = None
+    user_id: int,
+    coins: int,
+    session: AsyncSession | None = None,
+    *,
+    soft_cap: int | None = None,
 ) -> UserConfig:
     assert session is not None
 
@@ -263,7 +267,37 @@ async def add_user_coins(
     if user_data is None:
         raise ValueError(f"User with id {user_id} not found")
     config = user_data.user_config
-    config.coins += coins
+    if coins <= 0 or user_data.is_bot or not user_data.is_real_user or user_data.id <= 0:
+        return config
+    if soft_cap is not None:
+        if config.coins >= soft_cap:
+            return config
+        new_coins = min(soft_cap, config.coins + coins)
+        if new_coins == config.coins:
+            return config
+        config.coins = new_coins
+    else:
+        config.coins += coins
+    user_data.user_config = config
+    return user_data.user_config
+
+
+@with_tx
+async def spend_user_coins(
+    user_id: int, coins: int, session: AsyncSession | None = None
+) -> UserConfig:
+    """Atomically deduct `coins` if balance is sufficient; raises ValueError otherwise."""
+    assert session is not None
+
+    user_data = await session.get(UserData, user_id)
+    if user_data is None:
+        raise ValueError(f"User with id {user_id} not found")
+    config = user_data.user_config
+    if coins <= 0:
+        return config
+    if config.coins < coins:
+        raise ValueError("Not enough coins")
+    config.coins -= coins
     user_data.user_config = config
     return user_data.user_config
 

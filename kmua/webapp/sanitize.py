@@ -151,6 +151,10 @@ _PUBLIC_FIELDS: dict[str, tuple[str, ...]] = {
         "coin_add_chance_on_message",
         "coin_daily_add_interval",
         "coin_daily_add_count",
+        "coin_passive_soft_cap",
+        "coin_add_on_daily_waifu",
+        "coin_add_on_bottle_reply",
+        "coin_bottle_reply_daily_limit",
     ),
 }
 

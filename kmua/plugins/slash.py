@@ -5,10 +5,10 @@ import re
 from pyrogram import filters
 from pyrogram.client import Client
 from pyrogram.enums import MessageEntityType, ParseMode
-from pyrogram.types import LinkPreviewOptions, Message
+from pyrogram.types import LinkPreviewOptions, Message, User
 
 from kmua import common, database
-from kmua.common.utils import is_explicit_reply
+from kmua.common.utils import GROUP_CHAT_TYPES, is_explicit_reply
 from kmua.config import app_config
 
 
@@ -105,10 +105,22 @@ async def slash(client: Client, message: Message):
         parse_mode=ParseMode.HTML,
         link_preview_options=LinkPreviewOptions(is_disabled=True),
     )
-    if random.uniform(0, 1) < app_config.coin_add_chance_on_slash:
-        coins = 16 * random.randint(1, 4)
-        await database.add_user_coins(this_user.id, coins)
-    if replied_user and replied_user.id:
-        if random.uniform(0, 1) < app_config.coin_add_chance_on_be_slash:
+    if message.chat and message.chat.type in GROUP_CHAT_TYPES:
+        if (
+            isinstance(this_user, User)
+            and not this_user.is_bot
+            and this_user.id > 0
+            and random.uniform(0, 1) < app_config.coin_add_chance_on_slash
+        ):
+            coins = 16 * random.randint(1, 4)
+            await database.add_user_coins(this_user.id, coins)
+        if (
+            isinstance(replied_user, User)
+            and not replied_user.is_bot
+            and replied_user.id
+            and replied_user.id > 0
+            and replied_user.id != this_user.id
+            and random.uniform(0, 1) < app_config.coin_add_chance_on_be_slash
+        ):
             coins = 16 * random.randint(1, 4)
             await database.add_user_coins(replied_user.id, coins)

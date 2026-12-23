@@ -587,10 +587,16 @@ class _AppConfig(pydantic.BaseModel):
     coin_add_chance_on_randquote: float = 0.5
     coin_add_chance_on_slash: float = 0.05
     coin_add_chance_on_be_slash: float = 0.05
-    # 日常奖励间隔
+    # 日常奖励间隔 (秒)
     coin_daily_add_interval: int = 86400
-    # 每次奖励的数量
-    coin_daily_add_count: int = 144 * 16
+    # 每次日常活跃补贴数量 (足够覆盖常规换老婆/漂流瓶限流, 同时抑制长期通胀)
+    coin_daily_add_count: int = 24 * 16
+    # 被动产出软上限: 超过后日常补贴与普通发言掉币不再继续叠加, 主动互动/社交奖励不受此限制
+    coin_passive_soft_cap: int = 20_000
+    # 主动玩法小额奖励
+    coin_add_on_daily_waifu: int = 48
+    coin_add_on_bottle_reply: int = 32
+    coin_bottle_reply_daily_limit: int = 5
 
     # RSS subscription push.
     #
