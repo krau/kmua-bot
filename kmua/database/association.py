@@ -618,15 +618,18 @@ async def change_user_waifu_in_chat(
     association = await get_association(user.id, chat.id, session)
     if association is None:
         raise ValueError("Association not found")
-    association.waifu_id = None
     config = user.user_config
-    if config.coins < 0:
+    if cost > 0 and config.coins < cost:
         raise ValueError("Not enough coins")
-    config.coins = max(-144 * 16, config.coins - cost)
-    user.user_config = config
+    old_waifu_id = association.waifu_id
+    association.waifu_id = None
     new_waifu = await take_waifu_for_user_in_chat(user, chat, session)
     if new_waifu is None:
+        association.waifu_id = old_waifu_id
         return None
+    if cost > 0:
+        config.coins -= cost
+        user.user_config = config
     association.waifu_id = new_waifu.id
     return new_waifu
 

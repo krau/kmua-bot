@@ -197,6 +197,7 @@ bot:
       text_too_long: Too long! It won't fit!
       not_enough_coins: You don't have any bottles to use.
       not_enough_coins_to_pick: You waited at the shore for a long time, but the sea gave you nothing~
+      coin_rate_limit_hint: "💡 Wait a moment to try again for free; rapid actions cost {cost} coins (current: {coins}). Interact in groups or reply to bottles to earn coins, or DM /gift to view."
       throw_success: You successfully threw this bottle into the sea 🌊🍾
       throw_failed: You tried to throw the bottle into the sea, but the sea threw an exception at you
       no_bottles: You searched the shore for a long time, but found nothing~
@@ -379,6 +380,12 @@ bot:
         Mention on claim: {mention}
         Married: {married}
         Married waifu ID: {married_waifu_id}
+      change_married: You are already married and can't change your waifu.
+      change_not_enough_coins: Unfortunately, it failed.
+      change_not_enough_coins_scumbag: No more waifus for you today!
+      change_coin_hint: "💡 Changing waifu costs {cost} coins (current: {coins}). Interact daily to earn coins, or DM /gift to view."
+      change_failed: Failed, meow~ Please try again later.
+      change_same: Your waifu today is still the same~
     quote:
       probability_usage: The probability for sending random quotes should be a decimal less than 1. Setting it to a negative number will disable the /qrand command.
       probability_invalid: Please don't insert weird stuff (//▲//)

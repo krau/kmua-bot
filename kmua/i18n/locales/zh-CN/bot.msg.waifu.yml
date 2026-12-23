@@ -36,5 +36,6 @@ bot:
       change_married: 你已经和某人结婚了, 不能再更换老婆哦
       change_not_enough_coins: 很遗憾, 失败啦
       change_not_enough_coins_scumbag: 渣男, 你今天没别的老婆啦!
+      change_coin_hint: "💡 本次换老婆需 {cost} 币（当前 {coins} 币），日常互动可积累硬币，私聊 /gift 查看"
       change_failed: 失败了喵, 请稍后再试
       change_same: 你今天的老婆仍然是 ta 呢~

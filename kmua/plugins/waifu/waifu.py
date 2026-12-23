@@ -472,14 +472,24 @@ async def change_waifu(client: PyrogramClient, query: pyrogram.types.CallbackQue
             or 0
         )
         coins = db_user.user_config.coins
-        if coins < app_config.cost_user_change_waifu_base:
-            text = (
+        cost = (
+            app_config.cost_user_change_waifu_base
+            * (count**app_config.cost_user_change_waifu_pow)
+            + count * random.choice([i * 16 for i in range(10)])
+            + app_config.cost_user_change_waifu_base
+        )
+        if coins < cost:
+            base_text = (
                 i18n.t("bot.msg.waifu.change_not_enough_coins", locale=lang)
                 if count == 0
                 else i18n.t(
                     "bot.msg.waifu.change_not_enough_coins_scumbag", locale=lang
                 )
             )
+            hint = i18n.t("bot.msg.waifu.change_coin_hint", locale=lang).format(
+                cost=cost, coins=coins
+            )
+            text = f"{base_text}\n{hint}"
             if count == 0:
                 await query.answer(
                     text=text,
@@ -498,13 +508,27 @@ async def change_waifu(client: PyrogramClient, query: pyrogram.types.CallbackQue
                     parse_mode=pyrogram.enums.ParseMode.HTML,
                 )
             return
-        cost = (
-            app_config.cost_user_change_waifu_base
-            * (count**app_config.cost_user_change_waifu_pow)
-            + count * random.choice([i * 16 for i in range(10)])
-            + app_config.cost_user_change_waifu_base
-        )
-        new_waifu = await database.change_user_waifu_in_chat(db_user.id, db_chat, cost)
+        try:
+            new_waifu = await database.change_user_waifu_in_chat(
+                db_user.id, db_chat, cost
+            )
+        except ValueError:
+            base_text = (
+                i18n.t("bot.msg.waifu.change_not_enough_coins", locale=lang)
+                if count == 0
+                else i18n.t(
+                    "bot.msg.waifu.change_not_enough_coins_scumbag", locale=lang
+                )
+            )
+            hint = i18n.t("bot.msg.waifu.change_coin_hint", locale=lang).format(
+                cost=cost, coins=coins
+            )
+            await query.answer(
+                text=f"{base_text}\n{hint}",
+                show_alert=True,
+                cache_time=10,
+            )
+            return
         if new_waifu is None:
             await query.answer(
                 text=i18n.t("bot.msg.waifu.change_failed", locale=lang),

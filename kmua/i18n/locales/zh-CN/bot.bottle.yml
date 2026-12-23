@@ -5,6 +5,7 @@ bot:
       text_too_lang: 太长了, 进不去!
       not_enough_coins: 你没有可以用的瓶子了呢
       not_enough_coins_to_pick: 你在海岸边等了很久, 但大海没有给你任何瓶子~
+      coin_rate_limit_hint: "💡 稍等片刻即可免费再试；连续操作需 {cost} 币（当前 {coins} 币），群聊互动或回复漂流瓶可积累硬币，私聊 /gift 查看"
       throw_success: 这个瓶子被你成功地扔进了大海🌊🍾
       throw_failed: 你尝试把瓶子扔进大海, 但大海抛给你了一个异常
       no_bottles: 你在海岸边找了很久, 但什么也没捡到~

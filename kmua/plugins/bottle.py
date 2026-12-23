@@ -145,10 +145,12 @@ async def throw_bottle(client: Client, message: types.Message):
         use_clover = cost > 0 and await gift_effects.has_lucky_clover_charge(sender.id)
         effective_cost = 0 if use_clover else cost
         coins = db_user.user_config.coins
-        if effective_cost > 0 and coins < app_config.cost_throw_bottle_base:
-            await message.reply_text(
-                i18n.t("bot.msg.bottle.not_enough_coins", locale=lang)
+        if effective_cost > 0 and coins < effective_cost:
+            base_msg = i18n.t("bot.msg.bottle.not_enough_coins", locale=lang)
+            hint = i18n.t("bot.msg.bottle.coin_rate_limit_hint", locale=lang).format(
+                cost=effective_cost, coins=coins
             )
+            await message.reply_text(f"{base_msg}\n{hint}")
             return
         await database.add_bottle(
             sender_id=sender.id,
@@ -206,10 +208,6 @@ async def pick_bottle(client: Client, message: types.Message):
     db_user = await database.get_user_by_id(user.id)
     if db_user is None:
         return
-    if db_user.user_config.coins < -144 * 16:
-        await message.reply_text(
-            i18n.t("bot.msg.bottle.not_enough_coins_to_pick", locale=lang)
-        )
     clover_remaining: int | None = None
     try:
         from kmua.gift import effects as gift_effects
@@ -218,17 +216,39 @@ async def pick_bottle(client: Client, message: types.Message):
         cost = app_config.cost_pick_bottle_base * (
             count**app_config.cost_pick_bottle_pow
         )
+        if cost > 0:
+            has_clover = await gift_effects.has_lucky_clover_charge(user.id)
+            coins = db_user.user_config.coins
+            if not has_clover and coins < cost:
+                base_msg = i18n.t(
+                    "bot.msg.bottle.not_enough_coins_to_pick", locale=lang
+                )
+                hint = i18n.t(
+                    "bot.msg.bottle.coin_rate_limit_hint", locale=lang
+                ).format(cost=cost, coins=coins)
+                await message.reply_text(f"{base_msg}\n{hint}")
+                return
         bottle = await database.pick_random_bottle()
         if bottle is None:
             await message.reply_text(i18n.t("bot.msg.bottle.no_bottles", locale=lang))
             return
-        await common.memttlcache.set(
-            f"user:{user.id}:pick_bottle_count", count + 1, ttl=60
-        )
         if cost > 0:
             clover_remaining = await gift_effects.consume_lucky_clover_charge(user.id)
             if clover_remaining is None:
-                await database.cost_user_coins(user.id, cost)
+                try:
+                    await database.spend_user_coins(user.id, cost)
+                except ValueError:
+                    base_msg = i18n.t(
+                        "bot.msg.bottle.not_enough_coins_to_pick", locale=lang
+                    )
+                    hint = i18n.t(
+                        "bot.msg.bottle.coin_rate_limit_hint", locale=lang
+                    ).format(cost=cost, coins=db_user.user_config.coins)
+                    await message.reply_text(f"{base_msg}\n{hint}")
+                    return
+        await common.memttlcache.set(
+            f"user:{user.id}:pick_bottle_count", count + 1, ttl=60
+        )
     except Exception as e:
         await message.reply_text(i18n.t("bot.msg.bottle.pick_failed", locale=lang))
         logger.exception(f"Failed to pick bottle: {e}")
