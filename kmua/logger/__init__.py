@@ -1,10 +1,47 @@
 import logging
+import pickle
 import sys
 from datetime import timedelta
 
 from loguru import logger
+from loguru._recattrs import RecordException
 
 from kmua.config import app_config
+
+
+def _picklable_exc_type(
+    exc_type: type[BaseException] | None,
+) -> type[BaseException] | None:
+    if exc_type is None:
+        return None
+    try:
+        pickle.dumps(exc_type)
+        return exc_type
+    except Exception:
+        for base in getattr(exc_type, "__mro__", ())[1:]:
+            try:
+                pickle.dumps(base)
+                return base
+            except Exception:
+                continue
+        return Exception
+
+
+def _safe_record_exception_reduce(self: RecordException):
+    # Loguru's built-in __reduce__ guards `self.value` against PicklingError
+    # when enqueue=True puts records through multiprocessing.SimpleQueue, but
+    # passes `self.type` through unchecked. Dynamically generated exception
+    # subclasses (such as pydantic_ai's _CategorizedHTTPError variants) fail
+    # `pickle.dumps(self.type)` and break every enqueued handler.
+    exc_type = _picklable_exc_type(self.type)
+    try:
+        pickled_value = pickle.dumps(self.value)
+    except Exception:
+        return (RecordException, (exc_type, None, None))
+    return (RecordException._from_pickled_value, (exc_type, pickled_value, None))
+
+
+RecordException.__reduce__ = _safe_record_exception_reduce  # type: ignore[method-assign]
 
 
 class InterceptHandler(logging.Handler):
