@@ -253,7 +253,8 @@ async def test_update_user_memory_persists_portrait_and_updates_affection(
             )
         ]
     )
-    assert "用户:" in turns_text and "你(AI):" in turns_text
+    assert "对方:" in turns_text and "kmua:" in turns_text
+    assert "你(AI):" not in turns_text
 
     ok = await user_memory.update_user_memory(
         fake_agent,  # type: ignore[arg-type]
@@ -519,7 +520,7 @@ async def test_user_memory_still_consolidates_when_quota_exhausted_without_charg
     before = await affection_mod.get_base_affection(user_id)
     ok = await user_memory.update_user_memory(
         _FakeMemoryAgent(),  # type: ignore[arg-type]
-        "用户: 今天聊得很开心\n你(AI): 我也是呀~",
+        "对方: 今天聊得很开心\nkmua: 我也是呀~",
         user_id,
         quota.Subject(user_id=user_id, chat_id=user_id, in_group=False),
         turns_count=6,
@@ -530,3 +531,5 @@ async def test_user_memory_still_consolidates_when_quota_exhausted_without_charg
     assert await affection_mod.get_base_affection(user_id) > before
     stored = await user_memory.get_user_memory(user_id)
     assert stored is not None and stored.relationship == "经常交流的老朋友"
+    assert "与kmua的关系: 经常交流的老朋友" in stored.to_text(is_group_chat=False)
+    assert "与kmua的关系: 经常交流的老朋友" in stored.to_text(is_group_chat=True)
