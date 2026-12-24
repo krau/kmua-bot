@@ -219,10 +219,11 @@ def format_dialogue_turns(turns: list[DialogueTurn]) -> str:
     """Format paired user/AI dialogue turns grouped by chat with UTC timestamps."""
     if not turns:
         return ""
+    bot_name = app_config.nickname
     grouped: dict[int, list[DialogueTurn]] = {}
     for turn in turns:
         grouped.setdefault(turn.chat_id, []).append(turn)
-    parts: list[str] = ["用户与你的双向对话记录(按聊天分组, 时间为 UTC):"]
+    parts: list[str] = [f"对方与{bot_name}的双向对话记录(按聊天分组, 时间为 UTC):"]
     for chat_turns in grouped.values():
         first = chat_turns[0]
         header = "私聊" if not first.is_group else f"群聊「{first.chat_name}」"
@@ -230,9 +231,9 @@ def format_dialogue_turns(turns: list[DialogueTurn]) -> str:
         for turn in chat_turns:
             u_text = turn.user_text.replace("\n", " ").strip()
             b_text = turn.bot_reply.replace("\n", " ").strip()
-            parts.append(f"  {turn.date:%Y-%m-%d %H:%M} 用户: {u_text}")
+            parts.append(f"  {turn.date:%Y-%m-%d %H:%M} 对方: {u_text}")
             if b_text:
-                parts.append(f"  {turn.date:%Y-%m-%d %H:%M} 你(AI): {b_text}")
+                parts.append(f"  {turn.date:%Y-%m-%d %H:%M} {bot_name}: {b_text}")
     return "\n".join(parts)
 
 
@@ -243,14 +244,14 @@ def format_cross_group_messages(messages: list[UserMessageGlobal]) -> str:
     grouped: dict[int, list[UserMessageGlobal]] = {}
     for msg in messages:
         grouped.setdefault(msg.chat_id, []).append(msg)
-    parts: list[str] = ["用户在群聊中的近期发言记录(按聊天分组, 时间为 UTC):"]
+    parts: list[str] = ["对方在群聊中的近期发言记录(按聊天分组, 时间为 UTC):"]
     for msgs in grouped.values():
         first = msgs[0]
         header = "私聊" if not first.is_group else f"群聊「{first.chat_name}」"
         parts.append(f"[{header}]")
         for msg in msgs:
             text = msg.text.replace("\n", " ").strip()
-            parts.append(f"  {msg.date:%Y-%m-%d %H:%M} 用户: {text}")
+            parts.append(f"  {msg.date:%Y-%m-%d %H:%M} 对方: {text}")
     return "\n".join(parts)
 
 

@@ -9,6 +9,7 @@ from pyrogram.enums import ChatType
 from pyrogram.types import Message
 
 from kmua.common.utils import GROUP_CHAT_TYPES
+from kmua.config import app_config
 
 if TYPE_CHECKING:
     from .group_memory import GroupMemoryService
@@ -184,11 +185,12 @@ class UserMemoryProfile(BaseModel):
 
     def to_text(self, is_group_chat: bool = False) -> str:
         """Render a concise portrait block for prompt injection or user display."""
+        rel_label = f"与{app_config.nickname}的关系"
         labels: tuple[tuple[str, str], ...] = (
             (
                 ("personality", "性格与风格"),
                 ("interests", "兴趣习惯"),
-                ("relationship", "与你的关系"),
+                ("relationship", rel_label),
             )
             if is_group_chat
             else (
@@ -196,7 +198,7 @@ class UserMemoryProfile(BaseModel):
                 ("personality", "性格与风格"),
                 ("interests", "兴趣习惯"),
                 ("current_focus", "近期动态"),
-                ("relationship", "与你的关系"),
+                ("relationship", rel_label),
                 ("notes", "重要备忘"),
             )
         )
@@ -325,11 +327,11 @@ class UserMemoryResult(BaseModel):
     )
     identity: str | None = Field(
         default=None,
-        description="更新后的身份/称呼画像；无变化填 null",
+        description="更新后的身份与称呼印象（直接省略主语或用昵称，勿用「用户」）；无变化填 null",
     )
     personality: str | None = Field(
         default=None,
-        description="更新后的性格与沟通风格；无变化填 null",
+        description="更新后的性格与说话风格印象（简洁自然，勿用「用户」）；无变化填 null",
     )
     interests: list[str] | None = Field(
         default=None,
@@ -341,7 +343,7 @@ class UserMemoryResult(BaseModel):
     )
     relationship: str | None = Field(
         default=None,
-        description="更新后的与 AI 助手的关系与互动印象；无变化填 null",
+        description="更新后的与kmua的关系与互动印象（自然备忘口吻，提及自己用kmua或「我」，严禁出现「用户」「AI」「助手」）；无变化填 null",
     )
     notes: list[str] | None = Field(
         default=None,

@@ -50,6 +50,7 @@ _CONTEXT_AND_MEMORY_PREFIXES = (
     "兴趣习惯:",
     "近期动态:",
     "与你的关系:",
+    "与kmua的关系:",
     "重要备忘:",
     # Legacy 10-field ChatMemoryy labels (must be stripped from historical runs)
     "性格:",
