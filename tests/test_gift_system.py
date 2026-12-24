@@ -70,6 +70,7 @@ async def gift_db(monkeypatch):
             f"gift_active_buffs:{uid}",
             f"gift_recent_event:{uid}",
             f"gift_credit_week_cap:{uid}:{week}",
+            f"gift_perm_aff_day_cap:{uid}:{day}",
             f"gift_lucky_clover:{uid}",
             f"gift_dawn_bell_cd:{uid}",
             f"gift_activity_drop:{uid}:{day}",
@@ -117,9 +118,13 @@ def test_affection_curve_asymmetric_damping_and_sigmoid_score() -> None:
     assert 8 <= gain_at_300 <= 12  # ~0.5x at scale=300
     assert gain_at_800 == 3  # 0.15x floor
 
-    # Moving toward 0 (recovery from negative or loss from high positive) is undamped.
+    # Recovering from negative affection toward 0 stays undamped (1.0x).
     assert affection.calculate_affection_update(-400, 20) == -380
-    assert affection.calculate_affection_update(400, -20) == 380
+    # High positive affection gets a gentle buffer on drops (floor 0.5x).
+    loss_at_400 = 400 - affection.calculate_affection_update(400, -20)
+    loss_at_1200 = 1200 - affection.calculate_affection_update(1200, -20)
+    assert 12 <= loss_at_400 <= 16
+    assert loss_at_1200 == 10  # 0.5x floor
 
     # Stability shrinks changes (including exact 0.1 boundary); boost amplifies positive gains.
     assert affection.calculate_affection_update(0, 20, stability=0.3) == 6
@@ -550,3 +555,35 @@ def test_alembic_gift_migration_backfill_and_downgrade() -> None:
         assert "from_user_id" not in cols_after
         assert "sent_at" not in cols_after
         assert conn.execute(sa.text("SELECT COUNT(*) FROM affection_histogram")).scalar() == 0
+
+
+async def test_gift_daily_permanent_affection_cap_prevents_spam(
+    gift_db, monkeypatch
+) -> None:
+    from kmua.plugins.gift.store import _translate_gift_error
+
+    monkeypatch.setattr(app_config, "gift_daily_affection_cap", 25)
+
+    # First rare chime requests +36, capped to +25 raw gain.
+    chime1 = await database.add_gift_to_user(1001, gift.GiftID.FIREFLY_WIND_CHIME, rarity=3)
+    chime2 = await database.add_gift_to_user(1001, gift.GiftID.FIREFLY_WIND_CHIME, rarity=2)
+    clover = await database.add_gift_to_user(1001, gift.GiftID.LUCKY_CLOVER, rarity=2)
+
+    base_before = await affection.get_base_affection(1001)
+    r1 = await gift_service.send_gift_to_bot(1001, chime1.id)
+    assert r1.detail is not None and "上限 25" in r1.detail
+    base_after_first = await affection.get_base_affection(1001)
+    assert base_after_first > base_before
+
+    # Second chime is refused so the item is not wasted once today's cap is full.
+    with pytest.raises(ValueError, match="Daily gift permanent affection") as exc_info:
+        await gift_service.send_gift_to_bot(1001, chime2.id)
+    assert "今天通过礼物获得的好感度已达上限" in _translate_gift_error(str(exc_info.value))
+    chime2_row = await database.get_gift_by_db_id(chime2.id)
+    assert chime2_row is not None and chime2_row.sent_to_bot is False
+
+    # Multi-effect gifts (Lucky Clover) still grant their main effect and skip affection.
+    r_clover = await gift_service.send_gift_to_bot(1001, clover.id)
+    assert r_clover.detail is not None and "跳过好感部分" in r_clover.detail
+    assert await gift_effects.has_lucky_clover_charge(1001) is True
+    assert await affection.get_base_affection(1001) == base_after_first

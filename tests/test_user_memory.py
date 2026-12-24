@@ -18,7 +18,8 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from kmua import common, database
 from kmua.database.models import Base, UserData
-from kmua.plugins.agent import datatype, memory as memory_plugin, quota, state, user_memory
+from kmua.plugins.agent import datatype, quota, state, user_memory
+from kmua.plugins.agent import memory as memory_plugin
 from kmua.plugins.agent.tools.io.profile import _extended_profile
 from kmua.plugins.agent.tools.io.tools import delete, write
 
@@ -480,3 +481,52 @@ async def test_portrait_reinjected_after_handoff_compaction(memory_db) -> None:
         is_group_chat=False,
     )
     assert c4 is None
+
+
+async def test_user_memory_still_consolidates_when_quota_exhausted_without_charging_debt(
+    memory_db, monkeypatch
+) -> None:
+    from kmua import affection as affection_mod
+
+    user_id = 1001
+    settled: list[str] = []
+
+    async def _deny_quota(_subject: quota.Subject) -> bool:
+        return False
+
+    async def _record_settle(_subject: quota.Subject, _usage: Any) -> None:
+        settled.append("settle")
+
+    async def _record_only(_subject: quota.Subject, _usage: Any) -> None:
+        settled.append("record_only")
+
+    monkeypatch.setattr(quota, "can_start", _deny_quota)
+    monkeypatch.setattr(quota, "settle", _record_settle)
+    monkeypatch.setattr(quota, "record_usage_only", _record_only)
+
+    class _FakeMemoryAgent:
+        async def run(self, **_kwargs):
+            return SimpleNamespace(
+                output=datatype.UserMemoryResult(
+                    profile_changed=True,
+                    relationship="经常交流的老朋友",
+                    affection_option=datatype.AffectionOption.INCREASE,
+                    affection_change_amplitude=datatype.AffectionChangeAmplitude.MEDIUM,
+                ),
+                usage=RunUsage(requests=1, input_tokens=500, output_tokens=50),
+            )
+
+    before = await affection_mod.get_base_affection(user_id)
+    ok = await user_memory.update_user_memory(
+        _FakeMemoryAgent(),  # type: ignore[arg-type]
+        "用户: 今天聊得很开心\n你(AI): 我也是呀~",
+        user_id,
+        quota.Subject(user_id=user_id, chat_id=user_id, in_group=False),
+        turns_count=6,
+    )
+
+    assert ok is True
+    assert settled == ["record_only"]
+    assert await affection_mod.get_base_affection(user_id) > before
+    stored = await user_memory.get_user_memory(user_id)
+    assert stored is not None and stored.relationship == "经常交流的老朋友"
