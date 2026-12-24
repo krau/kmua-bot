@@ -7,6 +7,8 @@ from kmua.logger import logger
 AFFECTION_LIMIT = 2000
 DAMPING_SCALE = 300.0
 MIN_DAMPING = 0.15
+POSITIVE_LOSS_DAMPING_SCALE = 600.0
+MIN_POSITIVE_LOSS_DAMPING = 0.5
 SCORE_SCALE = 150.0
 _TEMP_BONUS_STORAGE_TTL = 86400
 
@@ -35,8 +37,10 @@ def calculate_affection_update(
 
     - Moving away from 0 (same sign as `current`) slows smoothly as `|current|`
       grows, preventing runaway inflation while keeping early growth responsive.
-    - Moving toward 0 (opposite sign, e.g. recovering from negative affection or
-      losing trust from high affection) stays undamped (`1.0x`).
+    - Recovering from negative affection toward 0 stays undamped (`1.0x`).
+    - Losing trust from high positive affection gets a gentle buffer (floor
+      `0.5x`) so long-term positive relationships do not collapse from a few
+      misjudged banter turns while still declining steadily on sustained abuse.
     - `stability` (< 1.0, from Vow Lotus Seal) reduces volatility in both
       directions; `boost` (> 1.0, from Legendary Severed Grass) accelerates
       positive gains.
@@ -46,6 +50,11 @@ def calculate_affection_update(
 
     if current * change > 0:
         damping = max(min_damping, 1.0 / (1.0 + (abs(current) / scale) ** 2))
+    elif current > 0 and change < 0:
+        damping = max(
+            MIN_POSITIVE_LOSS_DAMPING,
+            1.0 / (1.0 + (current / POSITIVE_LOSS_DAMPING_SCALE) ** 2),
+        )
     else:
         damping = 1.0
 
