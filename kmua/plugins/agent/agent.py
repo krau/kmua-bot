@@ -32,7 +32,7 @@ from . import (
     trace,
     utils,
 )
-from .history import compact_history
+from .history import compact_history, load_conversation_history
 from .model_log import ModelActivityLog
 from .output import TypingKeepAlive
 from .prompt import (
@@ -424,8 +424,8 @@ if app_config.agent and app_config.agent_model:
                 message, subject, await quota.get_state(subject), lang
             )
             return
-        history: list[ModelMessage] = await common.memttlcache.get(
-            state.history_key(chat_id, user_id), []
+        history: list[ModelMessage] = await load_conversation_history(
+            chat_id, user_id
         )
         is_group_chat = (
             message.chat is not None and message.chat.type in GROUP_CHAT_TYPES
@@ -1131,8 +1131,8 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
                 )
             )
         chat_id = chat.id
-        history: list[ModelMessage] = await common.memttlcache.get(
-            state.history_key(chat_id, user.id), []
+        history: list[ModelMessage] = await load_conversation_history(
+            chat_id, user.id
         )
         is_group_chat = chat.type in GROUP_CHAT_TYPES
         instructions = (

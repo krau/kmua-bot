@@ -9,10 +9,12 @@ from pydantic_ai import (
     UserContent,
 )
 from pydantic_ai.messages import ModelMessage
+from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.compaction._shared import estimate_context_tokens
 from pyrogram.client import Client as PyrogramClient
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from kmua.common.memory_store import memttlcache
+from kmua.common.memory_store import memstore, memttlcache
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.i18n import i18n
@@ -20,6 +22,7 @@ from kmua.logger import logger
 from kmua.plugins.agent import datatype, provider, quota, safety, state, trace
 from kmua.plugins.agent.cache_stats import log_run_cache_stats
 from kmua.plugins.agent.datatype import AskUserOutput, EndTurn
+from kmua.plugins.agent.history import _is_only_summary, compact_history
 from kmua.plugins.agent.output import TypingKeepAlive, reply_output
 from kmua.plugins.agent.prompt import (
     check_needs_multimodal,
@@ -102,6 +105,125 @@ async def _iter_with_spill_session(
 
 
 _COVERAGE_MAX_MEDIA = 256
+_WARM_COMPACTION_TIMEOUT_SECONDS = 60.0
+_warm_compaction_tasks: set[asyncio.Task[None]] = set()
+_warm_compacting_keys: set[tuple[int, int]] = set()
+
+
+async def _warm_compact_after_exhaustion(
+    *,
+    agi: Agent[Any, Any],
+    model: Any,
+    deps: Any,
+    messages: list[ModelMessage],
+    chat_id: int,
+    user_id: int,
+    expected_session_id: str | None,
+) -> None:
+    """Compact a long history right after quota exhaustion while KV cache is still warm.
+
+    Runs in the background without charging extra debt to the exhausted user,
+    and writes back only if the conversation has not advanced or been cleared.
+    """
+    key = (chat_id, user_id)
+    try:
+        compacted = await asyncio.wait_for(
+            compact_history(
+                messages,
+                model,
+                deps=deps,
+                agent=agi,
+                usage=RunUsage(),
+                force=True,
+            ),
+            timeout=_WARM_COMPACTION_TIMEOUT_SECONDS,
+        )
+        if compacted == messages:
+            return
+        if state.is_running(chat_id, user_id):
+            logger.debug(
+                f"Skip warm compaction writeback for chat {chat_id} user {user_id}: "
+                "new turn in flight"
+            )
+            return
+        current_session = await memstore.get(state.session_key(chat_id, user_id))
+        if expected_session_id is not None and current_session != expected_session_id:
+            logger.debug(
+                f"Skip warm compaction writeback for chat {chat_id} user {user_id}: "
+                "session changed"
+            )
+            return
+        current_history = await memttlcache.get(state.history_key(chat_id, user_id))
+        if not current_history or len(current_history) != len(messages):
+            logger.debug(
+                f"Skip warm compaction writeback for chat {chat_id} user {user_id}: "
+                "history changed"
+            )
+            return
+        await memttlcache.set(
+            state.history_key(chat_id, user_id),
+            compacted,
+            ttl=app_config.cachettl_agent_history,
+        )
+        logger.info(
+            f"post-exhaustion warm compaction saved for chat {chat_id} user {user_id}: "
+            f"{len(messages)} -> {len(compacted)} messages"
+        )
+    except Exception as e:
+        logger.warning(
+            f"post-exhaustion warm compaction failed for chat {chat_id} "
+            f"user {user_id}: {e.__class__.__name__} - {e}"
+        )
+    finally:
+        _warm_compacting_keys.discard(key)
+
+
+async def _maybe_schedule_warm_compaction(
+    *,
+    agi: Agent[Any, Any],
+    model: Any,
+    deps: Any,
+    messages: list[ModelMessage],
+    chat_id: int,
+    user_id: int,
+    subject: quota.Subject,
+) -> asyncio.Task[None] | None:
+    """Spawn background warm compaction when quota just ran out on a large history."""
+    min_tokens = app_config.agent_exhausted_warm_compact_min_tokens
+    if (
+        min_tokens <= 0
+        or not app_config.agent_compaction_summarize
+        or not messages
+        or _is_only_summary(messages)
+    ):
+        return None
+    key = (chat_id, user_id)
+    if key in _warm_compacting_keys:
+        return None
+    if estimate_context_tokens(messages) < min_tokens:
+        return None
+    if await quota.can_start(subject):
+        return None
+
+    expected_session_id = await memstore.get(state.session_key(chat_id, user_id))
+    _warm_compacting_keys.add(key)
+    task = asyncio.create_task(
+        _warm_compact_after_exhaustion(
+            agi=agi,
+            model=model,
+            deps=deps,
+            messages=list(messages),
+            chat_id=chat_id,
+            user_id=user_id,
+            expected_session_id=(
+                expected_session_id if isinstance(expected_session_id, str) else None
+            ),
+        ),
+        name=f"warm-compact-{chat_id}-{user_id}",
+    )
+    _warm_compaction_tasks.add(task)
+    task.add_done_callback(_warm_compaction_tasks.discard)
+    return task
 
 
 async def advance_prompt_coverage(
@@ -439,14 +561,30 @@ async def _run_agent_impl(
                             ttl=300,
                         )
                         state.mark_bot_replied(chat_id, ttl=300.0)
+                saved_messages: list[ModelMessage] | None = None
                 if persist_history:
+                    saved_messages = list(agent_run.all_messages())
                     await memttlcache.set(
                         state.history_key(chat_id, user_id),
-                        agent_run.all_messages(),
+                        saved_messages,
                         ttl=app_config.cachettl_agent_history,
                     )
                 if coverage_meta is not None:
                     await advance_prompt_coverage(chat_id, user_id, coverage_meta)
+                if (
+                    persist_history
+                    and not deps.is_scheduled_run
+                    and saved_messages is not None
+                ):
+                    await _maybe_schedule_warm_compaction(
+                        agi=agi,
+                        model=use_model,
+                        deps=deps,
+                        messages=saved_messages,
+                        chat_id=chat_id,
+                        user_id=user_id,
+                        subject=subject,
+                    )
                 if not deps.is_scheduled_run and full_output and message is not None:
                     try:
                         from kmua.plugins.agent import memory as memory_plugin

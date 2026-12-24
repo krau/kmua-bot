@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -25,6 +25,7 @@ from pydantic_ai import Agent, ModelMessage
 from pydantic_ai.messages import (
     MULTI_MODAL_CONTENT_TYPES,
     ModelRequest,
+    ModelResponse,
     RetryPromptPart,
     SystemPromptPart,
     ToolCallPart,
@@ -34,16 +35,17 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.usage import RunUsage
+from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.compaction._shared import (
     estimate_context_tokens,
     estimate_token_count,
 )
 from pydantic_ai_harness.compaction._summary import is_summary_part, summary_request
 
+from kmua.common.memory_store import memttlcache
 from kmua.config import app_config
 from kmua.logger import logger
-from kmua.plugins.agent import trace
+from kmua.plugins.agent import state, trace
 
 
 def find_deferred_tool_call_index(
@@ -198,6 +200,291 @@ def _is_only_summary(messages: Sequence[ModelMessage]) -> bool:
     )
 
 
+_COLD_TOOL_RETURN_MAX_CHARS = 500
+_COLD_PRUNE_NOTICE = (
+    "Earlier conversation turns were automatically omitted after a long idle "
+    "period to keep context compact. Continue naturally using the remaining "
+    "recent turns and any injected long-term memories."
+)
+
+
+def _normalize_utc(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    return None
+
+
+def last_history_activity(messages: Sequence[ModelMessage]) -> datetime | None:
+    """Return the most recent UTC timestamp recorded anywhere in *messages*."""
+    for msg in reversed(messages):
+        ts = _normalize_utc(getattr(msg, "timestamp", None))
+        if ts is not None:
+            return ts
+        for part in reversed(getattr(msg, "parts", ())):
+            ts = _normalize_utc(getattr(part, "timestamp", None))
+            if ts is not None:
+                return ts
+            meta = getattr(part, "metadata", None)
+            if isinstance(meta, dict):
+                ts = _normalize_utc(meta.get("created_at"))
+                if ts is not None:
+                    return ts
+    return None
+
+
+def _strip_all_multimodal(
+    messages: Sequence[ModelMessage],
+) -> tuple[list[ModelMessage], bool]:
+    """Replace all multimodal items in *messages* with text placeholders."""
+    result: list[ModelMessage] = []
+    any_changed = False
+    for msg in messages:
+        if not isinstance(msg, ModelRequest):
+            result.append(msg)
+            continue
+        new_parts = list(msg.parts)
+        msg_changed = False
+        for idx, part in enumerate(new_parts):
+            if isinstance(part, UserPromptPart) and isinstance(part.content, list):
+                new_content: list[UserContent] = []
+                part_changed = False
+                for item in part.content:
+                    if isinstance(item, MULTI_MODAL_CONTENT_TYPES):
+                        new_content.append("[multimodal content removed]")
+                        part_changed = True
+                    else:
+                        new_content.append(item)
+                if part_changed:
+                    new_parts[idx] = replace(part, content=new_content)
+                    msg_changed = True
+            elif isinstance(part, ToolReturnPart) and isinstance(
+                part.content, MULTI_MODAL_CONTENT_TYPES
+            ):
+                new_parts[idx] = replace(part, content="[multimodal content removed]")
+                msg_changed = True
+        if msg_changed:
+            result.append(replace(msg, parts=new_parts))
+            any_changed = True
+        else:
+            result.append(msg)
+    return result, any_changed
+
+
+def _fold_large_tool_returns(
+    messages: Sequence[ModelMessage], *, max_chars: int = _COLD_TOOL_RETURN_MAX_CHARS
+) -> tuple[list[ModelMessage], bool]:
+    """Replace oversized text tool returns with a compact placeholder."""
+    result: list[ModelMessage] = []
+    any_changed = False
+    for msg in messages:
+        if not isinstance(msg, ModelRequest):
+            result.append(msg)
+            continue
+        new_parts = list(msg.parts)
+        msg_changed = False
+        for idx, part in enumerate(new_parts):
+            if (
+                isinstance(part, ToolReturnPart)
+                and isinstance(part.content, str)
+                and len(part.content) > max_chars
+            ):
+                new_parts[idx] = replace(
+                    part,
+                    content=(
+                        f"[previous {part.tool_name} output omitted: "
+                        f"{len(part.content)} chars]"
+                    ),
+                )
+                msg_changed = True
+        if msg_changed:
+            result.append(replace(msg, parts=new_parts))
+            any_changed = True
+        else:
+            result.append(msg)
+    return result, any_changed
+
+
+def _is_turn_start(message: ModelMessage) -> bool:
+    if not isinstance(message, ModelRequest):
+        return False
+    has_tool_return = any(
+        isinstance(p, (ToolReturnPart, RetryPromptPart)) for p in message.parts
+    )
+    if has_tool_return:
+        return False
+    return any(
+        isinstance(p, UserPromptPart) or is_summary_part(p) for p in message.parts
+    )
+
+
+def _split_into_turns(messages: Sequence[ModelMessage]) -> list[list[ModelMessage]]:
+    """Group messages into protocol-valid turns so tool call/return pairs never split."""
+    turns: list[list[ModelMessage]] = []
+    current: list[ModelMessage] = []
+    for msg in messages:
+        if current and _is_turn_start(msg):
+            turns.append(current)
+            current = [msg]
+        else:
+            current.append(msg)
+    if current:
+        turns.append(current)
+    return turns
+
+
+def _reset_response_usage(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """Clear stale provider usage anchors on retained responses after pruning."""
+    out: list[ModelMessage] = []
+    for msg in messages:
+        if isinstance(msg, ModelResponse):
+            out.append(replace(msg, usage=RequestUsage()))
+        else:
+            out.append(msg)
+    return out
+
+
+def prune_cold_history(
+    messages: Sequence[ModelMessage],
+    *,
+    now: datetime | None = None,
+    idle_seconds: int | None = None,
+    max_tokens: int | None = None,
+) -> tuple[list[ModelMessage], bool]:
+    """Zero-LLM pruning for stale histories whose provider prompt cache is cold.
+
+    When a conversation has been idle for at least ``idle_seconds`` and its
+    estimated context size exceeds ``max_tokens``, strip old multimodal blobs,
+    fold large historical tool outputs, and drop oldest complete turns until
+    within budget. Active (warm) conversations are returned untouched.
+    """
+    if not messages or _is_only_summary(messages):
+        return list(messages), False
+
+    effective_idle = (
+        app_config.agent_cold_history_idle_seconds
+        if idle_seconds is None
+        else idle_seconds
+    )
+    effective_max = (
+        app_config.agent_cold_history_max_tokens
+        if max_tokens is None
+        else max_tokens
+    )
+    if effective_idle <= 0 or effective_max <= 0:
+        return list(messages), False
+
+    last_ts = last_history_activity(messages)
+    if last_ts is None:
+        return list(messages), False
+
+    current_time = now if now is not None else datetime.now(UTC)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=UTC)
+    if (current_time - last_ts).total_seconds() < effective_idle:
+        return list(messages), False
+
+    before_tokens = estimate_context_tokens(messages)
+    if before_tokens <= effective_max:
+        return list(messages), False
+
+    pruned, stripped_media = _strip_all_multimodal(messages)
+    changed = stripped_media
+
+    turns = _split_into_turns(pruned)
+    if len(turns) > 1:
+        folded_older: list[list[ModelMessage]] = []
+        for turn in turns[:-1]:
+            folded_turn, turn_changed = _fold_large_tool_returns(turn)
+            folded_older.append(folded_turn)
+            changed = changed or turn_changed
+        turns = [*folded_older, turns[-1]]
+
+    deferred_idx = find_deferred_tool_call_index(pruned)
+    min_kept_turns = 1
+    if deferred_idx is not None:
+        # Keep the turn containing the unresolved deferred call (and anything after it).
+        seen = 0
+        for turn_idx, turn in enumerate(turns):
+            seen += len(turn)
+            if seen > deferred_idx:
+                min_kept_turns = max(1, len(turns) - turn_idx)
+                break
+
+    dropped_turns: list[ModelMessage] = []
+    flat = [msg for turn in turns for msg in turn]
+    while len(turns) > min_kept_turns and estimate_token_count(flat) > effective_max:
+        dropped_turns.extend(turns.pop(0))
+        changed = True
+        flat = [msg for turn in turns for msg in turn]
+
+    # If the remaining turn(s) still exceed budget, fold large tool returns there too.
+    if estimate_token_count(flat) > effective_max:
+        folded_flat, folded_last = _fold_large_tool_returns(flat)
+        if folded_last:
+            flat = folded_flat
+            changed = True
+
+    if dropped_turns:
+        standing_parts = _extract_system_prompts(dropped_turns)
+        prefix: list[ModelMessage] = (
+            [ModelRequest(parts=standing_parts)] if standing_parts else []
+        )
+        first_is_summary = (
+            bool(flat)
+            and isinstance(flat[0], ModelRequest)
+            and any(is_summary_part(p) for p in flat[0].parts)
+        )
+        if not first_is_summary:
+            prefix.append(summary_request(_COLD_PRUNE_NOTICE, created_at=current_time))
+        flat = [*prefix, *flat]
+
+    if not changed:
+        return list(messages), False
+
+    return _reset_response_usage(flat), True
+
+
+async def load_conversation_history(
+    chat_id: int,
+    user_id: int,
+    *,
+    persist_pruned: bool = True,
+) -> list[ModelMessage]:
+    """Load cached conversation history, applying cold-cache pruning when stale."""
+    raw = await memttlcache.get(state.history_key(chat_id, user_id), [])
+    history: list[ModelMessage] = list(raw) if raw else []
+    if not history:
+        return []
+    pruned, did_prune = prune_cold_history(history)
+    if did_prune:
+        before_tokens = estimate_context_tokens(history)
+        after_tokens = estimate_token_count(pruned)
+        logger.info(
+            f"cold-cache prune: chat={chat_id} user={user_id} "
+            f"{len(history)} -> {len(pruned)} messages "
+            f"({before_tokens} -> ~{after_tokens} est. tokens)"
+        )
+        if persist_pruned:
+            try:
+                await memttlcache.set(
+                    state.history_key(chat_id, user_id),
+                    pruned,
+                    ttl=app_config.cachettl_agent_history,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Failed to persist cold-pruned history for chat {chat_id} "
+                    f"user {user_id}: {e.__class__.__name__} - {e}"
+                )
+    return pruned
+
+
 def _extract_system_prompts(messages: Sequence[ModelMessage]) -> list[SystemPromptPart]:
     """Preserve any explicit standing `SystemPromptPart`s from summarized messages."""
     parts: list[SystemPromptPart] = []
@@ -299,14 +586,17 @@ async def compact_history(
     deps: object | None = None,
     agent: Any | None = None,
     usage: RunUsage | None = None,
+    *,
+    force: bool = False,
 ) -> list[ModelMessage]:
     """Compact conversation history via a full in-place handoff summary.
 
     When estimated context tokens exceed ``agent_context_window_tokens`` x
-    ``agent_context_compress_ratio``, the entire prior history (everything
-    before an unresolved deferred tool call, and before the current fresh user
-    prompt if one is at the tail) is summarized in place on the same model and
-    prefix, replacing all prior messages with a single handoff summary.
+    ``agent_context_compress_ratio`` (or unconditionally when ``force=True``,
+    used by post-exhaustion warm compaction), the entire prior history
+    (everything before an unresolved deferred tool call, and before the current
+    fresh user prompt if one is at the tail) is summarized in place on the same
+    model and prefix, replacing all prior messages with a single handoff summary.
     """
     if not messages:
         return []
@@ -318,12 +608,16 @@ async def compact_history(
     result: list[ModelMessage] = list(messages)
     window = app_config.agent_context_window_tokens
     if (
-        window > 0
+        (force or window > 0)
         and app_config.agent_compaction_summarize
         and model is not None
         and agent is not None
     ):
-        target = max(1, int(window * app_config.agent_context_compress_ratio))
+        target = (
+            max(1, int(window * app_config.agent_context_compress_ratio))
+            if window > 0
+            else 0
+        )
         deferred_idx = find_deferred_tool_call_index(messages)
         prefix: list[ModelMessage] = (
             list(messages) if deferred_idx is None else list(messages[:deferred_idx])
@@ -333,7 +627,7 @@ async def compact_history(
         )
 
         estimated = estimate_context_tokens(prefix) if prefix else 0
-        if prefix and estimated > target:
+        if prefix and (force or estimated > target):
             if not tail and _is_fresh_user_request(prefix[-1]):
                 to_summarize = prefix[:-1]
                 current_turn: list[ModelMessage] = [prefix[-1]]
@@ -372,7 +666,7 @@ async def compact_history(
                     logger.info(
                         f"compaction: handoff summarized {len(messages)} -> "
                         f"{len(result)} messages ({estimated} -> ~{after_est} "
-                        f"est. tokens, target={target})"
+                        f"est. tokens, target={target}, force={force})"
                     )
                 else:
                     logger.warning(
@@ -388,5 +682,8 @@ __all__ = [
     "InPlaceSummarizingCompaction",
     "compact_history",
     "find_deferred_tool_call_index",
+    "last_history_activity",
+    "load_conversation_history",
+    "prune_cold_history",
     "truncate_multimodal",
 ]

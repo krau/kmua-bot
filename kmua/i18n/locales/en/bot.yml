@@ -287,6 +287,7 @@ bot:
           You've used up today's free AI credits.
           It resets tomorrow.
         exhausted_group: This chat has no AI credits available right now. Please contact the bot admin.
+        exhausted_long_history_hint: This conversation has a long context; tap the button below or send /forget to start fresh and save credits tomorrow.
     wordcloud:
       generating: Already generating, please wait a moment...
       generated: Word cloud of recent chat history.

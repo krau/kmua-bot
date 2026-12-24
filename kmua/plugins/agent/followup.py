@@ -11,6 +11,7 @@ from kmua.common.utils import GROUP_CHAT_TYPES, is_explicit_reply
 from kmua.config import app_config
 from kmua.logger import logger
 from kmua.plugins.agent import datatype, jev, provider, quota, state, trace
+from kmua.plugins.agent.history import load_conversation_history
 from kmua.plugins.agent.prompt import (
     build_ctx_info,
     get_input_prompt,
@@ -304,8 +305,8 @@ Bot回复: {bot_full_output}
         affection_prompt = await get_user_affection_prompt(user_data.id)
         if affection_prompt:
             instructions = f"{instructions}\n\n{affection_prompt}" if instructions else affection_prompt
-        history: list[ModelMessage] = await memttlcache.get(
-            state.history_key(chat.id, user.id), []
+        history: list[ModelMessage] = await load_conversation_history(
+            chat.id, user.id
         )
         ctx_info = await build_ctx_info(
             message=message,

@@ -286,6 +286,20 @@ class _AppConfig(pydantic.BaseModel):
     # windows do not let giant single parts linger in history; large payloads
     # should be passed by path/handle and read selectively with tools.
     agent_clamp_max_part_tokens: int = pydantic.Field(default=16_000, ge=1)
+    # Post-exhaustion warm compaction: when a run exhausts today's quota and
+    # history is at least this many estimated tokens, summarize it in the
+    # background while the provider prompt cache is still warm so the next
+    # day's turn does not pay 100% uncached input for yesterday's full context.
+    # 0 disables warm post-exhaustion compaction.
+    agent_exhausted_warm_compact_min_tokens: int = pydantic.Field(
+        default=24_000, ge=0
+    )
+    # Cold-cache pruning: after this many idle seconds (provider prompt cache
+    # assumed cold), prune histories larger than `agent_cold_history_max_tokens`
+    # locally (zero LLM calls) instead of re-sending huge uncached context.
+    # Setting either value to 0 disables cold-history pruning.
+    agent_cold_history_idle_seconds: int = pydantic.Field(default=7200, ge=0)
+    agent_cold_history_max_tokens: int = pydantic.Field(default=16_000, ge=0)
     # Instruction for the in-place summary call (runs on the conversation's
     # own model and system prompt; only this wording is customizable).
     agent_compaction_summary_instruction: str = (

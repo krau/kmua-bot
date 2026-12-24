@@ -27,6 +27,8 @@ import pyrogram
 import pyrogram.enums
 import pyrogram.types
 from pydantic_ai.usage import RunUsage
+from pydantic_ai_harness.compaction._shared import estimate_context_tokens
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from kmua import database
 from kmua.common.memory_store import memttlcache
@@ -36,6 +38,7 @@ from kmua.i18n import i18n
 from kmua.logger import logger
 from kmua.plugins.agent import billing
 from kmua.plugins.agent import state as agent_state
+from kmua.plugins.agent.history import _is_only_summary
 
 SCOPE_USER = database.SCOPE_USER
 SCOPE_CHAT = database.SCOPE_CHAT
@@ -270,6 +273,25 @@ def _notice_key(subject: Subject) -> str:
     return agent_state.quota_notice_key(subject.cache_key)
 
 
+_LONG_HISTORY_HINT_DEFAULT_TOKENS = 16_000
+
+
+async def _has_long_history(subject: Subject) -> bool:
+    if subject.chat_id is None or subject.user_id is None:
+        return False
+    raw = await memttlcache.get(
+        agent_state.history_key(subject.chat_id, subject.user_id), None
+    )
+    if not raw or _is_only_summary(raw):
+        return False
+    threshold = (
+        app_config.agent_cold_history_max_tokens
+        if app_config.agent_cold_history_max_tokens > 0
+        else _LONG_HISTORY_HINT_DEFAULT_TOKENS
+    )
+    return estimate_context_tokens(raw) >= threshold
+
+
 async def notify_exhausted(
     message: pyrogram.types.Message, subject: Subject, state: QuotaState, lang: str
 ) -> None:
@@ -279,8 +301,30 @@ async def notify_exhausted(
         if await memttlcache.get(key):
             return
         await memttlcache.set(key, True, ttl=_NOTICE_TTL_SECONDS)
+    text = exhausted_text(state, lang)
+    reply_markup: InlineKeyboardMarkup | None = None
+    if (
+        subject.chat_id is not None
+        and subject.user_id is not None
+        and await _has_long_history(subject)
+    ):
+        hint = i18n.t("bot.msg.agent.quota.exhausted_long_history_hint", locale=lang)
+        text = f"{text.rstrip()}\n\n{hint}"
+        reply_markup = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        text=i18n.t("bot.button.agent.clear_history", locale=lang),
+                        callback_data=f"agent_clear_history:{subject.chat_id}:{subject.user_id}",
+                    )
+                ]
+            ]
+        )
     try:
-        await message.reply_text(exhausted_text(state, lang))
+        if reply_markup is not None:
+            await message.reply_text(text, reply_markup=reply_markup)
+        else:
+            await message.reply_text(text)
     except Exception as e:
         logger.warning(f"Failed to send quota notice: {e.__class__.__name__} - {e}")
 

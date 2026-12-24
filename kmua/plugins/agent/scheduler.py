@@ -27,18 +27,19 @@ from kmua import common, database
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.database.agent_schedule import (
-    AgentScheduledTask,
     MODE_MESSAGE,
     SCHEDULE_TYPE_CRON,
     SCHEDULE_TYPE_ONCE,
     STATUS_ACTIVE,
     STATUS_PAUSED,
+    AgentScheduledTask,
     compute_next_cron_run,
     ensure_utc,
     validate_timezone,
 )
 from kmua.logger import logger
 from kmua.plugins.agent import datatype, quota, runner, state
+from kmua.plugins.agent.history import load_conversation_history
 from kmua.plugins.agent.styling import convert_md_chunks
 from kmua.plugins.agent.whitelist import is_chat_allowed
 
@@ -518,9 +519,9 @@ async def execute_scheduled_task(
                             thread_id=task.thread_id,
                             is_pseudo_user=task.user_id in quota.PSEUDO_USER_IDS,
                         )
-                        history: list[ModelMessage] = list(
-                            await common.memttlcache.get(
-                                state.history_key(task.chat_id, task.user_id), []
+                        history: list[ModelMessage] = (
+                            await load_conversation_history(
+                                task.chat_id, task.user_id, persist_pruned=False
                             )
                         )
                         instructions = (

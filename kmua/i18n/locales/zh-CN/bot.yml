@@ -159,6 +159,7 @@ bot:
         exhausted: |
           今天的雌元用完啦! 明天再来吧~
         exhausted_group: 本群暂时没有可用的 AI 额度, 请联系 bot 管理员~
+        exhausted_long_history_hint: 当前对话上下文较长，明天继续前可点击下方按钮或发送 /forget 开启新话题以节省额度。
     wordcloud:
       generating: 已经正在生成啦, 请稍等一会儿...
       generated: 最近聊天记录的词云图
