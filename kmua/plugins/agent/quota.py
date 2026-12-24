@@ -469,6 +469,26 @@ async def _has_capacity(
     return False
 
 
+async def record_usage_only(subject: Subject, usage: RunUsage | None) -> None:
+    """Record raw token & credit stats without charging or creating negative debt.
+
+    Used for lightweight post-exhaustion background consolidation (such as user
+    memory/affection updates after a user hits their daily free cap).
+    """
+    meter = billing.from_run_usage(usage)
+    day = database.utc_day()
+    await database.record_and_charge(
+        subject.accounts(),
+        (),
+        day,
+        meter.credits,
+        meter.input_tokens,
+        meter.output_tokens,
+        meter.cache_read_tokens,
+        meter.cache_write_tokens,
+    )
+
+
 async def settle(subject: Subject, usage: RunUsage | None) -> None:
     """按本次 run 的实际用量结算 credits, 同时保留全部原始 token 统计。
 
@@ -693,6 +713,7 @@ __all__ = [
     "get_state",
     "get_user_chat_borrow",
     "notify_exhausted",
+    "record_usage_only",
     "settle",
     "settle_metered",
     "status_text",
