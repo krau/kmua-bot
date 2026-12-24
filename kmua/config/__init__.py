@@ -619,6 +619,9 @@ class _AppConfig(pydantic.BaseModel):
     coin_add_chance_for_user_make_quote: float = 0.5
     # Allow gifts like Amber Time Dew / Stardust Tuberose to grant AI credits (weekly capped).
     gift_credit_exchange_enabled: bool = True
+    # Daily cap on raw permanent affection gained via gifts (UTC day; 0 = unlimited).
+    # Prevents coin-rich users from buying unlimited permanent affection / AI quota tiers.
+    gift_daily_affection_cap: int = pydantic.Field(default=25, ge=0)
     coin_add_on_randquote_max_pb: float = 0.4  # 防止某些群组设置过高的主动引用概率
     coin_add_chance_on_randquote: float = 0.5
     coin_add_chance_on_slash: float = 0.05

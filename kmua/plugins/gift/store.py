@@ -603,6 +603,8 @@ def _translate_gift_error(message: str) -> str:
         return mapping[message]
     if "Weekly credit" in message or "Daily credit" in message:
         return "本周 AI 额度兑换已达上限，下周再来吧"
+    if "Daily gift permanent affection" in message:
+        return "今天通过礼物获得的好感度已达上限，明天再送吧"
     if "Dawn bell herb cooldown" in message:
         return f"晓钟之草每天限用 1 次，冷却中 {message.split('active', 1)[-1].strip()}"
     if "currently disabled" in message:

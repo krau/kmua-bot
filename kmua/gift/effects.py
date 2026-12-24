@@ -28,12 +28,14 @@ MAX_WEEKLY_CREDIT_USES = 2
 MAX_WEEKLY_CREDIT_AMOUNT = 80
 DAWN_BELL_COOLDOWN_SECONDS = 86400
 _WEEKLY_CAP_TTL = 86400 * 8
+_DAILY_AFFECTION_CAP_TTL = 90_000  # 25 hours, safely covers a UTC day
 _RECENT_GIFT_TTL = 7200  # 2 hours for Agent conversational awareness
 _BUFF_STORAGE_TTL = 86400  # 24 hours max cache envelope; individual buffs expire by ts
 
 EffectHandler = Callable[[int, Any, Gift], Awaitable[str | None]]
 _EFFECT_REGISTRY: dict[GiftID, EffectHandler] = {}
 _clover_lock = asyncio.Lock()
+_gift_affection_lock = asyncio.Lock()
 
 
 def register_effect(gift_id: GiftID) -> Callable[[EffectHandler], EffectHandler]:
@@ -79,6 +81,11 @@ def _recent_gift_key(user_id: int) -> str:
 def _weekly_credit_cap_key(user_id: int) -> str:
     week = datetime.now(UTC).strftime("%G-W%V")
     return f"gift_credit_week_cap:{user_id}:{week}"
+
+
+def _daily_affection_cap_key(user_id: int) -> str:
+    day = datetime.now(UTC).date().isoformat()
+    return f"gift_perm_aff_day_cap:{user_id}:{day}"
 
 
 def _lucky_clover_key(user_id: int) -> str:
@@ -274,6 +281,44 @@ async def _grant_weekly_capped_credits(
     return grant, new_balance
 
 
+async def _apply_gift_permanent_affection(
+    user_id: int,
+    requested: int,
+    *,
+    strict: bool = False,
+) -> tuple[int, int, int, int]:
+    """Grant permanent affection from a gift subject to `gift_daily_affection_cap`.
+
+    Returns `(before, after, granted_raw, daily_cap)`. When `strict=True` (for
+    pure permanent-affection gifts), raises `ValueError` if today's cap is
+    already exhausted so the gift item is not wasted.
+    """
+    cap = app_config.gift_daily_affection_cap
+    if requested <= 0 or cap <= 0:
+        before, after = await affection.update_user_affection(
+            user_id=user_id, change=requested
+        )
+        return before, after, requested, cap
+
+    async with _gift_affection_lock:
+        key = _daily_affection_cap_key(user_id)
+        used = max(0, int(await common.memttlcache.get(key, 0) or 0))
+        remaining = max(0, cap - used)
+        if remaining <= 0:
+            if strict:
+                raise ValueError(
+                    f"Daily gift permanent affection limit reached ({cap}/day)"
+                )
+            base = await affection.get_base_affection(user_id)
+            return base, base, 0, cap
+        grant = min(requested, remaining)
+        before, after = await affection.update_user_affection(
+            user_id=user_id, change=grant
+        )
+        await common.memttlcache.set(key, used + grant, ttl=_DAILY_AFFECTION_CAP_TTL)
+        return before, after, grant, cap
+
+
 async def apply_gift_effect(
     user_id: int, gift_item: Any, gift_def: Gift
 ) -> str | None:
@@ -315,8 +360,8 @@ async def _effect_firefly_wind_chime(
 ) -> str:
     rarity = int(gift_item.rarity)
     base_gain = int(gift_def.effects.get("affection_change", 12)) * rarity
-    before, after = await affection.update_user_affection(
-        user_id=user_id, change=base_gain
+    before, after, granted, cap = await _apply_gift_permanent_affection(
+        user_id, base_gain, strict=True
     )
     delta = after - before
     await set_active_buff(
@@ -327,7 +372,12 @@ async def _effect_firefly_wind_chime(
         summary="下次聊天 kmua 会记得这份礼物",
         duration_seconds=_RECENT_GIFT_TTL,
     )
-    return f"🎐 永久好感度 {before} → {after}（{delta:+d}），kmua 记住你送的礼物啦。"
+    cap_note = (
+        f"（受今日礼物好感上限 {cap} 影响，本次按 +{granted} 结算）"
+        if cap > 0 and granted < base_gain
+        else ""
+    )
+    return f"🎐 永久好感度 {before} → {after}（{delta:+d}）{cap_note}，kmua 记住你送的礼物啦。"
 
 
 @register_effect(GiftID.LUCKY_CLOVER)
@@ -360,12 +410,16 @@ async def _effect_lucky_clover(
             summary=f"漂流瓶免币剩余 {total_charges} 次",
             duration_seconds=duration,
         )
-    before, after = await affection.update_user_affection(
-        user_id=user_id, change=aff_gain
+    before, after, granted, cap = await _apply_gift_permanent_affection(
+        user_id, aff_gain, strict=False
     )
+    if granted > 0:
+        aff_text = f"，永久好感 {before} → {after}（{after - before:+d}）"
+    else:
+        aff_text = f"（今日礼物好感已达上限 {cap}，已跳过好感部分）"
     return (
-        f"🍀 获得 {add_charges} 次漂流瓶免硬币机会（当前共 {total_charges} 次，24 小时内有效），"
-        f"永久好感 {before} → {after}（{after - before:+d}）。"
+        f"🍀 获得 {add_charges} 次漂流瓶免硬币机会（当前共 {total_charges} 次，24 小时内有效）"
+        f"{aff_text}。"
     )
 
 
@@ -375,12 +429,17 @@ async def _effect_mirror_butterfly(
 ) -> str:
     rarity = int(gift_item.rarity)
     base_gain = int(gift_def.effects.get("affection_change", 10)) * rarity
-    before, after = await affection.update_user_affection(
-        user_id=user_id, change=base_gain
+    before, after, granted, cap = await _apply_gift_permanent_affection(
+        user_id, base_gain, strict=True
     )
     delta = after - before
+    cap_note = (
+        f"（受今日礼物好感上限 {cap} 影响，本次按 +{granted} 结算）"
+        if cap > 0 and granted < base_gain
+        else ""
+    )
     return (
-        f"🦋 永久好感度 {before} → {after}（{delta:+d}）。\n"
+        f"🦋 永久好感度 {before} → {after}（{delta:+d}）{cap_note}。\n"
         "提示：在群里回复好友发 /gift 可以把双生花首次转赠给对方，双方都能领硬币奖励。"
     )
 
@@ -510,10 +569,13 @@ async def _effect_dawn_bell_herb(
     extra = ""
     if rarity >= GiftRarity.LEGENDARY:
         heal = int(gift_def.effects.get("legendary_heal", 25))
-        before, after = await affection.update_user_affection(
-            user_id=user_id, change=heal
+        before, after, granted, _ = await _apply_gift_permanent_affection(
+            user_id, heal, strict=False
         )
-        extra = f"；禁华品质额外回复好感 {before} → {after}（{after - before:+d}）"
+        if granted > 0:
+            extra = (
+                f"；禁华品质额外回复好感 {before} → {after}（{after - before:+d}）"
+            )
     return f"🔔 已解除 AI 拉黑，接下来 {minutes} 分钟内免疫拉黑{extra}（每天限用 1 次）。"
 
 
@@ -561,8 +623,8 @@ async def _effect_stardust_tuberose(
     duration = int(gift_def.effects.get("duration", 7200))
     credits_req = int(gift_def.effects.get("credits_per_rarity", 10)) * rarity
 
-    before, after = await affection.update_user_affection(
-        user_id=user_id, change=perm_gain
+    before, after, granted, cap = await _apply_gift_permanent_affection(
+        user_id, perm_gain, strict=False
     )
     await affection.set_user_temporary_affection_bonus(
         user_id=user_id,
@@ -581,21 +643,31 @@ async def _effect_stardust_tuberose(
 
     credit_text = ""
     try:
-        granted, new_balance = await _grant_weekly_capped_credits(
+        granted_credits, new_balance = await _grant_weekly_capped_credits(
             user_id,
             credits_req,
             gift_db_id=gift_item.id,
             reason=f"gift:{gift_def.id}:r{rarity}",
         )
-        credit_text = f"\nAI 额度 +{granted} credits（当前余额 {new_balance}）。"
+        credit_text = f"\nAI 额度 +{granted_credits} credits（当前余额 {new_balance}）。"
     except ValueError as e:
         if "disabled" in str(e):
             credit_text = ""
         else:
             credit_text = "\n（本周 AI 额度兑换已达上限，已跳过额度部分。）"
 
+    if granted > 0:
+        cap_note = (
+            f"（受今日上限 {cap} 影响按 +{granted} 结算）"
+            if cap > 0 and granted < perm_gain
+            else ""
+        )
+        perm_text = f"永久好感 {before} → {after}（{after - before:+d}）{cap_note}，"
+    else:
+        perm_text = f"（今日礼物好感已达上限 {cap}，已跳过永久好感），"
+
     return (
-        f"✨ 夜光花生效：永久好感 {before} → {after}（{after - before:+d}），"
+        f"✨ 夜光花生效：{perm_text}"
         f"临时好感再 +{temp_gain}（持续 {duration // 3600} 小时）。{credit_text}"
     )
 
