@@ -535,13 +535,33 @@ class _AppConfig(pydantic.BaseModel):
     agent_usage_request_limit: int | None = None
     agent_usage_tool_calls_limit: int = 0
     agent_usage_total_tokens_limit: int = 0
-    # 每个用户每天的免费 agent 额度, 单位是 credits (额度代币), 跨群共享, 按 UTC 日重置。
-    # credits 与模型 token 是两套单位: 原始 token 只做统计, 额度按实际计价规则折算后扣 credits。
-    # 1,000 个可计费 token = 1 credit (向上取整), 默认额度对应 300k 个可计费 token。
+    # 每个用户每天的免费 agent 额度基准, 单位是 credits (额度代币), 跨群共享, 按 UTC 日重置。
+    # 设为 0 表示个人不限额。启用 `agent_quota_dynamic_user_enabled` 时以此值作为常客(1.0x)基准,
+    # 按永久好感度分档缩放 (0.25x / 0.5x / 1.0x / 1.5x / 2.0x)。
     agent_quota_free_daily_credits: int = 300
-    # 每个群每天的免费 agent 额度, 单位是 credits, 按 UTC 日重置, 群内共享: 成员的个人免费
-    # 额度用尽后从群额度扣。群策略里自己设了正数就按群里的; 0 = 没有全局默认, 群不分配额度。
+    agent_quota_dynamic_user_enabled: bool = True
+    # 每个群每天的免费 agent 额度默认开关/静态值, 单位是 credits, 按 UTC 日重置, 群内共享:
+    # 群策略里自己设了正数时优先按群策略; 0 = 全局不分配默认群额度。
+    # 启用 `agent_quota_dynamic_chat_enabled` 且本值 > 0 时, 未单独配置群策略的群按近 N 天
+    # 真实活跃非 bot 成员数动态计算, 并屏蔽人数过少的套壳小群。
     agent_quota_chat_free_daily_credits: int = 600
+    agent_quota_dynamic_chat_enabled: bool = True
+    agent_quota_chat_active_days: int = pydantic.Field(default=14, ge=1, le=90)
+    agent_quota_chat_min_active_members: int = pydantic.Field(default=5, ge=0)
+    agent_quota_chat_active_scale: float = pydantic.Field(default=120.0, ge=0.0)
+    agent_quota_chat_min_credits: int = pydantic.Field(default=200, ge=0)
+    agent_quota_chat_max_credits: int = pydantic.Field(default=2500, ge=0)
+    # 群公共池防抽干保护:
+    # - 群池预留给无个人主体的系统/群级任务(群记忆、频道评论、匿名管理、RSS)的比例与上限;
+    #   具名成员个人超额兜底不能穿透这条保底线。0 = 不预留。
+    agent_quota_chat_system_reserve_ratio: float = pydantic.Field(
+        default=0.2, ge=0.0, le=1.0
+    )
+    agent_quota_chat_system_reserve_max: int = pydantic.Field(default=200, ge=0)
+    # - 单个具名成员每天最多可从同一群免费池借用的比例(同时不超过其个人日免费上限)。0 = 不额外限制。
+    agent_quota_chat_per_user_borrow_ratio: float = pydantic.Field(
+        default=0.25, ge=0.0, le=1.0
+    )
     # 缓存读 token 折算成 credits 的比例。10 = 命中缓存的输入按 10% 计费; 100 = 不打折。
     # 缓存写 token 仍包含在普通 input_tokens 中按 100% 计费, 等后续按 provider 价格细分。
     agent_quota_cache_read_billing_percent: int = pydantic.Field(

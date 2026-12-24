@@ -281,6 +281,7 @@ bot:
         free_line: "Free allowance: {used}/{limit} credits"
         credits_line: "Credit balance: {credits} credits"
         chat_line: "This chat: free allowance {used}/{limit} credits, balance {credits}, consumed today {billed} credits"
+        chat_borrow_line: "Your borrow allowance from this chat's free pool: {used}/{limit} credits"
         status_unlimited: "No quota limit applies (tokens today: {tokens})"
         status_none: This chat has no AI quota allocated. Please contact the bot admin.
         exhausted: |

@@ -3,6 +3,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import sqlalchemy
 import sqlalchemy.dialects
@@ -17,7 +18,7 @@ from kmua.config import app_config, runtime_config
 from kmua.database import pagination
 
 from .db import AsyncSessionFactory, with_session, with_tx
-from .models import ChatConfig, ChatData, UserChatAssociation
+from .models import ChatConfig, ChatData, UserChatAssociation, UserData
 
 # Bounded LRU cache of synced chat identity snapshots:
 # key: chat_id, value: (title, username)
@@ -448,6 +449,33 @@ async def count_chat_members_many(
     )
     counted = {chat_id: total for chat_id, total in (await session.execute(stmt))}
     return {chat_id: counted.get(chat_id, 0) for chat_id in chat_ids}
+
+
+@with_session
+async def count_chat_active_real_members(
+    chat_id: int,
+    days: int = 14,
+    session: AsyncSession | None = None,
+) -> int:
+    """Count real non-bot members of `chat_id` active within the last `days`."""
+    assert session is not None
+    since = datetime.now(UTC) - timedelta(days=max(1, int(days)))
+    stmt = (
+        sqlalchemy.select(sqlalchemy.func.count())
+        .select_from(UserChatAssociation)
+        .join(UserData, UserData.id == UserChatAssociation.user_id)
+        .where(
+            UserChatAssociation.chat_id == chat_id,
+            UserData.id > 0,
+            UserData.is_real_user.is_(True),
+            UserData.is_bot.is_(False),
+            sqlalchemy.or_(
+                UserChatAssociation.updated_at >= since,
+                UserData.updated_at >= since,
+            ),
+        )
+    )
+    return int((await session.execute(stmt)).scalar() or 0)
 
 
 @with_tx

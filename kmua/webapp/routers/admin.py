@@ -320,14 +320,13 @@ async def _agent_usage_out(scope: str, scope_id: int, exempt: bool) -> AgentUsag
     """
     day = database.utc_day()
     usage = await database.get_usage(scope, scope_id, day)
+    from kmua.plugins.agent import quota as agent_quota
+
     if scope == database.SCOPE_USER:
-        limit = app_config.agent_quota_free_daily_credits
-        free_limit = None if limit <= 0 else limit
+        free_limit = await agent_quota.user_free_daily_limit(scope_id)
     else:
-        # The allowance the chat is actually charged against, which is the policy's own
-        # number unless that is 0 and the deployment sets a default.
         policy = await database.get_chat_policy(scope_id)
-        free_limit = database.agent_free_daily_credits(policy)
+        free_limit = await agent_quota.chat_free_daily_limit(scope_id, policy)
     return AgentUsageOut(
         scope=scope,
         scope_id=scope_id,

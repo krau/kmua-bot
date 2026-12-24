@@ -35,11 +35,16 @@ Account = tuple[str, int]
 
 
 class ChargeAccount(NamedTuple):
-    """一位付款方: 账户, 加上它的免费额度上限(credits); None = 免费部分不限额。"""
+    """一位付款方: 账户, 加上它的免费额度上限(credits)与本次可从免费额度最多扣取的量。
+
+    `free_limit is None` 表示免费部分不限额; `max_free_spend` 可进一步收紧单次/单人
+    对共享免费池的借用上限(None 表示不额外收紧)。
+    """
 
     scope: str
     scope_id: int
     free_limit: int | None
+    max_free_spend: int | None = None
 
 
 class UsageTotals(NamedTuple):
@@ -144,6 +149,8 @@ async def spend_free(
     day: date,
     limit: int,
     credits: int,
+    *,
+    max_spend: int | None = None,
     session: AsyncSession | None = None,
 ) -> int:
     """从免费额度扣 credits, 返回实际扣掉的量(0 表示该账户的免费额度已用尽)。
@@ -153,6 +160,8 @@ async def spend_free(
     调用方转给下一个账户, 因此只会"少占一点免费额度", 不会过冲上限, 也不会漏记用量。
     """
     assert session is not None
+    if max_spend is not None:
+        credits = min(credits, max(0, max_spend))
     if credits <= 0 or limit <= 0:
         return 0
     await _ensure_usage_row(session, scope, scope_id, day)
@@ -301,13 +310,15 @@ async def charge_credits(
     accounts: Sequence[ChargeAccount],
     day: date,
     credits: int,
+    *,
+    free_spent_out: dict[Account, int] | None = None,
     session: AsyncSession | None = None,
 ) -> int:
     """Settle one call's credits; returns the amount actually charged.
 
     顺序固定: 免费额度(发言者 → 群) → 余额(发言者 → 群)。
 
-    - 免费部分每个账户只扣到自己的上限, 剩下的转给下一位;
+    - 免费部分每个账户只扣到自己的上限(以及可选的 `max_free_spend`), 剩下的转给下一位;
     - 免费部分不限额的账户(上层配置为 0 = 不限)意味着这次调用免费, 直接结束;
     - 余额部分: 除最后一位外只扣到可用余额(`allow_debt=False`, 不产生欠费), 最后一位承担
       剩下的全部, 因此只有它的余额可能被扣成负数(欠费) —— 一次 run 花掉多少是事后才知道的,
@@ -322,14 +333,19 @@ async def charge_credits(
             return 0
         if account.free_limit <= 0:
             continue
-        remaining -= await spend_free(
+        spent = await spend_free(
             account.scope,
             account.scope_id,
             day,
             account.free_limit,
             remaining,
+            max_spend=account.max_free_spend,
             session=session,
         )
+        if spent > 0 and free_spent_out is not None:
+            key = (account.scope, account.scope_id)
+            free_spent_out[key] = free_spent_out.get(key, 0) + spent
+        remaining -= spent
         if remaining <= 0:
             return credits
     for index, account in enumerate(accounts):
@@ -356,6 +372,8 @@ async def record_and_charge(
     output_tokens: int,
     cache_read_tokens: int,
     cache_write_tokens: int,
+    *,
+    free_spent_out: dict[Account, int] | None = None,
     session: AsyncSession | None = None,
 ) -> None:
     """Record raw usage and charge credits in one transaction.
@@ -363,7 +381,13 @@ async def record_and_charge(
     `charge_accounts` 为空表示只记账不扣费: 豁免账户的用量仍要能被 /quota 与面板
     统计出来。"""
     assert session is not None
-    await charge_credits(charge_accounts, day, credits, session=session)
+    await charge_credits(
+        charge_accounts,
+        day,
+        credits,
+        free_spent_out=free_spent_out,
+        session=session,
+    )
     await record_usage(
         accounts,
         day,

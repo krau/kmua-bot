@@ -154,6 +154,7 @@ bot:
         free_line: "免费额度: {used}/{limit} 代币"
         credits_line: "额度余额: {credits} 代币"
         chat_line: "本群额度: 免费 {used}/{limit} 代币, 群余额 {credits}, 今日为本群消耗 {billed} 代币"
+        chat_borrow_line: "个人可借本群免费额度: {used}/{limit} 代币"
         status_unlimited: "当前没有额度限制 (今日共 {tokens} tokens)"
         status_none: 本群暂未分配 AI 调用额度, 请联系 bot 管理员~
         exhausted: |
