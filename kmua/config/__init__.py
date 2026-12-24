@@ -281,9 +281,11 @@ class _AppConfig(pydantic.BaseModel):
     agent_context_window_tokens: int = 128_000
     agent_context_compress_ratio: float = 0.8
     agent_compaction_summarize: bool = True
-    # Single-part clamp threshold as a fraction of the context window; scales
-    # with the window so the guard stays correct when the model changes.
-    agent_clamp_max_part_ratio: float = 0.4
+    # Fixed single-part clamp threshold (tokens) for runaway responses or huge
+    # tool-call args. Decoupled from `agent_context_window_tokens` so large
+    # windows do not let giant single parts linger in history; large payloads
+    # should be passed by path/handle and read selectively with tools.
+    agent_clamp_max_part_tokens: int = pydantic.Field(default=16_000, ge=1)
     # Instruction for the in-place summary call (runs on the conversation's
     # own model and system prompt; only this wording is customizable).
     agent_compaction_summary_instruction: str = (

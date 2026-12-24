@@ -69,7 +69,7 @@ _PUBLIC_FIELDS: dict[str, tuple[str, ...]] = {
         "agent_context_compress_ratio",
         "agent_compaction_summarize",
         "agent_compaction_summary_instruction",
-        "agent_clamp_max_part_ratio",
+        "agent_clamp_max_part_tokens",
         "agent_multimodal",
         "agent_streaming",
         "agent_rich_output",

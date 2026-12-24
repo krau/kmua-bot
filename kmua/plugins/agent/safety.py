@@ -267,13 +267,8 @@ def _session_spill_dir(session: str) -> Path | None:
 
 
 def _clamp_max_part_tokens() -> int:
-    """Single-part clamp threshold: a fraction of the context window, so a
-    smaller-window model tightens the guard automatically. Falls back to a
-    fixed 50k when the window is unset (compaction disabled)."""
-    window = app_config.agent_context_window_tokens
-    if window > 0:
-        return max(1, int(window * app_config.agent_clamp_max_part_ratio))
-    return 50_000
+    """Fixed single-part clamp threshold, independent of context window size."""
+    return max(1, int(app_config.agent_clamp_max_part_tokens))
 
 
 class SteeringInjection(AbstractCapability[Any]):
