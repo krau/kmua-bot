@@ -13,6 +13,7 @@ from .agent_quota import *  # noqa
 from .agent_trace import *  # noqa
 from .agent_schedule import *  # noqa
 from .user_memory import *  # noqa
+from .payment import *  # noqa
 
 # Session handling, for callers that need several reads on one connection.
 from .db import get_session  # noqa

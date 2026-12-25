@@ -1214,3 +1214,142 @@ class UserMemory(Base):
 
     def __repr__(self) -> str:
         return f"<UserMemory(user_id={self.user_id}, turns={self.turn_count})>"
+
+
+class PaymentRecord(Base):
+    """Authoritative, idempotent ledger of every verified incoming payment or donation."""
+
+    __tablename__ = "payment_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(24), nullable=False)
+    external_tx_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    chain: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    # "credits" (paid SKU purchase) | "donation" (uncompensated sponsorship)
+    purpose: Mapped[str] = mapped_column(String(16), nullable=False)
+    # "fulfilled" | "unclaimed" | "pending_review" | "ignored"
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    currency: Mapped[str] = mapped_column(String(16), nullable=False)
+    amount: Mapped[str] = mapped_column(String(32), nullable=False)
+    credits_granted: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=sa.text("0")
+    )
+    target_scope: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    target_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    payer_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    source_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    donor_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    donor_note: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    tx_url: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    thanks_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    praise_sent: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.text("false")
+    )
+    raw_meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "provider", "external_tx_id", name="uq_payment_records_provider_tx"
+        ),
+        sa.Index("ix_payment_records_status_created", "status", "created_at"),
+        sa.Index("ix_payment_records_source_created", "provider", "source_id", "created_at"),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<PaymentRecord(id={self.id}, provider={self.provider!r}, "
+            f"purpose={self.purpose!r}, status={self.status!r}, amount={self.amount!r})>"
+        )
+
+
+class PaymentOrder(Base):
+    """User-initiated checkout order created via /buy or /donate."""
+
+    __tablename__ = "payment_orders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    order_no: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
+    # "credits" | "donation"
+    purpose: Mapped[str] = mapped_column(String(16), nullable=False)
+    provider: Mapped[str] = mapped_column(String(24), nullable=False)
+    chain: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    plan_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    credits: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=sa.text("0")
+    )
+    target_scope: Mapped[str] = mapped_column(String(8), nullable=False)
+    target_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    payer_user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(16), nullable=False)
+    expected_amount: Mapped[str] = mapped_column(String(32), nullable=False)
+    pay_address: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    donor_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    donor_note: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    anonymous: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.text("false")
+    )
+    # "pending" | "fulfilled" | "expired" | "cancelled"
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default=sa.text("'pending'")
+    )
+    payment_record_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("payment_records.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        sa.Index(
+            "ix_payment_orders_crypto_match",
+            "status",
+            "provider",
+            "chain",
+            "expected_amount",
+        ),
+        sa.Index("ix_payment_orders_payer_created", "payer_user_id", "created_at"),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<PaymentOrder(order_no={self.order_no!r}, purpose={self.purpose!r}, "
+            f"provider={self.provider!r}, status={self.status!r})>"
+        )
+
+
+class PaymentSyncCursor(Base):
+    """Per-channel polling cursor so restarts never replay old transfers."""
+
+    __tablename__ = "payment_sync_cursors"
+
+    cursor_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    cursor_value: Mapped[str] = mapped_column(String(128), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    def __repr__(self) -> str:
+        return f"<PaymentSyncCursor(key={self.cursor_key!r}, value={self.cursor_value!r})>"
