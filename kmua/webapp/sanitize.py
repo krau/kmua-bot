@@ -174,6 +174,12 @@ _PUBLIC_FIELDS: dict[str, tuple[str, ...]] = {
         "coin_add_on_daily_waifu",
         "coin_add_on_bottle_reply",
         "coin_bottle_reply_daily_limit",
+        "coin_quote_min_text_length",
+        "coin_quote_msg_cooldown",
+        "coin_quote_user_cooldown",
+        "coin_quote_author_cooldown",
+        "coin_quote_pair_cooldown",
+        "coin_quote_daily_limit",
         "gift_daily_affection_cap",
     ),
 }

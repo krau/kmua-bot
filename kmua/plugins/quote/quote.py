@@ -2,6 +2,7 @@ import html
 import math
 import random
 import re
+from datetime import UTC, datetime
 
 import pyrogram
 from pyrogram.client import Client as PyrogramClient
@@ -11,6 +12,143 @@ from kmua.common.utils import is_explicit_reply
 from kmua.config import app_config
 
 from . import utils
+
+_QUOTE_COIN_MSG_PREFIX = "quote_coin:msg:"
+_QUOTE_COIN_QUOTER_CD_PREFIX = "quote_coin:quoter:"
+_QUOTE_COIN_AUTHOR_CD_PREFIX = "quote_coin:author:"
+_QUOTE_COIN_PAIR_CD_PREFIX = "quote_coin:pair:"
+_QUOTE_COIN_DAILY_MAKE_FMT = "user:{user_id}:quote_make_coins:{day}"
+_QUOTE_COIN_DAILY_BE_FMT = "user:{user_id}:quote_be_coins:{day}"
+_QUOTE_MEDIA_ATTRS = (
+    "photo",
+    "sticker",
+    "animation",
+    "video",
+    "voice",
+    "audio",
+    "video_note",
+    "document",
+    "poll",
+)
+
+
+def _is_eligible_quote_coin_user(db_user) -> bool:
+    return bool(
+        db_user
+        and db_user.is_real_user
+        and not db_user.is_bot
+        and db_user.id > 0
+    )
+
+
+def _is_quote_content_eligible_for_coins(
+    quote_message: pyrogram.types.Message,
+) -> bool:
+    text = getattr(quote_message, "text", None)
+    if text:
+        min_len = app_config.coin_quote_min_text_length
+        if min_len <= 0:
+            return True
+        cleaned = "".join(ch for ch in text if not utils._is_invisible_char(ch))
+        if len(cleaned) < min_len:
+            return False
+        return any(ch.isalpha() for ch in cleaned)
+    return any(
+        getattr(quote_message, attr, None) is not None for attr in _QUOTE_MEDIA_ATTRS
+    )
+
+
+async def _maybe_reward_quote_coins(
+    db_user,
+    db_quote_user,
+    quote_message: pyrogram.types.Message,
+    quote_msg_link: str,
+) -> tuple[bool, bool]:
+    """Grant /q coin rewards subject to anti-farming guards.
+
+    Returns ``(rewarded_quoter, rewarded_author)``.
+    """
+    if db_user.id == db_quote_user.id:
+        return False, False
+    if not _is_quote_content_eligible_for_coins(quote_message):
+        return False, False
+
+    msg_cd = app_config.coin_quote_msg_cooldown
+    msg_key = f"{_QUOTE_COIN_MSG_PREFIX}{quote_msg_link}"
+    if msg_cd > 0 and await common.memttlcache.get(msg_key):
+        return False, False
+
+    pair_cd = app_config.coin_quote_pair_cooldown
+    pair_low, pair_high = sorted((db_user.id, db_quote_user.id))
+    pair_key = f"{_QUOTE_COIN_PAIR_CD_PREFIX}{pair_low}:{pair_high}"
+    if pair_cd > 0 and await common.memttlcache.get(pair_key):
+        return False, False
+
+    day = datetime.now(UTC).strftime("%Y-%m-%d")
+    daily_limit = app_config.coin_quote_daily_limit
+    quoter_cd = app_config.coin_quote_user_cooldown
+    author_cd = app_config.coin_quote_author_cooldown
+
+    quoter_cd_key = f"{_QUOTE_COIN_QUOTER_CD_PREFIX}{db_user.id}"
+    author_cd_key = f"{_QUOTE_COIN_AUTHOR_CD_PREFIX}{db_quote_user.id}"
+    quoter_daily_key = _QUOTE_COIN_DAILY_MAKE_FMT.format(user_id=db_user.id, day=day)
+    author_daily_key = _QUOTE_COIN_DAILY_BE_FMT.format(user_id=db_quote_user.id, day=day)
+
+    quoter_eligible = _is_eligible_quote_coin_user(db_user)
+    quoter_daily_count = 0
+    if quoter_eligible:
+        if quoter_cd > 0 and await common.memttlcache.get(quoter_cd_key):
+            quoter_eligible = False
+        elif daily_limit > 0:
+            quoter_daily_count = int(await common.memttlcache.get(quoter_daily_key) or 0)
+            if quoter_daily_count >= daily_limit:
+                quoter_eligible = False
+
+    author_eligible = _is_eligible_quote_coin_user(db_quote_user)
+    author_daily_count = 0
+    if author_eligible:
+        if author_cd > 0 and await common.memttlcache.get(author_cd_key):
+            author_eligible = False
+        elif daily_limit > 0:
+            author_daily_count = int(await common.memttlcache.get(author_daily_key) or 0)
+            if author_daily_count >= daily_limit:
+                author_eligible = False
+
+    if not quoter_eligible and not author_eligible:
+        return False, False
+
+    # Mark message/pair/user cooldowns and daily counters once an eligible quote
+    # enters the reward roll so missed RNG rolls cannot be bypassed by spamming.
+    if msg_cd > 0:
+        await common.memttlcache.set(msg_key, True, ttl=msg_cd)
+    if pair_cd > 0:
+        await common.memttlcache.set(pair_key, True, ttl=pair_cd)
+
+    rewarded_quoter = False
+    if quoter_eligible:
+        if quoter_cd > 0:
+            await common.memttlcache.set(quoter_cd_key, True, ttl=quoter_cd)
+        if daily_limit > 0:
+            await common.memttlcache.set(
+                quoter_daily_key, quoter_daily_count + 1, ttl=86400
+            )
+        if common.random_chance(app_config.coin_add_chance_for_user_make_quote):
+            await database.add_user_coins(db_user.id, 16 * random.randint(1, 9))
+            rewarded_quoter = True
+
+    rewarded_author = False
+    if author_eligible:
+        if author_cd > 0:
+            await common.memttlcache.set(author_cd_key, True, ttl=author_cd)
+        if daily_limit > 0:
+            await common.memttlcache.set(
+                author_daily_key, author_daily_count + 1, ttl=86400
+            )
+        if common.random_chance(app_config.coin_add_chance_for_quote_user):
+            await database.add_user_coins(db_quote_user.id, 16 * random.randint(1, 9))
+            rewarded_author = True
+
+    return rewarded_quoter, rewarded_author
 
 
 @PyrogramClient.on_message(
@@ -69,20 +207,12 @@ async def make_quote(client: PyrogramClient, message: pyrogram.types.Message):
         text=quote_message.text,
         img=quote_img,
     )
-    if (
-        db_user.is_real_user
-        and not db_user.is_bot
-        and db_user.id > 0
-        and common.random_chance(app_config.coin_add_chance_for_user_make_quote)
-    ):
-        await database.add_user_coins(db_user.id, 16 * random.randint(1, 9))
-    if (
-        db_quote_user.is_real_user
-        and not db_quote_user.is_bot
-        and db_quote_user.id > 0
-        and common.random_chance(app_config.coin_add_chance_for_quote_user)
-    ):
-        await database.add_user_coins(db_quote_user.id, 16 * random.randint(1, 9))
+    await _maybe_reward_quote_coins(
+        db_user=db_user,
+        db_quote_user=db_quote_user,
+        quote_message=quote_message,
+        quote_msg_link=quote_msg_link,
+    )
 
 
 @PyrogramClient.on_message(
