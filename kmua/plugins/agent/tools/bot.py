@@ -184,6 +184,17 @@ async def _fetch_history_messages(
         raise
 
 
+def _format_local_timestamp(dt: datetime.datetime | None) -> str:
+    """Format a datetime in the server's local timezone with an explicit zone label."""
+    if dt is None:
+        return "????-??-?? ??:??:??"
+    local_dt = dt.astimezone()
+    tz_label = local_dt.tzname()
+    if tz_label:
+        return f"{local_dt.strftime('%Y-%m-%d %H:%M:%S')} {tz_label}"
+    return local_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
 async def _format_history(msgs: list[HistoryMessage]) -> str:
     lines = [f"Chat History ({len(msgs)} messages):\n"]
 
@@ -194,11 +205,7 @@ async def _format_history(msgs: list[HistoryMessage]) -> str:
         user = await database.get_user_by_id(msg.user_id)
         username = user.full_name if user is not None else f"User_{msg.user_id}"
 
-        time_str = (
-            msg.time.strftime("%Y-%m-%d %H:%M:%S")
-            if msg.time
-            else "????-??-?? ??:??:??"
-        )
+        time_str = _format_local_timestamp(msg.time)
 
         text = msg.text if msg.text else "[media/empty]"
 
@@ -257,9 +264,9 @@ async def search_messages(
         user = await database.get_user_by_id(hit.user_id)
         username = user.full_name if user is not None else f"User_{hit.user_id}"
 
-        time_str = datetime.datetime.fromtimestamp(
-            hit.timestamp, datetime.UTC
-        ).strftime("%Y-%m-%d %H:%M:%S")
+        time_str = _format_local_timestamp(
+            datetime.datetime.fromtimestamp(hit.timestamp, datetime.UTC)
+        )
 
         message_text = hit.message
 
