@@ -73,6 +73,52 @@ class SearchConfig(pydantic.BaseModel):
     )
 
 
+class PaymentCreditPlan(pydantic.BaseModel):
+    """One paid credits SKU offered via Afdian and/or crypto checkout."""
+
+    id: str
+    name: str
+    credits: int = pydantic.Field(gt=0)
+    cny_price: str = "0.00"
+    usd_price: str = "0.00"
+    afdian_sku_id: str = ""
+    afdian_plan_id: str = ""
+    afdian_url: str = ""
+
+
+def _default_payment_credit_plans() -> list[PaymentCreditPlan]:
+    return [
+        PaymentCreditPlan(
+            id="small",
+            name="小杯",
+            credits=1600,
+            cny_price="5.00",
+            usd_price="0.70",
+        ),
+        PaymentCreditPlan(
+            id="medium",
+            name="中杯",
+            credits=8000,
+            cny_price="13.90",
+            usd_price="1.99",
+        ),
+        PaymentCreditPlan(
+            id="large",
+            name="大杯",
+            credits=24000,
+            cny_price="29.90",
+            usd_price="4.20",
+        ),
+        PaymentCreditPlan(
+            id="xlarge",
+            name="超大杯",
+            credits=64000,
+            cny_price="68.00",
+            usd_price="9.50",
+        ),
+    ]
+
+
 class _AppConfig(pydantic.BaseModel):
     # base config
     token: str
@@ -678,6 +724,49 @@ class _AppConfig(pydantic.BaseModel):
     # Silently skip proactive check-ins when remaining credits are below this floor.
     agent_proactive_min_remaining_credits: int = pydantic.Field(default=30, ge=0)
     agent_proactive_timeout: float = pydantic.Field(default=60.0, gt=0)
+
+    # Payments (paid credits SKUs) & uncompensated sponsor thanks automation.
+    payment_enabled: bool = False
+    payment_order_ttl_minutes: int = pydantic.Field(default=30, ge=5, le=180)
+    payment_poll_interval_seconds: int = pydantic.Field(default=30, ge=10, le=600)
+    payment_credit_plans: list[PaymentCreditPlan] = pydantic.Field(
+        default_factory=_default_payment_credit_plans
+    )
+    # Afdian (爱发电) integration: Webhook wake-up + query-order verification & polling.
+    payment_afdian_enabled: bool = False
+    payment_afdian_user_id: str = ""
+    payment_afdian_token: str = ""
+    payment_afdian_webhook_secret: str = ""
+    payment_afdian_profile_url: str = ""
+    payment_afdian_poll_interval_seconds: int = pydantic.Field(
+        default=120, ge=30, le=3600
+    )
+    # Crypto integration (read-only receive addresses, zero private keys).
+    payment_crypto_enabled: bool = False
+    payment_trc20_address: str = ""
+    payment_trc20_trongrid_api_key: str = ""
+    payment_trc20_usdt_contract: str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+    payment_evm_address: str = ""
+    payment_evm_chains: list[str] = pydantic.Field(
+        default_factory=lambda: [
+            "base",
+            "arbitrum",
+            "optimism",
+            "polygon",
+            "ethereum",
+        ]
+    )
+    payment_evm_rpc_overrides: dict[str, str] = pydantic.Field(default_factory=dict)
+    payment_crypto_dust_threshold_usd: str = "0.01"
+    # Uncompensated sponsor channel acknowledgements (all amounts except spam/dust).
+    sponsor_thanks_channel: str = ""
+    sponsor_thanks_agent_enabled: bool = True
+    sponsor_thanks_rate_limit_window_seconds: int = pydantic.Field(
+        default=600, ge=60, le=86400
+    )
+    sponsor_thanks_rate_limit_max: int = pydantic.Field(default=2, ge=1, le=20)
+    # Proactive kmua praise sent to buyers immediately after paid credits arrive.
+    payment_purchase_praise_enabled: bool = True
 
 
 class _InternalConfig(pydantic.BaseModel):

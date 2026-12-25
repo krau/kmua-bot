@@ -176,6 +176,25 @@ _PUBLIC_FIELDS: dict[str, tuple[str, ...]] = {
         "coin_bottle_reply_daily_limit",
         "gift_daily_affection_cap",
     ),
+    "payments": (
+        "payment_enabled",
+        "payment_order_ttl_minutes",
+        "payment_poll_interval_seconds",
+        "payment_afdian_enabled",
+        "payment_afdian_profile_url",
+        "payment_afdian_poll_interval_seconds",
+        "payment_crypto_enabled",
+        "payment_trc20_address",
+        "payment_trc20_usdt_contract",
+        "payment_evm_address",
+        "payment_evm_chains",
+        "payment_crypto_dust_threshold_usd",
+        "sponsor_thanks_channel",
+        "sponsor_thanks_agent_enabled",
+        "sponsor_thanks_rate_limit_window_seconds",
+        "sponsor_thanks_rate_limit_max",
+        "payment_purchase_praise_enabled",
+    ),
 }
 
 # Secrets: the panel shows only whether they are configured.
@@ -192,6 +211,10 @@ _SECRET_FIELDS: tuple[str, ...] = (
     "infographic_api_key",
     "agent_crawl_api_token",
     "agent_proxy",
+    "payment_afdian_user_id",
+    "payment_afdian_token",
+    "payment_afdian_webhook_secret",
+    "payment_trc20_trongrid_api_key",
 )
 
 
