@@ -44,6 +44,8 @@ AgentRunKind = Literal[
     "ask",
     "followup",
     "followup_relevance",
+    "proactive",
+    "scheduled_task",
     "channel_comment",
     "rss_digest",
     "rss_broadcast",
