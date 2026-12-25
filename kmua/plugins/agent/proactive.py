@@ -58,8 +58,11 @@ _PERMANENT_SEND_ERRORS = (
 # conv_lock and running the model. Once a check-in commits to execution, it
 # detaches from `_pending_tasks` so a concurrent user message waits on
 # `conv_lock` instead of cancelling mid-delivery (which would leave unbilled /
-# unpersisted ghost messages in Telegram).
+# unpersisted ghost messages in Telegram). `_inflight_tasks` retains a strong
+# reference to every task until completion so CPython never GCs an in-flight
+# check-in after it detaches from `_pending_tasks`.
 _pending_tasks: OrderedDict[tuple[int, int], asyncio.Task[None]] = OrderedDict()
+_inflight_tasks: set[asyncio.Task[None]] = set()
 _consecutive_counts: OrderedDict[tuple[int, int], int] = OrderedDict()
 _proactive_sem: asyncio.Semaphore | None = None
 _proactive_sem_loop: asyncio.AbstractEventLoop | None = None
@@ -92,6 +95,10 @@ def cancel_proactive(
     task = _pending_tasks.pop(key, None)
     if task is not None and not task.done():
         task.cancel()
+        logger.info(
+            f"proactive: cancelled pending timer for user {user_id} in "
+            f"chat {chat_id} (reset_count={reset_count})"
+        )
         return True
     return False
 
@@ -278,36 +285,51 @@ async def _run_proactive_check(
         if _pending_tasks.get(key) is current_task:
             _pending_tasks.pop(key, None)
 
+    def _skip(reason: str) -> None:
+        logger.info(
+            f"proactive: skipped for user {user_id} in chat {chat_id} ({reason})"
+        )
+
     try:
         if not (app_config.agent and app_config.agent_proactive_enabled):
+            _skip("proactive disabled")
             return
         if is_group_chat and not app_config.agent_proactive_allow_groups:
+            _skip("group proactive disabled")
             return
         if not is_chat_allowed(chat_id):
+            _skip("chat not allowed")
             return
         if (
             _consecutive_counts.get(key, 0)
             >= app_config.agent_proactive_max_consecutive
         ):
+            _skip("max consecutive reached")
             return
 
         from kmua.plugins.agent import tools
 
         if await tools.is_user_blocked(user_id):
+            _skip("user agent-blocked")
             return
         db_user = await database.get_user_by_id(user_id)
         if db_user is not None and (db_user.is_blocked or db_user.is_bot):
+            _skip("user blocked or bot")
             return
         if is_group_chat:
             db_chat = await database.get_chat_by_id(chat_id)
             if db_chat is not None and db_chat.is_blocked:
+                _skip("chat blocked")
                 return
             chat_cfg = await database.get_chat_config(chat_id)
             if not chat_cfg.ai_reply:
+                _skip("group ai_reply disabled")
                 return
         if await tools.get_ask_state(chat_id, user_id) is not None:
+            _skip("pending ask_user")
             return
         if state.is_running(chat_id, user_id):
+            _skip("conversation already running")
             return
 
         # Acquire semaphore BEFORE checking/acquiring conv_lock so queued
@@ -315,19 +337,23 @@ async def _run_proactive_check(
         async with _get_semaphore():
             conv_lock = state.get_conversation_lock(chat_id, user_id)
             if conv_lock.locked():
+                _skip("conversation lock busy")
                 return
 
             async with conv_lock:
                 with state.scheduled_run_scope(chat_id, user_id):
                     # Re-check every invariant under the conversation lock.
                     if state.peek_steering(chat_id, user_id):
+                        _skip("pending steering messages")
                         return
                     if await tools.get_ask_state(chat_id, user_id) is not None:
+                        _skip("pending ask_user")
                         return
                     if (
                         _consecutive_counts.get(key, 0)
                         >= app_config.agent_proactive_max_consecutive
                     ):
+                        _skip("max consecutive reached")
                         return
                     current_session = await memstore.get(
                         state.session_key(chat_id, user_id)
@@ -336,32 +362,28 @@ async def _run_proactive_check(
                         expected_session_id is not None
                         and current_session != expected_session_id
                     ):
+                        _skip("session changed")
                         return
                     history: list[ModelMessage] | None = await memttlcache.get(
                         state.history_key(chat_id, user_id)
                     )
                     if not history or len(history) != expected_history_len:
+                        _skip(
+                            f"history changed (expected={expected_history_len}, "
+                            f"actual={len(history) if history else 0})"
+                        )
                         return
                     if _history_near_compaction_limit(history):
-                        logger.debug(
-                            f"proactive: skipped for user {user_id} in chat {chat_id} "
-                            "(history near compaction threshold)"
-                        )
+                        _skip("history near compaction threshold")
                         return
                     if (
                         app_config.agent_multimodal_mode == "transcribe"
                         and check_needs_multimodal([], history)
                     ):
-                        logger.debug(
-                            f"proactive: skipped for user {user_id} in chat {chat_id} "
-                            "(untranscribed binary media in history)"
-                        )
+                        _skip("untranscribed binary media in history")
                         return
                     if not await _has_sufficient_quota(subject):
-                        logger.debug(
-                            f"proactive: skipped for user {user_id} in chat {chat_id} "
-                            "(insufficient remaining quota)"
-                        )
+                        _skip("insufficient remaining quota")
                         return
 
                     (
@@ -373,21 +395,25 @@ async def _run_proactive_check(
                         run_registered,
                     ) = _get_runtime_pipeline()
                     if main_agent is None or main_model is None:
+                        _skip("agent pipeline not initialized")
                         return
 
                     if not is_group_chat and not await _check_channel_requirement(
                         client, user_id
                     ):
+                        _skip("required channel membership missing")
                         return
 
                     chat = await client.get_chat(chat_id)
                     chat_type = getattr(chat, "type", None)
                     if is_group_chat and chat_type not in GROUP_CHAT_TYPES:
+                        _skip(f"unexpected chat type {chat_type}")
                         return
                     if (
                         not is_group_chat
                         and chat_type != pyrogram.enums.ChatType.PRIVATE
                     ):
+                        _skip(f"unexpected chat type {chat_type}")
                         return
 
                     user = tg_types.User(
@@ -422,6 +448,11 @@ async def _run_proactive_check(
                     )
                     new_count = _consecutive_counts.get(key, 0) + 1
                     _record_consecutive(key, new_count)
+                    logger.info(
+                        f"proactive: firing check-in for user {user_id} in "
+                        f"chat {chat_id} (idle={idle_seconds}s, "
+                        f"attempt={new_count}/{app_config.agent_proactive_max_consecutive})"
+                    )
 
                     await run_registered(
                         chat_id,
@@ -473,9 +504,9 @@ async def _run_proactive_check(
     except asyncio.CancelledError:
         return
     except _PERMANENT_SEND_ERRORS:
-        logger.debug(f"proactive: chat {chat_id} unreachable for user {user_id}")
+        logger.info(f"proactive: chat {chat_id} unreachable for user {user_id}")
     except runner.QuotaExhaustedError:
-        logger.debug(f"proactive: quota exhausted mid-check for user {user_id}")
+        logger.info(f"proactive: quota exhausted mid-check for user {user_id}")
     except Exception as e:
         logger.warning(
             f"proactive: check-in failed for user {user_id} in "
@@ -538,6 +569,12 @@ def schedule_proactive(
         name=f"agent-proactive-{chat_id}-{user_id}",
     )
     _pending_tasks[key] = task
+    _inflight_tasks.add(task)
+    task.add_done_callback(_inflight_tasks.discard)
+    logger.info(
+        f"proactive: scheduled for user {user_id} in chat {chat_id} "
+        f"(idle={idle_seconds}s, history_len={expected_history_len})"
+    )
     return task
 
 
