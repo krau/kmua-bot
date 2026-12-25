@@ -134,6 +134,12 @@ _PUBLIC_FIELDS: dict[str, tuple[str, ...]] = {
         "agent_trace_enabled",
         "agent_trace_retention_days",
         "agent_trace_max_field_chars",
+        "agent_proactive_enabled",
+        "agent_proactive_allow_groups",
+        "agent_proactive_idle_seconds",
+        "agent_proactive_max_consecutive",
+        "agent_proactive_min_remaining_credits",
+        "agent_proactive_timeout",
     ),
     "services": (
         "redis",

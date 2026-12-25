@@ -60,6 +60,52 @@ async def set_chat_prompt_override(chat_id: int, prompt: str | None) -> None:
         await memttlcache.set(key, prompt)
 
 
+_COMMUNICATIVE_TOOLS = frozenset(
+    {"tg", "send_sticker", "send_anime_photo", "image_ops"}
+)
+_NON_MESSAGING_TG_METHODS = frozenset({"blockUser", "giveGift"})
+
+
+def _spoke_via_tool(new_messages: list[ModelMessage]) -> bool:
+    """True when at least one communicative tool call succeeded in `new_messages`."""
+    candidate_ids: set[str] = set()
+    for msg in new_messages:
+        for part in getattr(msg, "parts", ()):
+            if getattr(part, "part_kind", None) != "tool-call":
+                continue
+            tool_name = getattr(part, "tool_name", None)
+            if tool_name not in _COMMUNICATIVE_TOOLS:
+                continue
+            if tool_name == "tg":
+                args_dict = (
+                    part.args_as_dict()
+                    if hasattr(part, "args_as_dict")
+                    else (part.args if isinstance(getattr(part, "args", None), dict) else {})
+                )
+                if args_dict.get("method") in _NON_MESSAGING_TG_METHODS:
+                    continue
+            call_id = getattr(part, "tool_call_id", None)
+            if isinstance(call_id, str) and call_id:
+                candidate_ids.add(call_id)
+    if not candidate_ids:
+        return False
+    for msg in new_messages:
+        for part in getattr(msg, "parts", ()):
+            if getattr(part, "part_kind", None) != "tool-return":
+                continue
+            if getattr(part, "tool_call_id", None) not in candidate_ids:
+                continue
+            content = getattr(part, "content", None)
+            if isinstance(content, str):
+                stripped = content.strip()
+                if stripped.startswith("Error:") or '"success": false' in stripped.lower():
+                    continue
+                if stripped.startswith("Failed"):
+                    continue
+            return True
+    return False
+
+
 class QuotaExhaustedError(RuntimeError):
     """Raised by `run_agent(raise_on_error=True)` when quota is exhausted."""
 
@@ -282,6 +328,8 @@ async def run_agent(
     typing_keepalive: TypingKeepAlive | None = None,
     coverage_meta: state.PromptCoverage | None = None,
     persist_history: bool = True,
+    persist_history_if_silent: bool = True,
+    show_typing: bool = True,
     timeout: float | None = None,
     raise_on_error: bool = False,
     output_footer_md: str | None = None,
@@ -339,7 +387,10 @@ async def run_agent(
             coverage_meta=coverage_meta,
             subject=subject,
             session=session,
+            trace_kind=trace_kind,
             persist_history=persist_history,
+            persist_history_if_silent=persist_history_if_silent,
+            show_typing=show_typing,
             raise_on_error=raise_on_error,
             output_footer_md=output_footer_md,
         )
@@ -390,7 +441,10 @@ async def _run_agent_impl(
     typing_keepalive: TypingKeepAlive | None = None,
     coverage_meta: state.PromptCoverage | None = None,
     session: trace.TraceSession | None = None,
+    trace_kind: str = "chat",
     persist_history: bool = True,
+    persist_history_if_silent: bool = True,
+    show_typing: bool = True,
     raise_on_error: bool = False,
     output_footer_md: str | None = None,
 ) -> None:
@@ -425,7 +479,7 @@ async def _run_agent_impl(
                 deps.history = history
                 # Persist the migration even when the main model later fails;
                 # otherwise the same binary would be retried on every turn.
-                if persist_history:
+                if persist_history and persist_history_if_silent:
                     try:
                         await memttlcache.set(
                             state.history_key(chat_id, user_id),
@@ -461,10 +515,14 @@ async def _run_agent_impl(
     else:
         model_settings = provider.make_model_settings(app_config.agent_model_options)
 
+    is_background_run = bool(
+        getattr(deps, "is_scheduled_run", False)
+        or getattr(deps, "is_proactive_run", False)
+    )
     try:
         ctx = typing_keepalive
-        ctx_owned = ctx is None
-        if ctx is None:
+        ctx_owned = ctx is None and show_typing
+        if ctx is None and show_typing:
             ctx = TypingKeepAlive(client, message)
             await ctx.__aenter__()
         try:
@@ -479,7 +537,7 @@ async def _run_agent_impl(
                 message_history=history if persist_history else list(history),
                 deps=deps,
                 usage_limits=safety.build_usage_limits(),
-                allow_interjection=not deps.is_scheduled_run,
+                allow_interjection=not is_background_run,
             ) as agent_run:
                 replied_texts: set[str] = set()
                 full_output_parts: list[str] = []
@@ -500,15 +558,16 @@ async def _run_agent_impl(
                                         f"The stupid agent returned 'final_result' as text🤡 for user {user_id}"
                                     )
                                 elif part.content not in replied_texts:
-                                    await reply_output(
+                                    delivered = await reply_output(
                                         client,
                                         message,
                                         part.content,
-                                        record_last_reply=not deps.is_scheduled_run,
+                                        record_last_reply=not is_background_run,
                                         footer_md=output_footer_md,
                                     )
-                                    full_output_parts.append(part.content)
-                                    replied_texts.add(part.content)
+                                    if delivered is not False:
+                                        full_output_parts.append(part.content)
+                                        replied_texts.add(part.content)
                     # next() runs the full capability lifecycle, which drains
                     # end-of-run pending messages into a redirect.
                     node = await agent_run.next(node)
@@ -525,14 +584,15 @@ async def _run_agent_impl(
                         f"Agent returned {type(output).__name__} for user {user_id}"
                     )
                 elif isinstance(output, str) and output and output not in replied_texts:
-                    await reply_output(
+                    delivered = await reply_output(
                         client,
                         message,
                         output,
-                        record_last_reply=not deps.is_scheduled_run,
+                        record_last_reply=not is_background_run,
                         footer_md=output_footer_md,
                     )
-                    full_output_parts.append(output)
+                    if delivered is not False:
+                        full_output_parts.append(output)
                 # 结算排在收尾动作之前: 收尾失败不该让这次调用免费。
                 await quota.settle(subject, agent_run.usage)
                 trace.mark_trace(
@@ -547,7 +607,7 @@ async def _run_agent_impl(
                 # Save full output for follow-up detection
                 full_output = "\n".join(full_output_parts)
                 if (
-                    not deps.is_scheduled_run
+                    not is_background_run
                     and full_output
                     and message.chat
                     and message.chat.type in GROUP_CHAT_TYPES
@@ -561,8 +621,11 @@ async def _run_agent_impl(
                             ttl=300,
                         )
                         state.mark_bot_replied(chat_id, ttl=300.0)
+                spoke = bool(full_output_parts) or _spoke_via_tool(
+                    list(agent_run.new_messages())
+                )
                 saved_messages: list[ModelMessage] | None = None
-                if persist_history:
+                if persist_history and (persist_history_if_silent or spoke):
                     saved_messages = list(agent_run.all_messages())
                     await memttlcache.set(
                         state.history_key(chat_id, user_id),
@@ -571,12 +634,13 @@ async def _run_agent_impl(
                     )
                 if coverage_meta is not None:
                     await advance_prompt_coverage(chat_id, user_id, coverage_meta)
+                warm_compact_task: asyncio.Task[None] | None = None
                 if (
                     persist_history
-                    and not deps.is_scheduled_run
+                    and not is_background_run
                     and saved_messages is not None
                 ):
-                    await _maybe_schedule_warm_compaction(
+                    warm_compact_task = await _maybe_schedule_warm_compaction(
                         agi=agi,
                         model=use_model,
                         deps=deps,
@@ -585,7 +649,45 @@ async def _run_agent_impl(
                         user_id=user_id,
                         subject=subject,
                     )
-                if not deps.is_scheduled_run and full_output and message is not None:
+                is_bot_sender = (
+                    trace_kind != "ask"
+                    and message.from_user is not None
+                    and getattr(message.from_user, "is_bot", False)
+                )
+                if (
+                    persist_history
+                    and not is_background_run
+                    and not additional_instructions
+                    and saved_messages is not None
+                    and full_output
+                    and not isinstance(output, (EndTurn, AskUserOutput))
+                    and warm_compact_task is None
+                    and not is_bot_sender
+                ):
+                    from kmua.plugins.agent import proactive
+
+                    expected_session = await memstore.get(
+                        state.session_key(chat_id, user_id)
+                    )
+                    is_group = bool(
+                        message.chat and message.chat.type in GROUP_CHAT_TYPES
+                    )
+                    proactive.schedule_proactive(
+                        chat_id=chat_id,
+                        user_id=user_id,
+                        is_group_chat=is_group,
+                        expected_session_id=(
+                            expected_session
+                            if isinstance(expected_session, str)
+                            else None
+                        ),
+                        expected_history_len=len(saved_messages),
+                        instructions=getattr(deps, "instructions", "") or "",
+                        lang=lang,
+                        subject=subject,
+                        thread_id=getattr(message, "message_thread_id", None),
+                    )
+                if not is_background_run and full_output and message is not None:
                     try:
                         from kmua.plugins.agent import memory as memory_plugin
 

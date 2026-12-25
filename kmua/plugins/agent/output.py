@@ -166,13 +166,13 @@ async def reply_output(
     *,
     record_last_reply: bool = True,
     footer_md: str | None = None,
-):
+) -> bool:
     if message.chat is None:
-        return
+        return False
     is_group_chat = message.chat.type in GROUP_CHAT_TYPES
     user = message.sender_chat or message.from_user
     if not text.strip():
-        return
+        return False
     if footer_md:
         text = f"{text.rstrip()}\n\n{footer_md}"
     try:
@@ -230,12 +230,15 @@ async def reply_output(
                     ttl=300,
                 )
                 state.mark_bot_replied(_chat_id, ttl=300.0)
+        return bool(last_reply_text)
     except _PERMANENT_SEND_ERRORS:
         if not record_last_reply:
             raise
         logger.error("Error replying message: chat is unreachable")
+        return False
     except Exception as e:
         logger.error(f"Error replying message: {e.__class__.__name__} - {e}")
+        return False
 
 
 class TypingKeepAlive:

@@ -288,7 +288,9 @@ class SteeringInjection(AbstractCapability[Any]):
         ctx: RunContext[Any],
         request_context: ModelRequestContext,
     ) -> ModelRequestContext:
-        if getattr(ctx.deps, "is_scheduled_run", False):
+        if getattr(ctx.deps, "is_scheduled_run", False) or getattr(
+            ctx.deps, "is_proactive_run", False
+        ):
             return request_context
         pending = drain_steering(ctx.deps.chat_id, ctx.deps.user_id)
         if not pending:

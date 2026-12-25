@@ -335,6 +335,17 @@ async def stop_bot(client: Client = client):
         except Exception as e:
             logger.warning(f"Error closing code repository: {e}")
 
+    # Cancel pending proactive check-in timers before closing DB/HTTP resources
+    if app_config.agent:
+        try:
+            from kmua.plugins.agent import proactive
+
+            cancelled = proactive.cancel_all_proactive()
+            if cancelled:
+                logger.debug(f"Cancelled {cancelled} pending proactive timer(s)")
+        except Exception as e:
+            logger.warning(f"Error cancelling proactive timers: {e}")
+
     # Close workspace sessions
     if app_config.agent:
         try:

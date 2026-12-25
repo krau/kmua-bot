@@ -23,6 +23,7 @@ from kmua.services import link_parse, manyacg
 from . import (
     datatype,
     myfilter,
+    proactive,
     provider,
     quota,
     runner,
@@ -248,6 +249,7 @@ async def _clear_conversation_session(
     ``is_private`` comes from the chat type, never from ``chat_id == user_id``:
     an anonymous admin posts with the group itself as sender, so the two ids
     are equal inside a group."""
+    proactive.cancel_proactive(chat_id, user_id, reset_count=True)
     await common.memttlcache.delete(state.history_key(chat_id, user_id))
     await state.clear_conversation_session(chat_id, user_id)
     await common.memttlcache.delete(state.prompt_coverage_key(chat_id, user_id))
@@ -273,6 +275,11 @@ def _clear_memstore_prefix(prefix: str) -> int:
 async def history_processor(
     ctx: RunContext[datatype.ContextDeps], messages: list[ModelMessage]
 ) -> list[ModelMessage]:
+    # Proactive check-ins preserve the existing history prefix and must never
+    # trigger an unprompted full-context compaction call.
+    if ctx.deps.is_proactive_run:
+        return messages
+
     # Compaction (history.compact_history): runs on the current run's model
     # with the same system prompt as the conversation, so the provider prompt
     # cache is reused. Preserves deferred tool calls and trims multimodal
@@ -396,6 +403,7 @@ if app_config.agent and app_config.agent_model:
         """Start a new agent run to handle an ask_user answer (button click)."""
         if not app_config.agent or agent is None or not is_chat_allowed(chat_id):
             return
+        proactive.cancel_proactive(chat_id, user_id, reset_count=True)
         if await tools.is_user_blocked(user_id):
             return
         is_private = (
@@ -555,6 +563,7 @@ if app_config.agent and app_config.agent_model:
                 "cannot be undone. Run /clear_sessions confirm to proceed."
             )
             return
+        proactive.cancel_all_proactive()
         active_runs = [t for t in _active_run_tasks.values() if not t.done()]
         for task in active_runs:
             task.cancel()
@@ -1033,6 +1042,7 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
     chat = message.chat
     if not chat or not chat.id:
         return await word_reply(client, message)
+    proactive.cancel_proactive(chat.id, user.id, reset_count=True)
     chat_config = None
     if not is_chat_allowed(chat.id):
         return await word_reply(client, message)

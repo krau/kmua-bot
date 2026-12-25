@@ -92,6 +92,10 @@ async def on_m(client: Client, message: Message):
     if chat.type == ChatType.GROUP:
         message.stop_propagation()
     if chat.type == ChatType.PRIVATE:
+        if app_config.agent and chat.id is not None:
+            from kmua.plugins.agent import proactive
+
+            proactive.cancel_proactive(chat.id, user_id, reset_count=True)
         if _is_eligible_coin_user(user):
             await _maybe_grant_daily_coins(user_id)
         return
@@ -99,6 +103,10 @@ async def on_m(client: Client, message: Message):
         chat_config = await database.ensure_chat_synced(chat)
         if chat.id is not None:
             await database.ensure_association_in_chat(chat.id, user_id)
+            if app_config.agent and app_config.agent_proactive_allow_groups:
+                from kmua.plugins.agent import proactive
+
+                proactive.cancel_proactive(chat.id, user_id, reset_count=True)
             msg_id = getattr(message, "id", None)
             if not getattr(message, "empty", False) and isinstance(msg_id, int) and msg_id > 0:
                 await common.tgmethod.record_chat_latest_message_id(chat.id, msg_id)

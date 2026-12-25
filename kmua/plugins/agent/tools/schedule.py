@@ -157,6 +157,8 @@ async def manage_scheduled_tasks(
         timezone: Optional IANA timezone (e.g. "Asia/Shanghai").
         max_runs: Optional max executions for "cron".
     """
+    if getattr(ctx.deps, "is_proactive_run", False):
+        return "Error: Managing scheduled tasks is disabled during proactive check-ins."
     user_id = ctx.deps.user_id
     chat_id = ctx.deps.chat_id
     default_tz = app_config.agent_schedule_default_timezone

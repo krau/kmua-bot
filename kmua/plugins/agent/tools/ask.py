@@ -55,6 +55,11 @@ async def ask_user(
             "Interactive questions (ask_user) are disabled during scheduled runs. "
             "Complete the task directly or finish with EndTurn."
         )
+    if getattr(ctx.deps, "is_proactive_run", False):
+        raise ModelRetry(
+            "Interactive questions (ask_user) are disabled during proactive check-ins. "
+            "Send a brief message directly or finish with EndTurn."
+        )
     if not options or len(options) < 2:
         raise ModelRetry("Provide at least 2 options.")
     if len(options) > 5:

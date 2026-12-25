@@ -456,6 +456,7 @@ class ContextDeps:
     history: list[ModelMessage] = field(default_factory=list)
     tools_called_this_turn: set[str] = field(default_factory=set)
     is_scheduled_run: bool = False
+    is_proactive_run: bool = False
 
     @property
     def is_private(self) -> bool:

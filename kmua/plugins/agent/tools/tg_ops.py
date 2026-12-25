@@ -549,8 +549,8 @@ async def _convert_params(
     if method == "sendReaction" and "message_id" not in kwargs:
         if not ctx.deps.message.id:
             return None, (
-                "Error: sendReaction requires an explicit message_id during a "
-                "scheduled run."
+                "Error: sendReaction requires an explicit message_id when there is "
+                "no triggering message."
             )
         # No target given: react to the message being answered. That is the
         # only id this tool can vouch for, so the common case never depends on
@@ -636,11 +636,12 @@ async def tg(
         return error
     assert target_chat_id is not None
 
-    if ctx.deps.is_scheduled_run:
+    if ctx.deps.is_scheduled_run or getattr(ctx.deps, "is_proactive_run", False):
+        run_label = "scheduled runs" if ctx.deps.is_scheduled_run else "proactive check-ins"
         if target_chat_id != ctx.deps.chat_id:
-            return "Error: Cross-chat tg calls are disabled during scheduled runs."
+            return f"Error: Cross-chat tg calls are disabled during {run_label}."
         if method in _KMUA_EXTENSIONS:
-            return f"Error: {method} is disabled during scheduled runs."
+            return f"Error: {method} is disabled during {run_label}."
 
     if method in _KMUA_EXTENSIONS:
         return await _call_kmua_extension(ctx, method, target_params, target_chat_id)

@@ -408,6 +408,8 @@ async def _delete_chat_message(
     """
     if ctx.deps.is_scheduled_run:
         return "Error: Deleting messages is disabled during scheduled runs."
+    if getattr(ctx.deps, "is_proactive_run", False):
+        return "Error: Deleting messages is disabled during proactive check-ins."
 
     cleaned = rest.rstrip("/")
     if cleaned.startswith("/message/"):

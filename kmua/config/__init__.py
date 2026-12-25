@@ -667,6 +667,18 @@ class _AppConfig(pydantic.BaseModel):
     agent_schedule_max_failures: int = pydantic.Field(default=3, ge=1)
     agent_schedule_default_timezone: str = "Asia/Shanghai"
 
+    # Proactive check-in after user goes quiet (also keeps KV prompt cache warm).
+    agent_proactive_enabled: bool = True
+    agent_proactive_allow_groups: bool = False
+    # Idle seconds before triggering a proactive check-in (240s lands just
+    # before typical 5-minute provider prompt-cache expiry).
+    agent_proactive_idle_seconds: int = pydantic.Field(default=240, ge=30, le=3600)
+    # Max consecutive proactive check-ins while the user stays silent (0 disables).
+    agent_proactive_max_consecutive: int = pydantic.Field(default=1, ge=0, le=5)
+    # Silently skip proactive check-ins when remaining credits are below this floor.
+    agent_proactive_min_remaining_credits: int = pydantic.Field(default=30, ge=0)
+    agent_proactive_timeout: float = pydantic.Field(default=60.0, gt=0)
+
 
 class _InternalConfig(pydantic.BaseModel):
     db_is_sqlite: bool = False
