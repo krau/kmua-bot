@@ -245,11 +245,12 @@ async def _deliver_scheduled_output(
         kwargs["message_thread_id"] = thread_id
 
     for plain, entities in convert_md_chunks(full_md):
+        sent: Any = None
         try:
-            await client.send_message(chat_id, plain, entities=entities, **kwargs)
+            sent = await client.send_message(chat_id, plain, entities=entities, **kwargs)
         except pyrogram.errors.FloodWait as e:
             await asyncio.sleep(int(getattr(e, "value", 1)) + 1)
-            await client.send_message(chat_id, plain, entities=entities, **kwargs)
+            sent = await client.send_message(chat_id, plain, entities=entities, **kwargs)
         except _PERMANENT_SEND_ERRORS:
             return False
         except Exception as e:
@@ -289,6 +290,56 @@ def _next_cron_after(task: AgentScheduledTask, after: datetime) -> datetime | No
     if task.max_runs is not None and (task.run_count + 1) >= task.max_runs:
         return None
     return compute_next_cron_run(task.cron_expr, task.timezone, after=after)
+
+
+async def _handle_quota_exhausted(
+    task: AgentScheduledTask,
+    ran_at: datetime,
+    *,
+    claimed_next_run: datetime | None = None,
+    was_claimed: bool = False,
+) -> None:
+    """Pause one-shot tasks on quota exhaustion; skip cron slots up to max_failures."""
+    if task.schedule_type == SCHEDULE_TYPE_CRON and task.cron_expr:
+        next_slot = (
+            claimed_next_run
+            if was_claimed
+            else compute_next_cron_run(task.cron_expr, task.timezone, after=ran_at)
+        )
+        updated = await database.record_scheduled_task_failure(
+            task.id,
+            error="quota_exhausted",
+            max_failures=app_config.agent_schedule_max_failures,
+            next_run_at=next_slot,
+        )
+        if updated is not None and updated.status == STATUS_PAUSED:
+            await _notify_paused(
+                task.chat_id,
+                task.title,
+                f"连续 {updated.fail_count} 次因 AI 额度用尽未能执行，补充额度后可使用 /schedules 恢复。",
+                thread_id=task.thread_id,
+            )
+        else:
+            logger.info(
+                f"schedule: skipped cron task #{task.id} ({task.title!r}) due to "
+                f"quota_exhausted (fail_count={getattr(updated, 'fail_count', '?')}, "
+                f"next_run_at={next_slot})"
+            )
+        return
+
+    await database.record_scheduled_task_failure(
+        task.id,
+        error="quota_exhausted",
+        max_failures=1,
+        next_run_at=None,
+        force_status=STATUS_PAUSED,
+    )
+    await _notify_paused(
+        task.chat_id,
+        task.title,
+        "AI 额度已用尽，补充额度后可使用 /schedules 恢复。",
+        thread_id=task.thread_id,
+    )
 
 
 async def _claim_for_execution(
@@ -423,19 +474,7 @@ async def execute_scheduled_task(
         in_group=task.is_group,
     )
     if not await quota.can_start(subject):
-        await database.record_scheduled_task_failure(
-            task.id,
-            error="quota_exhausted",
-            max_failures=1,
-            next_run_at=None,
-            force_status=STATUS_PAUSED,
-        )
-        await _notify_paused(
-            task.chat_id,
-            task.title,
-            "AI 额度已用尽，补充额度后可使用 /schedules 恢复。",
-            thread_id=task.thread_id,
-        )
+        await _handle_quota_exhausted(task, ran_at, was_claimed=False)
         return
 
     # Lock order: per-chat schedule lock -> per-(chat, user) conversation lock ->
@@ -448,19 +487,7 @@ async def execute_scheduled_task(
             with state.scheduled_run_scope(task.chat_id, task.user_id):
                 async with sem:
                     if not await quota.can_start(subject):
-                        await database.record_scheduled_task_failure(
-                            task.id,
-                            error="quota_exhausted",
-                            max_failures=1,
-                            next_run_at=None,
-                            force_status=STATUS_PAUSED,
-                        )
-                        await _notify_paused(
-                            task.chat_id,
-                            task.title,
-                            "AI 额度已用尽，补充额度后可使用 /schedules 恢复。",
-                            thread_id=task.thread_id,
-                        )
+                        await _handle_quota_exhausted(task, ran_at, was_claimed=False)
                         return
                     claimed = await _claim_for_execution(task, ran_at)
                     if claimed is None:
@@ -634,18 +661,11 @@ async def execute_scheduled_task(
                             f"for user {task.user_id}"
                         )
                     except runner.QuotaExhaustedError:
-                        await database.record_scheduled_task_failure(
-                            task.id,
-                            error="quota_exhausted",
-                            max_failures=1,
-                            next_run_at=None,
-                            force_status=STATUS_PAUSED,
-                        )
-                        await _notify_paused(
-                            task.chat_id,
-                            task.title,
-                            "AI 额度已用尽，补充额度后可使用 /schedules 恢复。",
-                            thread_id=task.thread_id,
+                        await _handle_quota_exhausted(
+                            task,
+                            ran_at,
+                            claimed_next_run=claimed.next_run_at,
+                            was_claimed=True,
                         )
                     except _PERMANENT_SEND_ERRORS:
                         await database.record_scheduled_task_failure(
