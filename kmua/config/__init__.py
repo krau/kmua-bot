@@ -778,7 +778,7 @@ def _apply_legacy_health_aliases(
             continue
         if not settings_obj.exists(legacy_field):
             continue
-        setattr(config, new_field, getattr(settings_obj, legacy_field))
+        setattr(config, new_field, getattr(config, legacy_field))
         applied.append(legacy_field)
     return applied
 
