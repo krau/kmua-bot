@@ -526,10 +526,19 @@ async def execute_scheduled_task(
                             thread_id=task.thread_id,
                             is_pseudo_user=task.user_id in quota.PSEUDO_USER_IDS,
                         )
+                        # Group and recurring cron tasks run stateless so the
+                        # creator's unrelated personal chat history or profile
+                        # never pollutes the scheduled prompt or inflates tokens.
+                        inherit_conversation_context = (
+                            not is_group_chat
+                            and task.schedule_type == SCHEDULE_TYPE_ONCE
+                        )
                         history: list[ModelMessage] = (
                             await load_conversation_history(
                                 task.chat_id, task.user_id, persist_pruned=False
                             )
+                            if inherit_conversation_context
+                            else []
                         )
                         instructions = (
                             app_config.agent_group_prompt
@@ -543,15 +552,23 @@ async def execute_scheduled_task(
                             instructions = prompt_override
                         lang = await _resolve_task_lang(task)
 
-                        ctx_info = await prompt_module.build_ctx_info(
-                            message=trigger_msg,
-                            user=user,
-                            user_data=user_data,
-                            history=history,
-                            is_group_chat=is_group_chat,
+                        ctx_info = (
+                            None
+                            if is_group_chat
+                            else await prompt_module.build_ctx_info(
+                                message=trigger_msg,
+                                user=user,
+                                user_data=user_data,
+                                history=history,
+                                is_group_chat=is_group_chat,
+                            )
                         )
-                        coverage = await common.memttlcache.get(
-                            state.prompt_coverage_key(task.chat_id, task.user_id)
+                        coverage = (
+                            await common.memttlcache.get(
+                                state.prompt_coverage_key(task.chat_id, task.user_id)
+                            )
+                            if inherit_conversation_context
+                            else None
                         )
                         user_prompt, _, _ = await prompt_module.get_input_prompt(
                             client,
