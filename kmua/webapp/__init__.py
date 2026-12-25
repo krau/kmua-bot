@@ -107,6 +107,10 @@ def create_app(*, panel_enabled: bool | None = None) -> FastAPI:
 
     app.include_router(system.router)
 
+    from kmua.webapp.routers import webhooks
+
+    app.include_router(webhooks.router)
+
     if not enabled:
         logger.info("webapp: panel disabled, serving health endpoints only")
         return app
