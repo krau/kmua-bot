@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -246,3 +247,91 @@ async def test_make_quote_still_generates_quote_for_short_text(
     add_quote_mock.assert_awaited_once()
     # ...while coin rewards are skipped for single-digit garbage text.
     quote_env.assert_not_awaited()
+
+def _make_quote_record(user, link: str, *, text: str | None = "一条正常的随机语录"):
+    return SimpleNamespace(
+        user=user,
+        user_id=user.id,
+        link=link,
+        text=text,
+    )
+
+
+async def test_zero_thresholds_disable_guards(quote_env, monkeypatch) -> None:
+    for field in (
+        "coin_quote_min_text_length",
+        "coin_quote_msg_cooldown",
+        "coin_quote_user_cooldown",
+        "coin_quote_author_cooldown",
+        "coin_quote_pair_cooldown",
+        "coin_quote_daily_limit",
+    ):
+        monkeypatch.setattr(app_config, field, 0)
+
+    alice = _make_db_user(1001)
+    bob = _make_db_user(2002)
+    msg = _make_quote_message(1001, text="1")
+    link = "https://t.me/testgroup/1001"
+
+    assert await quote_mod._maybe_reward_quote_coins(alice, bob, msg, link) == (
+        True,
+        True,
+    )
+    assert await quote_mod._maybe_reward_quote_coins(alice, bob, msg, link) == (
+        True,
+        True,
+    )
+    assert quote_env.await_count == 4
+
+
+async def test_random_quote_reward_respects_author_guards(quote_env) -> None:
+    bob = _make_db_user(2002)
+    quote = _make_quote_record(bob, "https://t.me/testgroup/1101")
+
+    assert await quote_mod._maybe_reward_random_quote_coins(quote) is True
+    assert quote_env.await_count == 1
+    # Same author/message is blocked by the shared message + author cooldowns.
+    assert await quote_mod._maybe_reward_random_quote_coins(quote) is False
+    assert quote_env.await_count == 1
+
+
+async def test_random_quote_shares_author_daily_limit_with_q(
+    quote_env, monkeypatch
+) -> None:
+    monkeypatch.setattr(app_config, "coin_quote_daily_limit", 1)
+    monkeypatch.setattr(app_config, "coin_quote_user_cooldown", 0)
+    monkeypatch.setattr(app_config, "coin_quote_author_cooldown", 0)
+    monkeypatch.setattr(app_config, "coin_quote_pair_cooldown", 0)
+
+    alice = _make_db_user(1001)
+    bob = _make_db_user(2002)
+    msg = _make_quote_message(1201, text="先被正常引用一次")
+    assert await quote_mod._maybe_reward_quote_coins(
+        alice, bob, msg, "https://t.me/testgroup/1201"
+    ) == (True, True)
+    assert quote_env.await_count == 2
+
+    quote = _make_quote_record(bob, "https://t.me/testgroup/1202")
+    assert await quote_mod._maybe_reward_random_quote_coins(quote) is False
+    assert quote_env.await_count == 2
+
+
+async def test_random_quote_skips_short_text(quote_env) -> None:
+    bob = _make_db_user(2002)
+    quote = _make_quote_record(bob, "https://t.me/testgroup/1301", text="1")
+    assert await quote_mod._maybe_reward_random_quote_coins(quote) is False
+    quote_env.assert_not_awaited()
+
+
+async def test_concurrent_quote_coin_rolls_only_reward_once(quote_env) -> None:
+    alice = _make_db_user(1001)
+    bob = _make_db_user(2002)
+    msg = _make_quote_message(1401, text="并发引用只应奖励一次")
+    link = "https://t.me/testgroup/1401"
+
+    async def roll():
+        return await quote_mod._maybe_reward_quote_coins(alice, bob, msg, link)
+
+    results = await asyncio.gather(roll(), roll(), roll())
+    assert results.count((True, True)) == 1
+    assert quote_env.await_count == 2
