@@ -118,25 +118,30 @@ async def test_prepare_tg_tools_mirrors_chat_available_reactions() -> None:
     base_desc = (
         "Standard methods:\n"
         "    - sendPhoto: photo\n"
-        "    - sendReaction: emoji; message_id is optional\n"
+        "    - sendReaction: emoji; message_id is optional. Match the vibe:\n"
+        "      warm/friendly: ❤ 🥰 🤗 | teasing ONLY: 😁 🤡\n"
         "    - sendMessage: text"
     )
 
-    # Chat with reactions disabled omits sendReaction from tool description.
+    # Chat with reactions disabled omits sendReaction and its continuation lines.
     ctx_none = _make_ctx(chat_id=-100501, is_group_chat=True, client=_ClientNone())
     td_none = await prepare_tg_tools(
         ctx_none, ToolDefinition(name="tg", description=base_desc)  # type: ignore[arg-type]
     )
     assert td_none is not None
     assert "sendReaction" not in (td_none.description or "")
+    assert "warm/friendly" not in (td_none.description or "")
+    assert "sendMessage" in (td_none.description or "")
 
-    # Chat with custom subset injects the exact allowed emojis.
+    # Chat with custom subset injects only the allowed emojis without generic examples.
     ctx_some = _make_ctx(chat_id=-100502, is_group_chat=True, client=_ClientSome())
     td_some = await prepare_tg_tools(
         ctx_some, ToolDefinition(name="tg", description=base_desc)  # type: ignore[arg-type]
     )
     assert td_some is not None
     assert "ONLY allowed in this chat: 👍 ❤" in (td_some.description or "")
+    assert "warm/friendly" not in (td_some.description or "")
+    assert "sendMessage" in (td_some.description or "")
 
 
 async def test_send_reaction_normalizes_validates_and_refreshes_on_invalid() -> None:
@@ -222,3 +227,20 @@ async def test_standard_reactions_fetched_dynamically_filtering_premium_and_inac
     )
     assert kind2 == "all" and allowed2 == ("👍", "🧪")
     assert invoke_calls == 1
+
+
+def test_friendly_smile_reaction_aliases_do_not_map_to_grinning_face() -> None:
+    from kmua.plugins.agent.tools.tg_ops import (
+        _REACTION_ALIASES,
+        _STANDARD_REACTION_EMOJIS,
+        _resolve_reaction_emoji,
+    )
+
+    for emoji in ("😊", "😄", "😃", "😀", "🙂", "😅"):
+        resolved = _resolve_reaction_emoji(emoji, _STANDARD_REACTION_EMOJIS)
+        assert resolved is not None
+        assert resolved != "😁"
+        assert _REACTION_ALIASES[emoji] != "😁"
+    assert _resolve_reaction_emoji("😊", _STANDARD_REACTION_EMOJIS) == "🥰"
+    assert _resolve_reaction_emoji("😄", _STANDARD_REACTION_EMOJIS) == "🤗"
+    assert _resolve_reaction_emoji("😅", _STANDARD_REACTION_EMOJIS) == "🙈"
