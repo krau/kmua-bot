@@ -567,7 +567,7 @@ async def notify_exhausted(
             return
         await memttlcache.set(key, True, ttl=_NOTICE_TTL_SECONDS)
     text = exhausted_text(state, lang)
-    reply_markup: InlineKeyboardMarkup | None = None
+    buttons: list[list[InlineKeyboardButton]] = []
     if (
         subject.chat_id is not None
         and subject.user_id is not None
@@ -575,16 +575,33 @@ async def notify_exhausted(
     ):
         hint = i18n.t("bot.msg.agent.quota.exhausted_long_history_hint", locale=lang)
         text = f"{text.rstrip()}\n\n{hint}"
-        reply_markup = InlineKeyboardMarkup(
+        buttons.append(
             [
-                [
-                    InlineKeyboardButton(
-                        text=i18n.t("bot.button.agent.clear_history", locale=lang),
-                        callback_data=f"agent_clear_history:{subject.chat_id}:{subject.user_id}",
-                    )
-                ]
+                InlineKeyboardButton(
+                    text=i18n.t("bot.button.agent.clear_history", locale=lang),
+                    callback_data=f"agent_clear_history:{subject.chat_id}:{subject.user_id}",
+                )
             ]
         )
+    if app_config.payment_enabled:
+        bot_client = getattr(message, "_client", None)
+        bot_me = getattr(bot_client, "me", None) if bot_client is not None else None
+        bot_username = getattr(bot_me, "username", None) if bot_me is not None else None
+        if bot_username:
+            start_arg = (
+                f"buy_chat_{subject.chat_id}"
+                if subject.in_group and subject.chat_id is not None
+                else "buy"
+            )
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        text="💳 购买 AI 额度",
+                        url=f"https://t.me/{bot_username}?start={start_arg}",
+                    )
+                ]
+            )
+    reply_markup = InlineKeyboardMarkup(buttons) if buttons else None
     try:
         if reply_markup is not None:
             await message.reply_text(text, reply_markup=reply_markup)

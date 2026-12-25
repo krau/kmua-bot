@@ -33,3 +33,6 @@ bot:
     infographic: 渲染信息图
     rss: 管理 RSS 订阅
     schedules: 管理 AI 定时任务
+    buy: 购买 AI 额度
+    donate: 无偿赞助 kmua
+    claim: 凭爱发电订单号领取额度

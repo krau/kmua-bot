@@ -196,6 +196,16 @@ async def init_bot(client: Client = client):
         BotCommand("buygift", i18n.t("bot.cmd.buygift", locale=app_config.lang)),
         BotCommand("gift", i18n.t("bot.cmd.gift", locale=app_config.lang)),
     ]
+    if app_config.payment_enabled:
+        common_commands.append(
+            BotCommand("buy", i18n.t("bot.cmd.buy", locale=app_config.lang))
+        )
+        common_commands.append(
+            BotCommand("donate", i18n.t("bot.cmd.donate", locale=app_config.lang))
+        )
+        private_commands.append(
+            BotCommand("claim", i18n.t("bot.cmd.claim", locale=app_config.lang))
+        )
     owner_commands = [
         BotCommand(
             "randmyavatar", i18n.t("bot.cmd.randmyavatar", locale=app_config.lang)
@@ -284,6 +294,13 @@ async def init_bot(client: Client = client):
             "agent_schedules",
             jobs.agent_schedules_tick,
             seconds=30,
+        )
+
+    if app_config.payment_enabled:
+        common.jobqueue.add_interval_job(
+            "payment_poll",
+            jobs.payment_poll_tick,
+            seconds=app_config.payment_poll_interval_seconds,
         )
 
     # 新成员验证: 重启后恢复进行中的会话; 周期 sweep 处理超时/停用/聊天删除

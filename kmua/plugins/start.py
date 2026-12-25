@@ -76,6 +76,28 @@ async def start(client: Client, message: Message):
         )
         return
     cmd = message.command[1]
+    if cmd == "buy":
+        from kmua.plugins.payment import show_buy_menu
+
+        await show_buy_menu(client, message)
+        return
+    if cmd.startswith("buy_chat_"):
+        raw_cid = cmd[len("buy_chat_") :]
+        if raw_cid.lstrip("-").isdigit() and int(raw_cid) < 0:
+            from kmua.plugins.payment import show_buy_menu
+
+            await show_buy_menu(
+                client,
+                message,
+                target_scope=database.SCOPE_CHAT,
+                target_id=int(raw_cid),
+            )
+            return
+    if cmd == "donate":
+        from kmua.plugins.payment import show_donate_info
+
+        await show_donate_info(client, message)
+        return
     if cmd.startswith("inline_query"):
         if not client.me or not client.me.username:
             return
