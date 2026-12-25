@@ -105,9 +105,14 @@ async def get_history_messages(
             return "No messages found in the specified range."
         return await _format_history(msgs)
     else:
-        current_id = ctx.deps.message.id
-        if current_id is None:
-            return "Error: cannot fetch latest messages; the current message ID is unknown."
+        current_id = ctx.deps.message.id if ctx.deps.message is not None else None
+        if not current_id or current_id <= 0:
+            current_id = await common.tgmethod.get_chat_latest_message_id(chat_id)
+        if not current_id or current_id <= 0:
+            return (
+                "Error: cannot fetch latest messages; no recent message ID is "
+                "known for this chat yet."
+            )
         start_id = max(1, current_id - count + 1)
         end_id = current_id + 1
 

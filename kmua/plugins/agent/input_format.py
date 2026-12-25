@@ -798,7 +798,8 @@ async def build_group_prompt(
             current_lines.append(
                 f"消息媒体编号: {budget.numbered[message.id]}"
             )
-    current_lines.append(f"消息 ID: {message.id}")
+    if message.id and message.id > 0:
+        current_lines.append(f"消息 ID: {message.id}")
     depth = _reply_chain_depth(message)
     if depth > 1:
         current_lines.append(

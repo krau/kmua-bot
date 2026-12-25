@@ -711,8 +711,12 @@ async def tg(
     except Exception as e:
         logger.error(f"tg {method} error: {e.__class__.__name__}: {e}")
         return f"Error: {method} failed: {e.__class__.__name__}"
-    message_id = getattr(result, "message_id", None)
-    if message_id is not None:
+    message_id = getattr(result, "id", None) or getattr(result, "message_id", None)
+    if isinstance(message_id, int) and message_id > 0:
+        if target_chat_id < 0:
+            from kmua.common import tgmethod
+
+            await tgmethod.record_chat_latest_message_id(target_chat_id, message_id)
         return f"{method} sent (message_id={message_id})."
     return f"{method} OK."
 

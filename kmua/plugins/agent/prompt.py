@@ -648,7 +648,10 @@ async def get_input_prompt(
     # (tg sendReaction/reply_to_message_id, chat://media) need it: without it
     # the model makes an id up and hits whichever old message carries it.
     sender = message.sender_chat or message.from_user
-    current_label = f"[当前消息|发送者:{sender_label(sender)}|消息ID:{message.id}]"
+    if message.id and message.id > 0:
+        current_label = f"[当前消息|发送者:{sender_label(sender)}|消息ID:{message.id}]"
+    else:
+        current_label = f"[当前消息|发送者:{sender_label(sender)}]"
     ctx_text = f"{current_label}\n{ctx_str}" if ctx_str else current_label
     user_prompt.extend(
         await build_contents_from_message(

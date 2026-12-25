@@ -195,6 +195,17 @@ async def reply_output(
             last_reply_msg.id if last_reply_msg else None
         )
         if (
+            is_group_chat
+            and last_reply_message_id
+            and message.chat
+            and message.chat.id
+        ):
+            from kmua.common import tgmethod
+
+            await tgmethod.record_chat_latest_message_id(
+                message.chat.id, last_reply_message_id
+            )
+        if (
             record_last_reply
             and last_reply_message_id
             and last_reply_text

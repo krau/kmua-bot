@@ -18,12 +18,97 @@ from .memory_store import memttlcache
 from .rich_message import message_plain_text
 
 _MAX_TRACKED_CHATS = 4096
+_LATEST_MSG_ID_TTL = 30 * 86400
 _chat_cached_msg_ids: OrderedDict[int, deque[int]] = OrderedDict()
+_chat_latest_msg_ids: OrderedDict[int, int] = OrderedDict()
 
 
 def chat_message_cache_key(chat_id: int, message_id: int) -> str:
     """Generate a cache key for a chat message."""
     return f"chat_history:{chat_id}:{message_id}"
+
+
+def chat_latest_message_id_key(chat_id: int) -> str:
+    """Generate a cache key for the latest known message ID in a chat."""
+    return f"chat_latest_msg_id:{chat_id}"
+
+
+def _set_latest_msg_id_l1(chat_id: int, message_id: int) -> None:
+    if chat_id in _chat_latest_msg_ids:
+        _chat_latest_msg_ids.move_to_end(chat_id)
+    elif len(_chat_latest_msg_ids) >= _MAX_TRACKED_CHATS:
+        _chat_latest_msg_ids.popitem(last=False)
+    _chat_latest_msg_ids[chat_id] = message_id
+
+
+async def record_chat_latest_message_id(chat_id: int, message_id: int) -> None:
+    """Monotonically record the latest observed message ID for a chat.
+
+    Backed by a bounded in-process L1 dict plus `memttlcache` (Redis in
+    production) so headless runs such as scheduled tasks still know the group's
+    latest message ID after a process restart.
+    """
+    if not chat_id or not message_id or message_id <= 0:
+        return
+    prev = _chat_latest_msg_ids.get(chat_id)
+    if prev is not None:
+        if message_id <= prev:
+            return
+        _set_latest_msg_id_l1(chat_id, message_id)
+    else:
+        key = chat_latest_message_id_key(chat_id)
+        cached: int | None = None
+        try:
+            raw = await memttlcache.get(key, None)
+            if isinstance(raw, int) and raw > 0:
+                cached = raw
+        except Exception as e:
+            logger.debug(
+                f"Failed to read latest message id for chat {chat_id}: "
+                f"{e.__class__.__name__}: {e}"
+            )
+        if cached is not None and cached >= message_id:
+            _set_latest_msg_id_l1(chat_id, cached)
+            return
+        _set_latest_msg_id_l1(chat_id, message_id)
+
+    try:
+        await memttlcache.set(
+            chat_latest_message_id_key(chat_id),
+            message_id,
+            ttl=_LATEST_MSG_ID_TTL,
+        )
+    except Exception as e:
+        logger.debug(
+            f"Failed to persist latest message id for chat {chat_id}: "
+            f"{e.__class__.__name__}: {e}"
+        )
+
+
+async def get_chat_latest_message_id(chat_id: int) -> int | None:
+    """Return the highest known message ID for `chat_id`, or None if unknown."""
+    if not chat_id:
+        return None
+    best = _chat_latest_msg_ids.get(chat_id)
+    if best is None:
+        try:
+            raw = await memttlcache.get(chat_latest_message_id_key(chat_id), None)
+            if isinstance(raw, int) and raw > 0:
+                best = raw
+        except Exception as e:
+            logger.debug(
+                f"Failed to load latest message id for chat {chat_id}: "
+                f"{e.__class__.__name__}: {e}"
+            )
+    ring = _chat_cached_msg_ids.get(chat_id)
+    if ring:
+        ring_max = max(ring)
+        if ring_max > 0 and (best is None or ring_max > best):
+            best = ring_max
+    if best is not None and best > 0:
+        _set_latest_msg_id_l1(chat_id, best)
+        return best
+    return None
 
 
 def chat_message_object_cache_key(chat_id: int, message_id: int) -> str:
@@ -44,6 +129,7 @@ async def cache_message_object(message: pyrogram.types.Message) -> None:
 
     chat_id = message.chat.id
     message_id = message.id
+    await record_chat_latest_message_id(chat_id, message_id)
     cache_key = chat_message_object_cache_key(chat_id, message_id)
     ttl = app_config.cachettl_message_object
     await memttlcache.set(cache_key, message, ttl=ttl)

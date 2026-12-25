@@ -118,13 +118,17 @@ def _build_trigger_message(
         if thread is not None:
             send_kwargs["message_thread_id"] = thread
         try:
-            return await client.send_message(chat.id, text, **send_kwargs)
+            sent = await client.send_message(chat.id, text, **send_kwargs)
         except pyrogram.errors.FloodWait as e:
             await asyncio.sleep(int(getattr(e, "value", 1)) + 1)
-            return await client.send_message(chat.id, text, **send_kwargs)
+            sent = await client.send_message(chat.id, text, **send_kwargs)
         except _PERMANENT_SEND_ERRORS:
             setattr(self, "_schedule_unreachable", True)
             raise
+        sent_id = getattr(sent, "id", None)
+        if isinstance(sent_id, int) and sent_id > 0 and chat.id is not None and chat.id < 0:
+            await common.tgmethod.record_chat_latest_message_id(chat.id, sent_id)
+        return sent
 
     message.reply_text = types.MethodType(_reply_text, message)  # type: ignore[method-assign]
     return message
@@ -253,7 +257,10 @@ async def _deliver_scheduled_output(
                 f"schedule: styled send failed for chat {chat_id}: "
                 f"{e.__class__.__name__}: {e}; falling back to plain text"
             )
-            await client.send_message(chat_id, plain, **kwargs)
+            sent = await client.send_message(chat_id, plain, **kwargs)
+        sent_id = getattr(sent, "id", None)
+        if isinstance(sent_id, int) and sent_id > 0 and chat_id < 0:
+            await common.tgmethod.record_chat_latest_message_id(chat_id, sent_id)
     return True
 
 

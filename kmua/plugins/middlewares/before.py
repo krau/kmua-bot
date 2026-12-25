@@ -99,6 +99,9 @@ async def on_m(client: Client, message: Message):
         chat_config = await database.ensure_chat_synced(chat)
         if chat.id is not None:
             await database.ensure_association_in_chat(chat.id, user_id)
+            msg_id = getattr(message, "id", None)
+            if not getattr(message, "empty", False) and isinstance(msg_id, int) and msg_id > 0:
+                await common.tgmethod.record_chat_latest_message_id(chat.id, msg_id)
         if _is_eligible_coin_user(user):
             if random.uniform(0, 1) < app_config.coin_add_chance_on_message:
                 coins = 16 * random.randint(1, 5)
