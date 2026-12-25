@@ -78,7 +78,8 @@ async def on_m(client: Client, message: Message):
     if user is None or chat is None:
         return
     text = message.text or message.caption or ""
-    if text.startswith(("/", "\\")):
+    is_command = text.startswith(("/", "\\"))
+    if is_command:
         logger.trace(
             f"[Command][{chat.id}]({user.id}): {message.text or message.caption}"
         )
@@ -92,7 +93,10 @@ async def on_m(client: Client, message: Message):
     if chat.type == ChatType.GROUP:
         message.stop_propagation()
     if chat.type == ChatType.PRIVATE:
-        if app_config.agent and chat.id is not None:
+        # Non-conversation utility commands (e.g. /gift, /status) should not
+        # kill an armed proactive idle timer; conversation commands (/chat,
+        # /forget, /clear_sessions) cancel it in their own handlers.
+        if app_config.agent and chat.id is not None and not is_command:
             from kmua.plugins.agent import proactive
 
             proactive.cancel_proactive(chat.id, user_id, reset_count=True)
@@ -103,7 +107,11 @@ async def on_m(client: Client, message: Message):
         chat_config = await database.ensure_chat_synced(chat)
         if chat.id is not None:
             await database.ensure_association_in_chat(chat.id, user_id)
-            if app_config.agent and app_config.agent_proactive_allow_groups:
+            if (
+                app_config.agent
+                and app_config.agent_proactive_allow_groups
+                and not is_command
+            ):
                 from kmua.plugins.agent import proactive
 
                 proactive.cancel_proactive(chat.id, user_id, reset_count=True)
