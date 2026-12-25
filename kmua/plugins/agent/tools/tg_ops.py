@@ -104,12 +104,12 @@ _STANDARD_REACTION_EMOJIS: tuple[str, ...] = (
 # (applied only when the target emoji is permitted in the chat).
 _REACTION_ALIASES: dict[str, str] = {
     "😂": "🤣",
-    "😊": "😁",
-    "😄": "😁",
-    "😃": "😁",
-    "😀": "😁",
-    "🙂": "😁",
-    "😅": "😁",
+    "😊": "🥰",
+    "😄": "🤗",
+    "😃": "🤗",
+    "😀": "🤗",
+    "🙂": "👍",
+    "😅": "🙈",
     "😆": "🤣",
     "✨": "🤩",
     "⭐": "🤩",
@@ -269,9 +269,16 @@ async def prepare_tg_tools(
         ctx.deps.client, ctx.deps.chat_id, is_private=ctx.deps.is_private
     )
     new_lines: list[str] = []
+    skip_send_reaction_cont = False
     for ln in tool_def.description.splitlines():
-        if ln.lstrip().startswith("- sendReaction:"):
+        stripped = ln.lstrip()
+        if skip_send_reaction_cont:
+            if stripped and not stripped.startswith("-"):
+                continue
+            skip_send_reaction_cont = False
+        if stripped.startswith("- sendReaction:"):
             if kind == "none":
+                skip_send_reaction_cont = True
                 continue
             if kind == "some":
                 allowed_str = " ".join(allowed)
@@ -280,6 +287,7 @@ async def prepare_tg_tools(
                     f"{allowed_str}); message_id is optional (omit it to react "
                     "to the message being answered)"
                 )
+                skip_send_reaction_cont = True
                 continue
         new_lines.append(ln)
     updated = "\n".join(new_lines)
@@ -609,7 +617,9 @@ async def tg(
     Standard methods (params follow Bot API field names; chat_id is accepted by all):
     - sendPhoto: photo (http(s) URL, work:// or kmua:// reference), caption, has_spoiler, reply_to_message_id
     - sendDocument: document (http(s) URL or a work:// / kmua:// reference) OR content (plain text made into the document), plus file_name, caption, reply_to_message_id
-    - sendReaction: emoji (standard Telegram reaction like 👍 ❤ 🔥 🎉 😁 🤣 🤔 😱 😭 🙏 💯); message_id is optional (omit it to react to the message being answered)
+    - sendReaction: emoji; message_id is optional (omit it to react to the message being answered). Match the vibe (Chinese/Telegram usage):
+      warm/friendly: ❤ 🥰 🤗 😘 | praise/hype: 👍 🔥 🎉 👏 💯 🤩 🫡 | hilarious: 🤣 | shocked/curious: 😱 🤯 🤔 🤨 👀 | sad/shy: 😭 😢 🙈
+      deadpan: 😐 🗿 🤷 😴 | teasing/banter/sarcastic ONLY (not for friendly greetings): 😁 (smug/mocking grin), 🤡 (clown/self-own), 🤓 (nerd/nitpick), 🌚 (suggestive/knowing), 😈 (mischievous) | negative: 👎 💩 🤮 🤬
     - sendPoll: question, options (2-8 strings), is_anonymous, allows_multiple_answers, reply_to_message_id
     - sendDice: emoji (🎲 🎯 🎳 🎰 🎲 variants)
     - sendAudio / sendVideo / sendVoice / sendAnimation: the media field, caption, reply_to_message_id
@@ -670,7 +680,7 @@ async def tg(
                 )
             return (
                 f"Error: Reaction {raw_emoji!r} is not a valid Telegram reaction emoji. "
-                "Use a standard one such as: 👍 👎 ❤ 🔥 🥰 👏 😁 🤔 🤯 😱 😢 🎉 🤩 🤣 💯 🙏 👌 👀 🤡 😭 😎"
+                "Use a standard one such as: 👍 👎 ❤ 🔥 🥰 🤗 👏 🤔 🤯 😱 😢 🎉 🤩 🤣 💯 🙏 👌 👀 🤡 😭 😎"
             )
         kwargs["emoji"] = resolved
 
@@ -699,7 +709,7 @@ async def tg(
             )
         return (
             f"Error: Reaction {kwargs.get('emoji')!r} was rejected by Telegram. "
-            "Try a common standard reaction such as: 👍 ❤ 🔥 🎉 😁 🤣 🤔 🙏"
+            "Try a common standard reaction such as: 👍 ❤ 🥰 🤗 🔥 🎉 🤣 🤔 🙏"
         )
     except pyrogram.errors.MessageIdInvalid:
         logger.error(f"tg {method} error: target message not in this chat")
