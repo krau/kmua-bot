@@ -324,11 +324,17 @@ async def test_cancel_proactive_does_not_abort_inflight_delivery(monkeypatch) ->
     assert task is not None
     await entered_run.wait()
 
+    # Detached from _pending_tasks yet still strongly referenced in _inflight_tasks.
+    assert (chat_id, user_id) not in proactive._pending_tasks
+    assert task in proactive._inflight_tasks
+
     # User sends a message while proactive run is already executing:
     # cancel_proactive resets count and does NOT cancel the committed run.
     assert proactive.cancel_proactive(chat_id, user_id, reset_count=True) is False
     allow_finish.set()
     await task
+    await asyncio.sleep(0)
+    assert task not in proactive._inflight_tasks
     assert completed is True
     # Because user reset counters mid-run, no 2nd consecutive timer is chained.
     assert (chat_id, user_id) not in proactive._pending_tasks
@@ -855,3 +861,58 @@ def test_proactive_prompt_uses_system_reminder_and_is_stripped_in_sessions() -> 
     assert prompt.endswith("\n</system_reminder>")
     assert "EndTurn" in prompt
     assert _clean_user_prompt(prompt, is_group=False) == ""
+
+
+async def test_before_middleware_keeps_proactive_timer_on_utility_commands(
+    monkeypatch,
+) -> None:
+    from kmua.plugins.middlewares import before
+
+    chat_id, user_id = 5005, 5005
+    monkeypatch.setattr(app_config, "agent", True)
+    monkeypatch.setattr(app_config, "agent_proactive_enabled", True)
+    monkeypatch.setattr(app_config, "agent_proactive_idle_seconds", 60)
+    monkeypatch.setattr(app_config, "agent_proactive_max_consecutive", 1)
+    monkeypatch.setattr(proactive, "is_chat_allowed", lambda _cid: True)
+    monkeypatch.setattr(
+        before.database,
+        "ensure_user_synced",
+        lambda u: _async_return((u.id, False)),
+    )
+    monkeypatch.setattr(
+        before, "_maybe_grant_daily_coins", lambda _uid: _async_return(None)
+    )
+
+    subject = quota.Subject(user_id=user_id, chat_id=chat_id, in_group=False)
+    task = proactive.schedule_proactive(
+        chat_id=chat_id,
+        user_id=user_id,
+        is_group_chat=False,
+        expected_session_id="sess-cmd",
+        expected_history_len=2,
+        instructions="sys",
+        lang="zh",
+        subject=subject,
+    )
+    assert task is not None
+
+    chat = pyrogram.types.Chat(
+        id=chat_id, type=pyrogram.enums.ChatType.PRIVATE, first_name="Alice"
+    )
+    user = pyrogram.types.User(id=user_id, first_name="Alice", is_bot=False)
+
+    # Utility slash command (/gift) must NOT cancel the armed proactive timer.
+    cmd_msg = pyrogram.types.Message(id=10, chat=chat, from_user=user, text="/gift")
+    await before.on_m(SimpleNamespace(), cmd_msg)  # type: ignore[arg-type]
+    await asyncio.sleep(0)
+    assert not task.done()
+    assert (chat_id, user_id) in proactive._pending_tasks
+
+    # Regular conversational message cancels the timer cleanly.
+    plain_msg = pyrogram.types.Message(id=11, chat=chat, from_user=user, text="收到啦")
+    await before.on_m(SimpleNamespace(), plain_msg)  # type: ignore[arg-type]
+    await task
+    await asyncio.sleep(0)
+    assert task.done()
+    assert (chat_id, user_id) not in proactive._pending_tasks
+    assert task not in proactive._inflight_tasks
