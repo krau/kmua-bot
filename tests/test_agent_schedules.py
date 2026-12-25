@@ -130,7 +130,9 @@ async def test_misfired_cron_advances_without_running(schedule_db, monkeypatch) 
     assert agent_schedule.ensure_utc(refreshed.next_run_at) > now
 
 
-async def test_quota_exhausted_auto_pauses_task(schedule_db, monkeypatch) -> None:
+async def test_quota_exhausted_skips_cron_until_max_failures_then_pauses(
+    schedule_db, monkeypatch
+) -> None:
     now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
     task = await agent_schedule.create_scheduled_task(
         user_id=1001,
@@ -151,15 +153,37 @@ async def test_quota_exhausted_auto_pauses_task(schedule_db, monkeypatch) -> Non
     async def fake_notify(chat_id: int, title: str, reason: str, **_kw):
         notified.append((chat_id, title))
 
+    monkeypatch.setattr(app_config, "agent_schedule_max_failures", 3)
     monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
     monkeypatch.setattr(quota, "can_start", fake_can_start)
     monkeypatch.setattr(scheduler, "_notify_paused", fake_notify)
 
+    # First two quota exhaustions skip and advance to next day without pausing.
     await scheduler.execute_scheduled_task(task, now=now)
+    refreshed = await agent_schedule.get_scheduled_task(task.id)
+    assert refreshed is not None
+    assert refreshed.status == agent_schedule.STATUS_ACTIVE
+    assert refreshed.fail_count == 1
+    assert refreshed.last_error == "quota_exhausted"
+    assert refreshed.next_run_at is not None
+    assert agent_schedule.ensure_utc(refreshed.next_run_at) == now + timedelta(days=1)
+    assert notified == []
 
+    day2 = now + timedelta(days=1)
+    await scheduler.execute_scheduled_task(refreshed, now=day2)
+    refreshed = await agent_schedule.get_scheduled_task(task.id)
+    assert refreshed is not None
+    assert refreshed.status == agent_schedule.STATUS_ACTIVE
+    assert refreshed.fail_count == 2
+    assert notified == []
+
+    # Third consecutive quota exhaustion reaches max_failures and pauses with notice.
+    day3 = now + timedelta(days=2)
+    await scheduler.execute_scheduled_task(refreshed, now=day3)
     refreshed = await agent_schedule.get_scheduled_task(task.id)
     assert refreshed is not None
     assert refreshed.status == agent_schedule.STATUS_PAUSED
+    assert refreshed.fail_count == 3
     assert refreshed.last_error == "quota_exhausted"
     assert notified == [(1001, "每日热点")]
 
@@ -1089,3 +1113,260 @@ async def test_scheduled_run_scope_prevents_steering_hijack() -> None:
     assert not state.is_scheduled_running(1001, 1001)
     # Queued user message was NOT drained by the scheduled run.
     assert state.drain_steering(1001, 1001) == ["live user msg"]
+
+
+async def test_group_and_cron_scheduled_runs_do_not_inherit_personal_history(
+    schedule_db, monkeypatch
+) -> None:
+    import pyrogram
+
+    from kmua import common
+    from kmua.plugins.agent import prompt as prompt_module
+    from kmua.plugins.agent import runner, state
+
+    now = datetime(2026, 12, 17, 8, 0, tzinfo=UTC)
+    group_id = -100424242
+    user_id = 1001
+
+    group_task = await agent_schedule.create_scheduled_task(
+        user_id=user_id,
+        chat_id=group_id,
+        is_group=True,
+        title="每日早报",
+        prompt="总结群聊",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_CRON,
+        cron_expr="0 7 * * *",
+        timezone="Asia/Shanghai",
+        next_run_at=now,
+    )
+    dm_cron_task = await agent_schedule.create_scheduled_task(
+        user_id=user_id,
+        chat_id=user_id,
+        is_group=False,
+        title="私聊每日速递",
+        prompt="查热点",
+        schedule_type=agent_schedule.SCHEDULE_TYPE_CRON,
+        cron_expr="0 8 * * *",
+        timezone="Asia/Shanghai",
+        next_run_at=now,
+    )
+
+    sentinel_history = [SimpleNamespace(kind="old-turn")]
+    await common.memttlcache.set(state.history_key(group_id, user_id), sentinel_history)
+    await common.memttlcache.set(state.history_key(user_id, user_id), sentinel_history)
+    await common.memttlcache.set(
+        state.prompt_coverage_key(group_id, user_id), SimpleNamespace(last_message_id=99)
+    )
+    await common.memttlcache.set(
+        state.prompt_coverage_key(user_id, user_id), SimpleNamespace(last_message_id=99)
+    )
+
+    captured_runs: list[dict[str, object]] = []
+    ctx_info_calls: list[bool] = []
+    prompt_inputs: list[tuple[object, object]] = []
+
+    async def fake_run_agent(**kwargs) -> None:
+        captured_runs.append(dict(kwargs))
+
+    async def fake_build_ctx_info(**kwargs):
+        ctx_info_calls.append(bool(kwargs["is_group_chat"]))
+        return SimpleNamespace(tag="dm-profile")
+
+    async def fake_get_input_prompt(_client, _msg, *, ctx=None, coverage=None, **_kw):
+        prompt_inputs.append((ctx, coverage))
+        return (["trigger prompt"], False, {})
+
+    class _FakeClient:
+        async def get_chat(self, cid: int):
+            if cid < 0:
+                return pyrogram.types.Chat(
+                    id=cid, type=pyrogram.enums.ChatType.SUPERGROUP, title="测试群"
+                )
+            return pyrogram.types.Chat(
+                id=cid, type=pyrogram.enums.ChatType.PRIVATE, first_name="user"
+            )
+
+    async def fake_run_registered(_cid: int, _uid: int, coro):
+        return await coro
+
+    monkeypatch.setattr(app_config, "agent_schedule_allow_groups", True)
+    monkeypatch.setattr(
+        scheduler,
+        "_get_runtime_pipeline",
+        lambda: (
+            _FakeClient(),
+            SimpleNamespace(),
+            SimpleNamespace(),
+            SimpleNamespace(),
+            None,
+            fake_run_registered,
+        ),
+    )
+    monkeypatch.setattr(runner, "run_agent", fake_run_agent)
+    monkeypatch.setattr(prompt_module, "build_ctx_info", fake_build_ctx_info)
+    monkeypatch.setattr(prompt_module, "get_input_prompt", fake_get_input_prompt)
+    monkeypatch.setattr(scheduler, "is_chat_allowed", lambda _cid: True)
+    monkeypatch.setattr(quota, "can_start", lambda _s: _async_true())
+
+    await scheduler.execute_scheduled_task(group_task, now=now)
+    await scheduler.execute_scheduled_task(dm_cron_task, now=now)
+
+    assert len(captured_runs) == 2
+    # Group cron: empty history, no personal ctx_info, no coverage.
+    assert captured_runs[0]["history"] == []
+    assert prompt_inputs[0] == (None, None)
+    # Private cron: empty history and no coverage, but keeps user's DM ctx_info.
+    assert captured_runs[1]["history"] == []
+    assert getattr(prompt_inputs[1][0], "tag", None) == "dm-profile"
+    assert prompt_inputs[1][1] is None
+    assert ctx_info_calls == [False]
+
+
+async def test_chat_history_in_scheduled_run_uses_latest_message_id_tracker(
+    monkeypatch,
+) -> None:
+    from kmua import common
+    from kmua.common import tgmethod
+    from kmua.common.tgmethod import HistoryMessage
+    from kmua.plugins.agent.tools import bot as bot_tools
+
+    chat_id = -100919191
+    tgmethod._chat_latest_msg_ids.pop(chat_id, None)
+    tgmethod._chat_cached_msg_ids.pop(chat_id, None)
+    await common.memttlcache.delete(tgmethod.chat_latest_message_id_key(chat_id))
+
+    sched_ctx = SimpleNamespace(
+        deps=SimpleNamespace(
+            chat_id=chat_id,
+            user_id=1001,
+            is_private=False,
+            is_group_chat=True,
+            is_scheduled_run=True,
+            message=SimpleNamespace(id=0),
+        )
+    )
+
+    # Without any known latest message ID, return an explicit error (not "No messages").
+    unknown_res = await bot_tools.get_history_messages(sched_ctx)  # type: ignore[arg-type]
+    assert unknown_res.startswith("Error:")
+    assert "no recent message ID" in unknown_res
+
+    # Monotonic tracking: higher IDs advance, lower IDs never regress, survives L1 drop.
+    await tgmethod.record_chat_latest_message_id(chat_id, 5000)
+    await tgmethod.record_chat_latest_message_id(chat_id, 4200)
+    assert await tgmethod.get_chat_latest_message_id(chat_id) == 5000
+
+    # Simulate process restart (L1 cleared) -> still restored from memttlcache.
+    tgmethod._chat_latest_msg_ids.pop(chat_id, None)
+    await tgmethod.record_chat_latest_message_id(chat_id, 4900)
+    assert await tgmethod.get_chat_latest_message_id(chat_id) == 5000
+
+    fetched_ranges: list[list[int]] = []
+
+    async def fake_fetch(cid: int, ids: list[int]) -> list[HistoryMessage]:
+        assert cid == chat_id
+        fetched_ranges.append(ids)
+        return [
+            HistoryMessage(
+                message_id=5000,
+                chat_id=chat_id,
+                user_id=1001,
+                text="昨晚聊得很热闹",
+                time=datetime(2026, 12, 24, 22, 0, tzinfo=UTC),
+            )
+        ]
+
+    async def fake_get_user(_uid: int):
+        return SimpleNamespace(full_name="Alice")
+
+    monkeypatch.setattr(bot_tools, "_fetch_history_messages", fake_fetch)
+    monkeypatch.setattr(bot_tools.database, "get_user_by_id", fake_get_user)
+
+    res = await bot_tools.get_history_messages(sched_ctx, count=10)  # type: ignore[arg-type]
+    assert fetched_ranges == [list(range(4991, 5001))]
+    assert "昨晚聊得很热闹" in res
+    assert "<5000> Alice:" in res
+
+
+async def test_chat_history_and_search_timestamps_match_local_timezone(
+    monkeypatch,
+) -> None:
+    from kmua.common.tgmethod import HistoryMessage
+    from kmua.plugins.agent.tools import bot as bot_tools
+    from kmua.services import btts
+
+    ts = int(datetime(2026, 12, 24, 15, 30, 0, tzinfo=UTC).timestamp())
+    expected = bot_tools._format_local_timestamp(datetime.fromtimestamp(ts, UTC))
+
+    async def fake_get_user(_uid: int):
+        return SimpleNamespace(full_name="Bob")
+
+    monkeypatch.setattr(bot_tools.database, "get_user_by_id", fake_get_user)
+
+    hist_out = await bot_tools._format_history(
+        [
+            HistoryMessage(
+                message_id=101,
+                chat_id=-100123,
+                user_id=2002,
+                text="hello",
+                time=datetime.fromtimestamp(ts, UTC),
+            )
+        ]
+    )
+    assert f"[{expected}]<101> Bob: hello" in hist_out
+
+    class _FakeBTTS:
+        async def is_chat_indexed(self, _cid: int) -> bool:
+            return True
+
+        async def search(self, **_kwargs):
+            return (
+                btts.SearchResultResponse(
+                    results=btts.SearchResult(
+                        hits=[
+                            btts.SearchHit(
+                                id=101,
+                                type="text",
+                                user_id=2002,
+                                chat_id=123,
+                                timestamp=ts,
+                                message="hello",
+                            )
+                        ]
+                    ),
+                    status="ok",
+                ),
+                "",
+            )
+
+    monkeypatch.setattr(btts, "btts_client", _FakeBTTS())
+    ctx = SimpleNamespace(deps=SimpleNamespace(chat_id=-100123))
+    search_out = await bot_tools.search_messages(ctx, "hello")  # type: ignore[arg-type]
+    assert f"[{expected}]<101> Bob: hello" in search_out
+
+
+async def test_group_prompt_hides_zero_message_id() -> None:
+    import pyrogram
+
+    from kmua.plugins.agent import input_format
+
+    chat = pyrogram.types.Chat(
+        id=-100111, type=pyrogram.enums.ChatType.SUPERGROUP, title="测试群"
+    )
+    user = pyrogram.types.User(id=1001, first_name="Alice")
+    fake_client = SimpleNamespace()
+
+    msg_zero = pyrogram.types.Message(
+        id=0, chat=chat, from_user=user, text="定时任务触发"
+    )
+    prompt_zero, _ = await input_format.build_group_prompt(
+        fake_client, msg_zero, [], None  # type: ignore[arg-type]
+    )
+    assert "消息 ID: 0" not in str(prompt_zero[0])
+
+    msg_real = pyrogram.types.Message(id=88, chat=chat, from_user=user, text="正常消息")
+    prompt_real, _ = await input_format.build_group_prompt(
+        fake_client, msg_real, [], None  # type: ignore[arg-type]
+    )
+    assert "消息 ID: 88" in str(prompt_real[0])
