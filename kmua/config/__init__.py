@@ -617,6 +617,19 @@ class _AppConfig(pydantic.BaseModel):
     coin_add_chance_on_message: float = 0.02
     coin_add_chance_for_quote_user: float = 0.7
     coin_add_chance_for_user_make_quote: float = 0.5
+    # /q 语录防刷币保护（仅限制掉币奖励，不影响正常生成语录）
+    # 文本消息至少包含多少个可见字符（且含至少一个字母/汉字）才可触发掉币；0 = 不限制
+    coin_quote_min_text_length: int = pydantic.Field(default=4, ge=0)
+    # 同一条消息链接掉币判定冷却（秒），防止 /d 删除后重复 /q 刷币；0 = 不限制
+    coin_quote_msg_cooldown: int = pydantic.Field(default=86400, ge=0)
+    # 同一引用者两次可掉币 /q 的最小间隔（秒）；0 = 不限制
+    coin_quote_user_cooldown: int = pydantic.Field(default=180, ge=0)
+    # 同一被引用者两次可掉币 /q 的最小间隔（秒）；0 = 不限制
+    coin_quote_author_cooldown: int = pydantic.Field(default=180, ge=0)
+    # 同一对用户（双向）两次可掉币 /q 的最小间隔（秒）；0 = 不限制
+    coin_quote_pair_cooldown: int = pydantic.Field(default=600, ge=0)
+    # 单个用户每 UTC 日通过 /q（引用或被引用各自独立计数）最多触发掉币次数；0 = 不限制
+    coin_quote_daily_limit: int = pydantic.Field(default=10, ge=0)
     # Allow gifts like Amber Time Dew / Stardust Tuberose to grant AI credits (weekly capped).
     gift_credit_exchange_enabled: bool = True
     # Daily cap on raw permanent affection gained via gifts (UTC day; 0 = unlimited).
@@ -765,7 +778,7 @@ def _apply_legacy_health_aliases(
             continue
         if not settings_obj.exists(legacy_field):
             continue
-        setattr(config, new_field, getattr(config, legacy_field))
+        setattr(config, new_field, getattr(settings_obj, legacy_field))
         applied.append(legacy_field)
     return applied
 
