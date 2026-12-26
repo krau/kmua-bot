@@ -76,6 +76,16 @@ async def start(client: Client, message: Message):
         )
         return
     cmd = message.command[1]
+    if cmd == "earn":
+        from kmua.plugins.gift import store as gift_store
+
+        if not gift_store._is_human_tg_user(message.from_user):
+            return
+        text, markup = await gift_store._render_earn(message.from_user.id)
+        await message.reply_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=markup
+        )
+        return
     if cmd.startswith("inline_query"):
         if not client.me or not client.me.username:
             return

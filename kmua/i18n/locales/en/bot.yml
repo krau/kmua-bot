@@ -483,7 +483,10 @@ bot:
     q: Quote a message
     d: Delete a quote
     qrand: Random quote
+    qquiz: Quote author quiz game
     qp: Set quote probability
+    checkin: Daily check-in for coins
+    tasks: Daily coin quests and milestones
     t: Get a title|Bestow a title
     sett: Set title permissions
     id: Get chat ID

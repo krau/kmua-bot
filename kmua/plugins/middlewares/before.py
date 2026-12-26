@@ -98,6 +98,12 @@ async def _maybe_reward_message_coins(
     if not await coin_guard.is_group_eligible_for_coins(chat_id):
         return False
 
+    from kmua.economy import service as economy_service
+
+    await economy_service.record_quest_progress(
+        user_id, "chat_msg", min_interval_seconds=30
+    )
+
     cd = app_config.coin_message_cooldown
     cd_key = f"{_MSG_COIN_CD_PREFIX}{user_id}"
     daily_limit = app_config.coin_message_daily_limit

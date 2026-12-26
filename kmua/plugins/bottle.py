@@ -820,8 +820,6 @@ async def handle_bottle_reply_message(client: Client, message: types.Message):
         if (
             user_id != sender_id
             and user_id > 0
-            and app_config.coin_add_on_bottle_reply > 0
-            and app_config.coin_bottle_reply_daily_limit > 0
             and (
                 file_id is not None
                 or coin_guard.has_eligible_coin_text(
@@ -829,20 +827,28 @@ async def handle_bottle_reply_message(client: Client, message: types.Message):
                 )
             )
         ):
-            try:
-                day = coin_guard.utc_day_str()
-                reply_coin_key = f"user:{user_id}:bottle_reply_coins:{day}"
-                per_bottle_key = f"user:{user_id}:bottle_reply_rewarded:{bottle_id}"
-                if await coin_guard.reserve_daily_quota(
-                    daily_key=reply_coin_key,
-                    daily_limit=app_config.coin_bottle_reply_daily_limit,
-                    extra_once_keys=((per_bottle_key, 86400),),
-                ):
-                    await coin_guard.grant_activity_coins(
-                        user_id, app_config.coin_add_on_bottle_reply
-                    )
-            except Exception as e:
-                logger.debug(f"bottle reply coin reward skipped: {e}")
+            from kmua.economy import service as economy_service
+
+            await economy_service.record_quest_progress(user_id, "bottle_reply")
+            await economy_service.unlock_milestone(user_id, "first_bottle_reply")
+            if (
+                app_config.coin_add_on_bottle_reply > 0
+                and app_config.coin_bottle_reply_daily_limit > 0
+            ):
+                try:
+                    day = coin_guard.utc_day_str()
+                    reply_coin_key = f"user:{user_id}:bottle_reply_coins:{day}"
+                    per_bottle_key = f"user:{user_id}:bottle_reply_rewarded:{bottle_id}"
+                    if await coin_guard.reserve_daily_quota(
+                        daily_key=reply_coin_key,
+                        daily_limit=app_config.coin_bottle_reply_daily_limit,
+                        extra_once_keys=((per_bottle_key, 86400),),
+                    ):
+                        await coin_guard.grant_activity_coins(
+                            user_id, app_config.coin_add_on_bottle_reply
+                        )
+                except Exception as e:
+                    logger.debug(f"bottle reply coin reward skipped: {e}")
         await message.reply_text(i18n.t("bot.msg.bottle.reply_sent", locale=lang))
 
     original_user_id = bottle_data.get("user_id")

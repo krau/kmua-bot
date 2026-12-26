@@ -8,9 +8,29 @@ from pyrogram import enums, errors, filters, types
 from pyrogram.client import Client
 
 from kmua import database, gift
+from kmua import enums as kmua_enums
+from kmua.config import app_config
+from kmua.economy import service as economy_service
 from kmua.gift import service as gift_service
 
 _BAG_PAGE_SIZE = 5
+_SYSTEM_USER_IDS = frozenset(
+    {
+        kmua_enums.ChatID.ANONYMOUS_ADMIN,
+        kmua_enums.ChatID.SERVICE_CHAT,
+        kmua_enums.ChatID.FAKE_CHANNEL,
+    }
+)
+
+
+def _is_human_tg_user(user: types.User | None) -> bool:
+    return bool(
+        user is not None
+        and not user.is_bot
+        and user.id is not None
+        and user.id > 0
+        and user.id not in _SYSTEM_USER_IDS
+    )
 
 
 async def _safe_edit(
@@ -29,7 +49,7 @@ async def _safe_edit(
         pass
 
 
-def _nav_row(user_id: int, active: str) -> list[types.InlineKeyboardButton]:
+def _nav_rows(user_id: int, active: str) -> list[list[types.InlineKeyboardButton]]:
     tabs = [
         ("shop", "🛒 商店"),
         ("bag", "🎒 背包"),
@@ -37,13 +57,27 @@ def _nav_row(user_id: int, active: str) -> list[types.InlineKeyboardButton]:
         ("book", "📖 图鉴"),
         ("buffs", "✨ 效果"),
     ]
-    return [
+    row1 = [
         types.InlineKeyboardButton(
             f"·{label}·" if key == active else label,
             callback_data=f"gh:{user_id}:{key}:0",
         )
         for key, label in tabs
     ]
+    row2 = [
+        types.InlineKeyboardButton(
+            "·🪙 赚币·" if active == "earn" else "🪙 赚币",
+            callback_data=f"gh:{user_id}:earn:0",
+        ),
+        types.InlineKeyboardButton(
+            "·🏆 成就·" if active == "miles" else "🏆 成就",
+            callback_data=f"gh:{user_id}:miles:0",
+        ),
+        types.InlineKeyboardButton(
+            "离开", callback_data="delete_callback_query_message"
+        ),
+    ]
+    return [row1, row2]
 
 
 async def _render_shop(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
@@ -91,14 +125,7 @@ async def _render_shop(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
     if row:
         buttons.append(row)
 
-    buttons.append(_nav_row(user_id, "shop"))
-    buttons.append(
-        [
-            types.InlineKeyboardButton(
-                "离开", callback_data="delete_callback_query_message"
-            )
-        ]
-    )
+    buttons.extend(_nav_rows(user_id, "shop"))
     return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
 
 
@@ -147,7 +174,7 @@ async def _render_shop_detail(
     action_row.append(
         types.InlineKeyboardButton("返回商店", callback_data=f"gh:{user_id}:shop:0")
     )
-    buttons = [action_row, _nav_row(user_id, "shop")]
+    buttons = [action_row, *_nav_rows(user_id, "shop")]
     return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
 
 
@@ -167,8 +194,9 @@ async def _render_bag(
     if not items:
         lines.append("\n背包里还没有礼物，去「🛒 商店」挑一件吧。")
     else:
-        lines.append("点击序号送给咱，立即触发效果：\n")
+        lines.append("点击「送出」送给咱触发效果，或点击「♻️ 回收」折价换回硬币：\n")
         pick_row: list[types.InlineKeyboardButton] = []
+        recycle_row: list[types.InlineKeyboardButton] = []
         source_badge = {
             "craft": " [升阶]",
             "hybrid": " [合成]",
@@ -176,18 +204,27 @@ async def _render_bag(
             "waifu": " [今日老婆]",
             "bottle": " [漂流瓶]",
             "bot_gift": " [回礼]",
+            "checkin": " [连签]",
         }
         for idx, g in enumerate(items, start=offset + 1):
             label = gift_service.format_gift_label(g.gift_id, g.rarity)
             tag = source_badge.get(getattr(g, "source", "shop"), "")
-            lines.append(f"<b>{idx}.</b> {label}{tag}")
+            refund = gift_service.compute_recycle_value(g)
+            lines.append(f"<b>{idx}.</b> {label}{tag}（回收 +{refund} 币）")
             pick_row.append(
                 types.InlineKeyboardButton(
                     f"送出 {idx}",
                     callback_data=f"gh:{user_id}:send:{g.id}:{offset}",
                 )
             )
+            recycle_row.append(
+                types.InlineKeyboardButton(
+                    f"♻️ {idx}",
+                    callback_data=f"gh:{user_id}:rc:{g.id}:{offset}",
+                )
+            )
         buttons.append(pick_row)
+        buttons.append(recycle_row)
         if total > _BAG_PAGE_SIZE:
             nav_page: list[types.InlineKeyboardButton] = []
             if offset > 0:
@@ -207,15 +244,38 @@ async def _render_bag(
             if nav_page:
                 buttons.append(nav_page)
 
-    buttons.append(_nav_row(user_id, "bag"))
-    buttons.append(
+    buttons.extend(_nav_rows(user_id, "bag"))
+    return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
+
+
+async def _render_recycle_confirm(
+    user_id: int, gift_db_id: int, offset: int
+) -> tuple[str, types.InlineKeyboardMarkup]:
+    g = await database.get_gift_by_db_id(gift_db_id)
+    if g is None or g.owner_id != user_id or g.sent_to_bot:
+        return await _render_bag(user_id, offset=offset)
+    label = gift_service.format_gift_label(g.gift_id, g.rarity)
+    refund = gift_service.compute_recycle_value(g)
+    text = (
+        "♻️ <b>确认回收礼物？</b>\n\n"
+        f"• 物品：{label}\n"
+        f"• 回收可得：<code>+{refund}</code> 硬币\n\n"
+        "<i>回收后该礼物将从背包移除（已解锁的图鉴记录保留）。</i>"
+    )
+    buttons = [
         [
             types.InlineKeyboardButton(
-                "离开", callback_data="delete_callback_query_message"
-            )
-        ]
-    )
-    return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
+                f"✅ 确认回收 (+{refund} 币)",
+                callback_data=f"gh:{user_id}:rcok:{g.id}:{offset}",
+            ),
+            types.InlineKeyboardButton(
+                "取消",
+                callback_data=f"gh:{user_id}:bag:{offset}",
+            ),
+        ],
+        *_nav_rows(user_id, "bag"),
+    ]
+    return text, types.InlineKeyboardMarkup(buttons)
 
 
 async def _render_craft(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
@@ -263,14 +323,7 @@ async def _render_craft(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
                 ]
             )
 
-    buttons.append(_nav_row(user_id, "craft"))
-    buttons.append(
-        [
-            types.InlineKeyboardButton(
-                "离开", callback_data="delete_callback_query_message"
-            )
-        ]
-    )
+    buttons.extend(_nav_rows(user_id, "craft"))
     return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
 
 
@@ -288,14 +341,128 @@ async def _render_herbarium(user_id: int) -> tuple[str, types.InlineKeyboardMark
         else:
             hint = "（合成限定）" if not e.purchasable else f"（商店 {e.price} 币）"
             lines.append(f"❔ <b>？？？</b> {hint}")
-    buttons = [
-        _nav_row(user_id, "book"),
-        [
-            types.InlineKeyboardButton(
-                "离开", callback_data="delete_callback_query_message"
-            )
-        ],
+    buttons = _nav_rows(user_id, "book")
+    return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
+
+
+async def _render_earn(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
+    ov = await economy_service.get_earn_overview(user_id)
+    checkin_line = (
+        f"✅ 今日已打卡（当前连签 <b>{ov.streak}/7</b> 天，明天可得 <code>+{ov.next_checkin_reward}</code> 币）"
+        if ov.checked_in_today
+        else f"📅 今日未打卡（点击立即领 <code>+{ov.next_checkin_reward}</code> 币，满 7 天额外送小礼物！）"
+    )
+    lines = [
+        f"🪙 <b>赚币中心</b>（当前余额: <code>{ov.coins}</code> 币）",
+        "",
+        "<b>一、每日主动打卡</b>",
+        checkin_line,
+        "",
+        f"<b>二、今日轻任务</b>（完成任意 {economy_service.FULL_CLEAR_REQUIRED} 项即可领全勤加赠 <code>+{economy_service.FULL_CLEAR_BONUS}</code> 币）",
     ]
+    for qs in ov.quests:
+        if qs.claimed:
+            icon = "☑️"
+            tail = "已领取"
+        elif qs.completed:
+            icon = "✅"
+            tail = f"<b>可领 +{qs.quest.reward} 币</b>"
+        else:
+            icon = "▫️"
+            tail = f"{qs.progress}/{qs.quest.target}（+{qs.quest.reward} 币）"
+        lines.append(f"{icon} {qs.quest.title} — {tail}")
+        if not qs.completed:
+            lines.append(f"    <i>{qs.quest.hint}</i>")
+
+    fc_text = (
+        "☑️ 全勤加赠已领取"
+        if ov.full_clear_claimed
+        else (
+            f"✅ 全勤加赠可领 <code>+{economy_service.FULL_CLEAR_BONUS}</code> 币！"
+            if ov.full_clear_ready
+            else f"▫️ 全勤加赠：{ov.completed_quest_count}/{economy_service.FULL_CLEAR_REQUIRED}（+{economy_service.FULL_CLEAR_BONUS} 币）"
+        )
+    )
+    lines.append(fc_text)
+    qquiz_tip = (
+        f"群里或私聊发 <code>/qquiz</code> 玩「语录猜作者」（每日最多领奖 {app_config.coin_qquiz_daily_limit} 次）；"
+        if app_config.coin_qquiz_reward > 0 and app_config.coin_qquiz_daily_limit > 0
+        else "群里或私聊发 <code>/qquiz</code> 玩「语录猜作者」；"
+    )
+    lines.append(
+        f"\n💡 <b>其他主动赚币</b>：{qquiz_tip}"
+        "或在「🎒 背包」回收不需要的礼物换回硬币。"
+    )
+    if ov.claimable_milestone_count > 0:
+        lines.append(
+            f"🏆 你有 <b>{ov.claimable_milestone_count}</b> 项一次性成就可领（共 <code>+{ov.claimable_milestone_coins}</code> 币）！"
+        )
+
+    buttons: list[list[types.InlineKeyboardButton]] = []
+    action_row: list[types.InlineKeyboardButton] = []
+    if not ov.checked_in_today:
+        action_row.append(
+            types.InlineKeyboardButton(
+                f"📅 今日打卡 (+{ov.next_checkin_reward} 币)",
+                callback_data=f"gh:{user_id}:checkin:0",
+            )
+        )
+    if ov.claimable_quest_coins > 0:
+        action_row.append(
+            types.InlineKeyboardButton(
+                f"🎁 领任务奖 (+{ov.claimable_quest_coins} 币)",
+                callback_data=f"gh:{user_id}:qclaim:0",
+            )
+        )
+    if action_row:
+        buttons.append(action_row)
+    if ov.claimable_milestone_coins > 0:
+        buttons.append(
+            [
+                types.InlineKeyboardButton(
+                    f"🏆 领成就赏金 (+{ov.claimable_milestone_coins} 币)",
+                    callback_data=f"gh:{user_id}:mclaim:0",
+                )
+            ]
+        )
+    buttons.extend(_nav_rows(user_id, "earn"))
+    return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
+
+
+async def _render_milestones(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
+    statuses = await economy_service.get_milestones_status(user_id)
+    claimed_cnt = sum(1 for s in statuses if s.claimed)
+    claimable = [s for s in statuses if s.unlocked and not s.claimed]
+    claimable_coins = sum(s.milestone.reward for s in claimable)
+
+    lines = [
+        f"🏆 <b>图鉴与玩法成就</b>（已领取 {claimed_cnt}/{len(statuses)}）",
+        "每项成就每账号永久仅可领取一次：\n",
+    ]
+    for s in statuses:
+        m = s.milestone
+        if s.claimed:
+            icon = "☑️"
+            tail = "已领取"
+        elif s.unlocked:
+            icon = "🎁"
+            tail = f"<b>可领 +{m.reward} 币</b>"
+        else:
+            icon = "🔒"
+            tail = f"+{m.reward} 币"
+        lines.append(f"{icon} <b>{m.title}</b>（{m.description}）— {tail}")
+
+    buttons: list[list[types.InlineKeyboardButton]] = []
+    if claimable_coins > 0:
+        buttons.append(
+            [
+                types.InlineKeyboardButton(
+                    f"🎉 一键领取全部成就 (+{claimable_coins} 币)",
+                    callback_data=f"gh:{user_id}:mclaim:1",
+                )
+            ]
+        )
+    buttons.extend(_nav_rows(user_id, "miles"))
     return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
 
 
@@ -320,14 +487,7 @@ async def _render_buffs(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
         f"图鉴: <code>{overview.unlocked_count}/{overview.total_species}</code> | "
         f"保底: <code>{overview.pity_count}/{overview.pity_hard_cap}</code>"
     )
-    buttons = [
-        _nav_row(user_id, "buffs"),
-        [
-            types.InlineKeyboardButton(
-                "离开", callback_data="delete_callback_query_message"
-            )
-        ],
-    ]
+    buttons = _nav_rows(user_id, "buffs")
     return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
 
 
@@ -387,6 +547,87 @@ async def _render_transfer_panel(
         ]
     )
     return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
+
+
+@Client.on_message(filters.command(["checkin", "tasks"]), group=1)
+async def checkin_command(client: Client, message: types.Message) -> None:
+    user = message.from_user
+    if not _is_human_tg_user(user) or message.chat is None:
+        return
+    assert user is not None and user.id is not None
+    if not await database.get_user_by_id(user.id):
+        await database.upsert_user(user)
+
+    cmd = (message.command[0].lower() if message.command else "checkin")
+    if message.chat.type == enums.ChatType.PRIVATE:
+        notice = ""
+        if cmd == "checkin":
+            res = await economy_service.daily_checkin(user.id)
+            if not res.already_checked_in:
+                gift_line = ""
+                if res.bonus_gift is not None:
+                    label = gift_service.format_gift_label(
+                        res.bonus_gift.gift_id, res.bonus_gift.rarity
+                    )
+                    gift_line = f"\n🎁 满 7 天连签加赠：{label}（已放入背包）！"
+                notice = (
+                    f"🎉 <b>打卡成功！</b>连签 <b>{res.streak}/7</b> 天，"
+                    f"获得 <code>+{res.coins_granted}</code> 硬币！{gift_line}\n\n"
+                )
+        text, markup = await _render_earn(user.id)
+        await message.reply_text(
+            f"{notice}{text}",
+            parse_mode=enums.ParseMode.HTML,
+            reply_markup=markup,
+        )
+        return
+
+    # Group chat: keep reply concise and link to DM for full earn/quest panel.
+    if cmd == "tasks":
+        ov = await economy_service.get_earn_overview(user.id)
+        reply_text = (
+            f"🪙 今日任务进度：已完成 <b>{ov.completed_quest_count}/{len(ov.quests)}</b> 项"
+            f"（余额 <code>{ov.coins}</code> 币）。\n"
+            "点击下方按钮前往私聊查看详情并一键领奖~"
+        )
+    else:
+        res = await economy_service.daily_checkin(user.id)
+        if res.already_checked_in:
+            reply_text = (
+                f"📅 你今天已经打过卡啦（当前连签 <b>{res.streak}/7</b> 天，余额 <code>{res.new_balance}</code> 币）。\n"
+                "私聊发 /tasks 或 /gift 可查看每日轻任务和成就赏金~"
+            )
+        else:
+            gift_line = ""
+            if res.bonus_gift is not None:
+                label = gift_service.format_gift_label(
+                    res.bonus_gift.gift_id, res.bonus_gift.rarity
+                )
+                gift_line = f"\n🎁 满 7 天连签加赠：<b>{label}</b>（已放入背包）！"
+            reply_text = (
+                f"🎉 打卡成功！连签 <b>{res.streak}/7</b> 天，获得 <code>+{res.coins_granted}</code> 硬币"
+                f"（当前余额 <code>{res.new_balance}</code> 币）！{gift_line}"
+            )
+    bot_username = client.me.username if client.me else None
+    markup = (
+        types.InlineKeyboardMarkup(
+            [
+                [
+                    types.InlineKeyboardButton(
+                        "🪙 打开私聊赚币中心",
+                        url=f"https://t.me/{bot_username}?start=earn",
+                    )
+                ]
+            ]
+        )
+        if bot_username
+        else None
+    )
+    await message.reply_text(
+        reply_text,
+        parse_mode=enums.ParseMode.HTML,
+        reply_markup=markup,
+    )
 
 
 @Client.on_message(filters.command("buygift") & filters.private, group=1)
@@ -531,6 +772,72 @@ async def handle_greenhouse_callback(
                 text, markup = await _render_buffs(owner_id)
                 await _safe_edit(callback_query, text, markup)
                 await callback_query.answer()
+            case "earn":
+                text, markup = await _render_earn(owner_id)
+                await _safe_edit(callback_query, text, markup)
+                await callback_query.answer()
+            case "miles":
+                text, markup = await _render_milestones(owner_id)
+                await _safe_edit(callback_query, text, markup)
+                await callback_query.answer()
+            case "checkin":
+                res = await economy_service.daily_checkin(owner_id)
+                if res.already_checked_in:
+                    await callback_query.answer("今天已经打过卡啦~", show_alert=False)
+                else:
+                    extra = " + 满7天小礼物！" if res.bonus_gift is not None else ""
+                    await callback_query.answer(
+                        f"打卡成功！连签 {res.streak}/7 天，+{res.coins_granted} 币{extra}",
+                        show_alert=True,
+                    )
+                text, markup = await _render_earn(owner_id)
+                await _safe_edit(callback_query, text, markup)
+            case "qclaim":
+                qres = await economy_service.claim_all_completed_quests(owner_id)
+                if qres.coins_granted > 0:
+                    fc = "（含全勤加赠）" if qres.full_clear_claimed else ""
+                    await callback_query.answer(
+                        f"领取成功！获得 +{qres.coins_granted} 币{fc}",
+                        show_alert=True,
+                    )
+                else:
+                    await callback_query.answer("暂时没有可领取的已完成任务哦", show_alert=False)
+                text, markup = await _render_earn(owner_id)
+                await _safe_edit(callback_query, text, markup)
+            case "mclaim":
+                from_miles = len(parts) > 3 and parts[3] == "1"
+                mres = await economy_service.claim_all_milestones(owner_id)
+                if mres.coins_granted > 0:
+                    await callback_query.answer(
+                        f"解锁成就赏金！获得 +{mres.coins_granted} 币（{len(mres.claimed_titles)} 项）",
+                        show_alert=True,
+                    )
+                else:
+                    await callback_query.answer("暂时没有可领取的新成就哦", show_alert=False)
+                text, markup = (
+                    await _render_milestones(owner_id)
+                    if from_miles
+                    else await _render_earn(owner_id)
+                )
+                await _safe_edit(callback_query, text, markup)
+            case "rc":
+                gift_db_id = int(parts[3])
+                offset = int(parts[4]) if len(parts) > 4 else 0
+                text, markup = await _render_recycle_confirm(
+                    owner_id, gift_db_id, offset
+                )
+                await _safe_edit(callback_query, text, markup)
+                await callback_query.answer()
+            case "rcok":
+                gift_db_id = int(parts[3])
+                offset = int(parts[4]) if len(parts) > 4 else 0
+                rres = await gift_service.recycle_gift(owner_id, gift_db_id)
+                await callback_query.answer(
+                    f"已回收 {rres.rarity_name}·{rres.emoji}{rres.display_name}，获得 +{rres.coins_refunded} 币",
+                    show_alert=True,
+                )
+                text, markup = await _render_bag(owner_id, offset=offset)
+                await _safe_edit(callback_query, text, markup)
             case "xpage":
                 to_user_id = int(parts[3])
                 offset = int(parts[4])
@@ -593,6 +900,8 @@ def _translate_gift_error(message: str) -> str:
         "Not enough coins to buy gift": "硬币余额不足哦",
         "This is not your gift": "这不是你的礼物哦",
         "Gift was already sent": "这件礼物已经送过了哦",
+        "Gift was already used or removed": "这件礼物已经被使用或回收啦",
+        "User not found": "用户信息异常，请稍后再试",
         "Unknown gift": "收到了一件奇怪的礼物呢",
         "Cannot transfer a gift to yourself": "不能把礼物转赠给自己哦",
         "Daily gift transfer limit reached": "今天转赠或接收礼物次数已达上限，明天再来吧",

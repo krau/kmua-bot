@@ -85,6 +85,11 @@ async def today_waifu(client: PyrogramClient, message: pyrogram.types.Message):
                         )
                 except Exception as e:
                     logger.debug(f"waifu daily coin bonus skipped: {e}")
+            if user.is_real_user and not user.is_bot and user.id > 0:
+                from kmua.economy import service as economy_service
+
+                await economy_service.record_quest_progress(user.id, "waifu")
+                await economy_service.unlock_milestone(user.id, "first_waifu")
             try:
                 from kmua.gift import service as gift_service
 
@@ -305,6 +310,10 @@ async def marry_waifu(client: PyrogramClient, query: pyrogram.types.CallbackQuer
                 )
             return
         await database.make_wedding(db_user.id, db_waifu.id, chat.id)
+        from kmua.economy import service as economy_service
+
+        await economy_service.unlock_milestone(db_user.id, "first_marry")
+        await economy_service.unlock_milestone(db_waifu.id, "first_marry")
         text = i18n.t("bot.msg.waifu.marry_success", locale=lang).format(
             user=await common.mention_html(db_user),
             waifu=await common.mention_html(db_waifu),
