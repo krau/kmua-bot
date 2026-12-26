@@ -314,11 +314,11 @@ async def test_greenhouse_earn_milestones_and_recycle_ui_render(earn_db) -> None
     g = await database.add_gift_to_user(1001, gift.GiftID.FIREFLY_WIND_CHIME, rarity=2, source="waifu")
 
     earn_text, earn_markup = await gift_store._render_earn(1001)
-    assert "赚币中心" in earn_text and "今日轻任务" in earn_text
+    assert "每日日常" in earn_text and "今日委托" in earn_text
     assert earn_markup.inline_keyboard
 
     miles_text, miles_markup = await gift_store._render_milestones(1001)
-    assert "图鉴与玩法成就" in miles_text
+    assert "<b>成就</b>" in miles_text
     assert miles_markup.inline_keyboard
 
     bag_text, bag_markup = await gift_store._render_bag(1001, offset=0)
@@ -512,6 +512,6 @@ async def test_quest_throttle_qquiz_zero_limit_small_group_and_dm_flow(
         reply_text=AsyncMock(),
     )
     await gift_store.checkin_command(SimpleNamespace(me=SimpleNamespace(username="kmua")), grp_tasks_msg)  # type: ignore[arg-type]
-    assert "今日任务进度" in grp_tasks_msg.reply_text.await_args.args[0]
+    assert "今日委托已完成" in grp_tasks_msg.reply_text.await_args.args[0]
     assert (await database.get_user_config(1006)).checkin_last_day is None
 

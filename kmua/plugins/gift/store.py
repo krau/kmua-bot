@@ -9,7 +9,6 @@ from pyrogram.client import Client
 
 from kmua import database, gift
 from kmua import enums as kmua_enums
-from kmua.config import app_config
 from kmua.economy import service as economy_service
 from kmua.gift import service as gift_service
 
@@ -66,7 +65,7 @@ def _nav_rows(user_id: int, active: str) -> list[list[types.InlineKeyboardButton
     ]
     row2 = [
         types.InlineKeyboardButton(
-            "·🪙 赚币·" if active == "earn" else "🪙 赚币",
+            "·📋 日常·" if active == "earn" else "📋 日常",
             callback_data=f"gh:{user_id}:earn:0",
         ),
         types.InlineKeyboardButton(
@@ -348,17 +347,17 @@ async def _render_herbarium(user_id: int) -> tuple[str, types.InlineKeyboardMark
 async def _render_earn(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
     ov = await economy_service.get_earn_overview(user_id)
     checkin_line = (
-        f"✅ 今日已打卡（当前连签 <b>{ov.streak}/7</b> 天，明天可得 <code>+{ov.next_checkin_reward}</code> 币）"
+        f"✅ 今日已签到（明天 <code>+{ov.next_checkin_reward}</code> 币）"
         if ov.checked_in_today
-        else f"📅 今日未打卡（点击立即领 <code>+{ov.next_checkin_reward}</code> 币，满 7 天额外送小礼物！）"
+        else f"📅 今日未签到（签到 <code>+{ov.next_checkin_reward}</code> 币，满 7 天附赠小礼物）"
     )
     lines = [
-        f"🪙 <b>赚币中心</b>（当前余额: <code>{ov.coins}</code> 币）",
+        "📋 <b>每日日常</b>",
+        f"硬币余额: <code>{ov.coins}</code> | 连续签到: <code>{ov.streak}/7</code> 天",
         "",
-        "<b>一、每日主动打卡</b>",
         checkin_line,
         "",
-        f"<b>二、今日轻任务</b>（完成任意 {economy_service.FULL_CLEAR_REQUIRED} 项即可领全勤加赠 <code>+{economy_service.FULL_CLEAR_BONUS}</code> 币）",
+        f"<b>今日委托</b>（完成任意 {economy_service.FULL_CLEAR_REQUIRED} 项额外 <code>+{economy_service.FULL_CLEAR_BONUS}</code> 币）",
     ]
     for qs in ov.quests:
         if qs.claimed:
@@ -370,47 +369,41 @@ async def _render_earn(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
         else:
             icon = "▫️"
             tail = f"{qs.progress}/{qs.quest.target}（+{qs.quest.reward} 币）"
-        lines.append(f"{icon} {qs.quest.title} — {tail}")
+        lines.append(f"{icon} {qs.quest.title} · {tail}")
         if not qs.completed:
             lines.append(f"    <i>{qs.quest.hint}</i>")
 
     fc_text = (
-        "☑️ 全勤加赠已领取"
+        "☑️ 额外奖励已领取"
         if ov.full_clear_claimed
         else (
-            f"✅ 全勤加赠可领 <code>+{economy_service.FULL_CLEAR_BONUS}</code> 币！"
+            f"✅ 额外奖励可领 <code>+{economy_service.FULL_CLEAR_BONUS}</code> 币"
             if ov.full_clear_ready
-            else f"▫️ 全勤加赠：{ov.completed_quest_count}/{economy_service.FULL_CLEAR_REQUIRED}（+{economy_service.FULL_CLEAR_BONUS} 币）"
+            else f"▫️ 额外奖励 · {ov.completed_quest_count}/{economy_service.FULL_CLEAR_REQUIRED}（+{economy_service.FULL_CLEAR_BONUS} 币）"
         )
     )
     lines.append(fc_text)
-    qquiz_tip = (
-        f"群里或私聊发 <code>/qquiz</code> 玩「语录猜作者」（每日最多领奖 {app_config.coin_qquiz_daily_limit} 次）；"
-        if app_config.coin_qquiz_reward > 0 and app_config.coin_qquiz_daily_limit > 0
-        else "群里或私聊发 <code>/qquiz</code> 玩「语录猜作者」；"
-    )
-    lines.append(
-        f"\n💡 <b>其他主动赚币</b>：{qquiz_tip}"
-        "或在「🎒 背包」回收不需要的礼物换回硬币。"
-    )
     if ov.claimable_milestone_count > 0:
         lines.append(
-            f"🏆 你有 <b>{ov.claimable_milestone_count}</b> 项一次性成就可领（共 <code>+{ov.claimable_milestone_coins}</code> 币）！"
+            f"\n🏆 有 <b>{ov.claimable_milestone_count}</b> 项成就可领取（<code>+{ov.claimable_milestone_coins}</code> 币）"
         )
+    lines.append(
+        "\n<i>也可以发 /qquiz 猜群友语录，或在背包里整理不需要的礼物。</i>"
+    )
 
     buttons: list[list[types.InlineKeyboardButton]] = []
     action_row: list[types.InlineKeyboardButton] = []
     if not ov.checked_in_today:
         action_row.append(
             types.InlineKeyboardButton(
-                f"📅 今日打卡 (+{ov.next_checkin_reward} 币)",
+                f"📅 签到 (+{ov.next_checkin_reward} 币)",
                 callback_data=f"gh:{user_id}:checkin:0",
             )
         )
     if ov.claimable_quest_coins > 0:
         action_row.append(
             types.InlineKeyboardButton(
-                f"🎁 领任务奖 (+{ov.claimable_quest_coins} 币)",
+                f"🎁 领取奖励 (+{ov.claimable_quest_coins} 币)",
                 callback_data=f"gh:{user_id}:qclaim:0",
             )
         )
@@ -420,7 +413,7 @@ async def _render_earn(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
         buttons.append(
             [
                 types.InlineKeyboardButton(
-                    f"🏆 领成就赏金 (+{ov.claimable_milestone_coins} 币)",
+                    f"🏆 领取成就 (+{ov.claimable_milestone_coins} 币)",
                     callback_data=f"gh:{user_id}:mclaim:0",
                 )
             ]
@@ -436,8 +429,7 @@ async def _render_milestones(user_id: int) -> tuple[str, types.InlineKeyboardMar
     claimable_coins = sum(s.milestone.reward for s in claimable)
 
     lines = [
-        f"🏆 <b>图鉴与玩法成就</b>（已领取 {claimed_cnt}/{len(statuses)}）",
-        "每项成就每账号永久仅可领取一次：\n",
+        f"🏆 <b>成就</b>（{claimed_cnt}/{len(statuses)}）\n",
     ]
     for s in statuses:
         m = s.milestone
@@ -450,14 +442,14 @@ async def _render_milestones(user_id: int) -> tuple[str, types.InlineKeyboardMar
         else:
             icon = "🔒"
             tail = f"+{m.reward} 币"
-        lines.append(f"{icon} <b>{m.title}</b>（{m.description}）— {tail}")
+        lines.append(f"{icon} <b>{m.title}</b>（{m.description}）· {tail}")
 
     buttons: list[list[types.InlineKeyboardButton]] = []
     if claimable_coins > 0:
         buttons.append(
             [
                 types.InlineKeyboardButton(
-                    f"🎉 一键领取全部成就 (+{claimable_coins} 币)",
+                    f"🎉 全部领取 (+{claimable_coins} 币)",
                     callback_data=f"gh:{user_id}:mclaim:1",
                 )
             ]
@@ -569,10 +561,10 @@ async def checkin_command(client: Client, message: types.Message) -> None:
                     label = gift_service.format_gift_label(
                         res.bonus_gift.gift_id, res.bonus_gift.rarity
                     )
-                    gift_line = f"\n🎁 满 7 天连签加赠：{label}（已放入背包）！"
+                    gift_line = f"\n🎁 连签满 7 天附赠：{label}（已放入背包）"
                 notice = (
-                    f"🎉 <b>打卡成功！</b>连签 <b>{res.streak}/7</b> 天，"
-                    f"获得 <code>+{res.coins_granted}</code> 硬币！{gift_line}\n\n"
+                    f"🎉 <b>签到成功</b> · 连签 <b>{res.streak}/7</b> 天，"
+                    f"获得 <code>+{res.coins_granted}</code> 币{gift_line}\n\n"
                 )
         text, markup = await _render_earn(user.id)
         await message.reply_text(
@@ -582,20 +574,18 @@ async def checkin_command(client: Client, message: types.Message) -> None:
         )
         return
 
-    # Group chat: keep reply concise and link to DM for full earn/quest panel.
+    # Group chat: keep reply concise and link to DM for full daily panel.
     if cmd == "tasks":
         ov = await economy_service.get_earn_overview(user.id)
         reply_text = (
-            f"🪙 今日任务进度：已完成 <b>{ov.completed_quest_count}/{len(ov.quests)}</b> 项"
-            f"（余额 <code>{ov.coins}</code> 币）。\n"
-            "点击下方按钮前往私聊查看详情并一键领奖~"
+            f"📋 今日委托已完成 <b>{ov.completed_quest_count}/{len(ov.quests)}</b>"
+            f"（余额 <code>{ov.coins}</code> 币），去私聊查看详情或领奖吧~"
         )
     else:
         res = await economy_service.daily_checkin(user.id)
         if res.already_checked_in:
             reply_text = (
-                f"📅 你今天已经打过卡啦（当前连签 <b>{res.streak}/7</b> 天，余额 <code>{res.new_balance}</code> 币）。\n"
-                "私聊发 /tasks 或 /gift 可查看每日轻任务和成就赏金~"
+                f"📅 今天已经签过到啦（连签 <b>{res.streak}/7</b> 天，余额 <code>{res.new_balance}</code> 币）"
             )
         else:
             gift_line = ""
@@ -603,10 +593,10 @@ async def checkin_command(client: Client, message: types.Message) -> None:
                 label = gift_service.format_gift_label(
                     res.bonus_gift.gift_id, res.bonus_gift.rarity
                 )
-                gift_line = f"\n🎁 满 7 天连签加赠：<b>{label}</b>（已放入背包）！"
+                gift_line = f"\n🎁 连签满 7 天附赠：<b>{label}</b>（已放入背包）"
             reply_text = (
-                f"🎉 打卡成功！连签 <b>{res.streak}/7</b> 天，获得 <code>+{res.coins_granted}</code> 硬币"
-                f"（当前余额 <code>{res.new_balance}</code> 币）！{gift_line}"
+                f"🎉 签到成功！连签 <b>{res.streak}/7</b> 天，获得 <code>+{res.coins_granted}</code> 币"
+                f"（余额 <code>{res.new_balance}</code> 币）{gift_line}"
             )
     bot_username = client.me.username if client.me else None
     markup = (
@@ -614,7 +604,7 @@ async def checkin_command(client: Client, message: types.Message) -> None:
             [
                 [
                     types.InlineKeyboardButton(
-                        "🪙 打开私聊赚币中心",
+                        "📋 查看今日日常",
                         url=f"https://t.me/{bot_username}?start=earn",
                     )
                 ]
@@ -783,11 +773,11 @@ async def handle_greenhouse_callback(
             case "checkin":
                 res = await economy_service.daily_checkin(owner_id)
                 if res.already_checked_in:
-                    await callback_query.answer("今天已经打过卡啦~", show_alert=False)
+                    await callback_query.answer("今天已经签过到啦~", show_alert=False)
                 else:
-                    extra = " + 满7天小礼物！" if res.bonus_gift is not None else ""
+                    extra = "，附赠小礼物" if res.bonus_gift is not None else ""
                     await callback_query.answer(
-                        f"打卡成功！连签 {res.streak}/7 天，+{res.coins_granted} 币{extra}",
+                        f"签到成功！连签 {res.streak}/7 天，+{res.coins_granted} 币{extra}",
                         show_alert=True,
                     )
                 text, markup = await _render_earn(owner_id)
@@ -795,13 +785,13 @@ async def handle_greenhouse_callback(
             case "qclaim":
                 qres = await economy_service.claim_all_completed_quests(owner_id)
                 if qres.coins_granted > 0:
-                    fc = "（含全勤加赠）" if qres.full_clear_claimed else ""
+                    fc = "（含额外奖励）" if qres.full_clear_claimed else ""
                     await callback_query.answer(
-                        f"领取成功！获得 +{qres.coins_granted} 币{fc}",
+                        f"已领取 +{qres.coins_granted} 币{fc}",
                         show_alert=True,
                     )
                 else:
-                    await callback_query.answer("暂时没有可领取的已完成任务哦", show_alert=False)
+                    await callback_query.answer("暂时没有可领取的奖励哦", show_alert=False)
                 text, markup = await _render_earn(owner_id)
                 await _safe_edit(callback_query, text, markup)
             case "mclaim":
@@ -809,7 +799,7 @@ async def handle_greenhouse_callback(
                 mres = await economy_service.claim_all_milestones(owner_id)
                 if mres.coins_granted > 0:
                     await callback_query.answer(
-                        f"解锁成就赏金！获得 +{mres.coins_granted} 币（{len(mres.claimed_titles)} 项）",
+                        f"已领取 {len(mres.claimed_titles)} 项成就，+{mres.coins_granted} 币",
                         show_alert=True,
                     )
                 else:

@@ -154,16 +154,13 @@ async def start_quote_quiz(client: PyrogramClient, message: types.Message) -> No
         and app_config.coin_qquiz_reward > 0
         and app_config.coin_qquiz_daily_limit > 0
     ):
-        reward_hint = (
-            f"猜对可得 <code>+{app_config.coin_qquiz_reward}</code> 硬币"
-            f"（每人每日最多领奖 {app_config.coin_qquiz_daily_limit} 次）"
-        )
+        reward_hint = f"猜对 +{app_config.coin_qquiz_reward} 币"
     else:
-        reward_hint = "纯娱乐模式（不发放硬币）"
+        reward_hint = "纯娱乐模式"
     text = (
-        "🎯 <b>语录猜作者</b>\n"
+        "🎯 <b>语录猜猜看</b>\n"
         f"<blockquote>{html.escape(quote.text)}</blockquote>\n"
-        "这句话是谁说的？每人限猜 1 次，先答对者胜出！\n"
+        "这句话是谁说的？每人限猜 1 次，先答对者胜出。\n"
         f"<i>{reward_hint}</i>"
     )
     await message.reply_text(
@@ -266,11 +263,11 @@ async def handle_quote_quiz_answer(
 
     winner_name = html.escape(user.first_name or str(user.id))
     if coins_granted > 0:
-        reward_line = f"获得 <code>+{coins_granted}</code> 硬币！"
-        toast = f"猜对啦！+{coins_granted} 硬币"
+        reward_line = f" <code>+{coins_granted}</code> 币"
+        toast = f"猜对啦！+{coins_granted} 币"
     else:
-        reward_line = "（今日领奖次数已满或小群纯娱乐模式，本次不发硬币）"
-        toast = "猜对啦！（纯娱乐）"
+        reward_line = ""
+        toast = "猜对啦！"
 
     await callback_query.answer(toast, show_alert=False)
     try:
