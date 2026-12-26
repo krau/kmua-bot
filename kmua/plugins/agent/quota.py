@@ -583,7 +583,9 @@ async def notify_exhausted(
                 )
             ]
         )
-    if app_config.payment_enabled:
+    from kmua.payments import service as payment_service
+
+    if payment_service.has_any_buy_channel():
         bot_client = getattr(message, "_client", None)
         bot_me = getattr(bot_client, "me", None) if bot_client is not None else None
         bot_username = getattr(bot_me, "username", None) if bot_me is not None else None
@@ -596,7 +598,7 @@ async def notify_exhausted(
             buttons.append(
                 [
                     InlineKeyboardButton(
-                        text="💳 购买 AI 额度",
+                        text=i18n.t("bot.button.agent.buy_credits", locale=lang),
                         url=f"https://t.me/{bot_username}?start={start_arg}",
                     )
                 ]

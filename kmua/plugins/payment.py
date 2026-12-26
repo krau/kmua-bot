@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 
 from pyrogram import filters
 from pyrogram.client import Client
@@ -21,15 +22,18 @@ from kmua.logger import logger
 from kmua.payments import chains as payment_chains
 from kmua.payments import service as payment_service
 
+_NEG_INT_RE = re.compile(r"^-\d+$")
+
+
+def _parse_negative_int(raw: str) -> int | None:
+    if not _NEG_INT_RE.fullmatch(raw):
+        return None
+    val = int(raw)
+    return val if val < 0 else None
+
 
 def _has_any_payment_channel() -> bool:
-    if not app_config.payment_enabled:
-        return False
-    has_afdian = app_config.payment_afdian_enabled
-    has_crypto = app_config.payment_crypto_enabled and bool(
-        app_config.payment_trc20_address.strip() or payment_chains.enabled_evm_chains()
-    )
-    return has_afdian or has_crypto
+    return payment_service.has_any_buy_channel()
 
 
 async def _target_label(scope: str, target_id: int) -> str:
@@ -54,13 +58,13 @@ async def render_buy_menu(
         "",
     ]
     rows: list[list[InlineKeyboardButton]] = []
-    for plan in app_config.payment_credit_plans:
+    for plan in payment_service.available_credit_plans():
         price_parts: list[str] = []
-        if app_config.payment_afdian_enabled:
+        if payment_service.is_plan_afdian_ready(plan):
             price_parts.append(f"¥{plan.cny_price}")
-        if app_config.payment_crypto_enabled:
+        if payment_service.is_plan_crypto_ready(plan):
             price_parts.append(f"${plan.usd_price}")
-        price_str = " / ".join(price_parts) or f"¥{plan.cny_price}"
+        price_str = " / ".join(price_parts)
         lines.append(
             f"• <b>{html.escape(plan.name)}</b> — <code>{plan.credits:,}</code> Credits（{html.escape(price_str)}）"
         )
@@ -120,7 +124,7 @@ async def show_buy_menu(
 async def show_donate_info(
     client: Client, message: Message, *, note: str | None = None
 ) -> None:
-    if not app_config.payment_enabled:
+    if not payment_service.has_any_donate_channel():
         await message.reply_text("自助赞助渠道暂未开启。")
         return
 
@@ -131,7 +135,10 @@ async def show_donate_info(
     ]
     buttons: list[list[InlineKeyboardButton]] = []
 
-    if app_config.payment_afdian_enabled and app_config.payment_afdian_profile_url.strip():
+    if (
+        payment_service.is_afdian_ready()
+        and app_config.payment_afdian_profile_url.strip()
+    ):
         afdian_url = app_config.payment_afdian_profile_url.strip()
         if note and message.from_user:
             donor_name = message.from_user.full_name or message.from_user.username
@@ -152,7 +159,7 @@ async def show_donate_info(
             )
         buttons.append([InlineKeyboardButton("⚡ 前往爱发电赞助", url=afdian_url)])
 
-    if app_config.payment_crypto_enabled:
+    if payment_service.is_crypto_ready():
         trc20 = app_config.payment_trc20_address.strip()
         evm = app_config.payment_evm_address.strip()
         evm_chains = payment_chains.enabled_evm_chains()
@@ -231,7 +238,7 @@ async def donate_command(client: Client, message: Message) -> None:
 async def claim_command(client: Client, message: Message) -> None:
     if not message.from_user:
         return
-    if not app_config.payment_enabled:
+    if not payment_service.is_afdian_ready():
         await message.reply_text("额度自助认领暂未开启。")
         return
     args = (message.text or "").split()[1:]
@@ -249,10 +256,11 @@ async def claim_command(client: Client, message: Message) -> None:
     target_id = message.from_user.id
     if len(args) >= 2:
         raw_target = args[1].strip()
-        if not raw_target.lstrip("-").isdigit() or int(raw_target) >= 0:
+        parsed_tid = _parse_negative_int(raw_target)
+        if parsed_tid is None:
             await message.reply_text("第二个参数必须是有效的群聊 ID（负数，例如 -100...）。")
             return
-        target_id = int(raw_target)
+        target_id = parsed_tid
         db_chat = await database.get_chat_by_id(target_id)
         if db_chat is None:
             await message.reply_text("未找到该群聊记录，请确认 Bot 在该群内且群 ID 正确。")
@@ -269,14 +277,29 @@ async def claim_command(client: Client, message: Message) -> None:
         await message.reply_text(res.message)
 
 
+async def _validate_buy_callback(
+    cq: CallbackQuery, scope: str, target_id: int
+) -> bool:
+    if not _has_any_payment_channel():
+        await cq.answer("额度自助购买暂未开启。", show_alert=True)
+        return False
+    if scope == database.SCOPE_USER and target_id != cq.from_user.id:
+        await cq.answer("只能操作自己的充值菜单。", show_alert=True)
+        return False
+    if scope == database.SCOPE_CHAT:
+        if target_id >= 0 or await database.get_chat_by_id(target_id) is None:
+            await cq.answer("未找到目标群聊记录，请从目标群内重新点击充值按钮。", show_alert=True)
+            return False
+    return True
+
+
 @Client.on_callback_query(filters.regex(r"^pay_menu:(user|chat):(-?\d+)$"))
 async def cb_pay_menu(client: Client, cq: CallbackQuery) -> None:
     if not cq.from_user or not cq.message or not cq.data:
         return
     _, scope, raw_tid = cq.data.split(":")
     target_id = int(raw_tid)
-    if scope == database.SCOPE_USER and target_id != cq.from_user.id:
-        await cq.answer("只能操作自己的充值菜单。", show_alert=True)
+    if not await _validate_buy_callback(cq, scope, target_id):
         return
     text, markup = await render_buy_menu(
         payer_user_id=cq.from_user.id, target_scope=scope, target_id=target_id
@@ -291,8 +314,7 @@ async def cb_pay_plan(client: Client, cq: CallbackQuery) -> None:
         return
     _, scope, raw_tid, plan_id = cq.data.split(":")
     target_id = int(raw_tid)
-    if scope == database.SCOPE_USER and target_id != cq.from_user.id:
-        await cq.answer("只能操作自己的充值菜单。", show_alert=True)
+    if not await _validate_buy_callback(cq, scope, target_id):
         return
     plan = payment_service.get_credit_plan(plan_id)
     if plan is None:
@@ -301,7 +323,7 @@ async def cb_pay_plan(client: Client, cq: CallbackQuery) -> None:
 
     target_desc = await _target_label(scope, target_id)
     rows: list[list[InlineKeyboardButton]] = []
-    if app_config.payment_afdian_enabled:
+    if payment_service.is_plan_afdian_ready(plan):
         rows.append(
             [
                 InlineKeyboardButton(
@@ -310,7 +332,7 @@ async def cb_pay_plan(client: Client, cq: CallbackQuery) -> None:
                 )
             ]
         )
-    if app_config.payment_crypto_enabled:
+    if payment_service.is_plan_crypto_ready(plan):
         if app_config.payment_trc20_address.strip():
             rows.append(
                 [
@@ -335,6 +357,10 @@ async def cb_pay_plan(client: Client, cq: CallbackQuery) -> None:
                     row = []
             if row:
                 rows.append(row)
+
+    if not rows:
+        await cq.answer("该档位暂无可用支付方式。", show_alert=True)
+        return
 
     rows.append(
         [
@@ -366,8 +392,7 @@ async def cb_pay_go(client: Client, cq: CallbackQuery) -> None:
         return
     _, scope, raw_tid, plan_id, provider, chain_arg = cq.data.split(":")
     target_id = int(raw_tid)
-    if scope == database.SCOPE_USER and target_id != cq.from_user.id:
-        await cq.answer("只能操作自己的充值订单。", show_alert=True)
+    if not await _validate_buy_callback(cq, scope, target_id):
         return
     chain = None if chain_arg == "-" else chain_arg
     try:
@@ -473,9 +498,7 @@ async def cb_pay_review(client: Client, cq: CallbackQuery) -> None:
     _, action, raw_id = cq.data.split(":")
     record_id = int(raw_id)
     try:
-        result_msg = await payment_service.owner_resolve_donation_review(
-            record_id, action
-        )
+        result = await payment_service.owner_resolve_donation_review(record_id, action)
     except Exception as e:
         logger.warning(
             f"payments: owner review action {action} on #{record_id} failed: "
@@ -483,8 +506,12 @@ async def cb_pay_review(client: Client, cq: CallbackQuery) -> None:
         )
         await cq.answer(f"处理失败: {e.__class__.__name__}", show_alert=True)
         return
-    await cq.message.edit_text(
-        f"{cq.message.text or ''}\n\n—\n✅ 处理结果：{result_msg}",
-        reply_markup=None,
-    )
-    await cq.answer(result_msg[:180])
+    if result.ok or result.finalized:
+        prefix = "✅" if result.ok else "ℹ️"
+        await cq.message.edit_text(
+            f"{cq.message.text or ''}\n\n—\n{prefix} 处理结果：{result.message}",
+            reply_markup=None,
+        )
+        await cq.answer(result.message[:180])
+    else:
+        await cq.answer(result.message[:180], show_alert=True)

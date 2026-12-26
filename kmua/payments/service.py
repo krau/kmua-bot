@@ -6,12 +6,14 @@ import asyncio
 import html
 import time
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from pyrogram.enums import ParseMode
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from kmua import database
+from kmua.common.memory_store import memttlcache
 from kmua.common.utils import spawn
 from kmua.config import PaymentCreditPlan, app_config
 from kmua.logger import logger
@@ -27,6 +29,11 @@ from .chains import (
 _poll_lock: asyncio.Lock | None = None
 _poll_lock_loop: asyncio.AbstractEventLoop | None = None
 _last_afdian_poll_mono: float = 0.0
+
+_CLAIM_USER_COOLDOWN_SECONDS = 10
+_CLAIM_MISS_CACHE_SECONDS = 60
+_AFDIAN_MAX_POLL_PAGES = 20
+_AFDIAN_UNPAID_HOLD_SECONDS = 7200
 
 
 def _get_poll_lock() -> asyncio.Lock:
@@ -44,6 +51,68 @@ def _get_tg_client():
     return client
 
 
+def _positive_price(raw: str) -> bool:
+    try:
+        dec = Decimal(str(raw).strip())
+        return dec.is_finite() and dec >= Decimal("0.01")
+    except InvalidOperation:
+        return False
+
+
+def is_afdian_ready() -> bool:
+    """True when Afdian payments are enabled AND API credentials are configured."""
+    return bool(
+        app_config.payment_enabled
+        and app_config.payment_afdian_enabled
+        and app_config.payment_afdian_user_id.strip()
+        and app_config.payment_afdian_token.strip()
+    )
+
+
+def is_crypto_ready() -> bool:
+    """True when crypto payments are enabled AND at least one receive address is configured."""
+    return bool(
+        app_config.payment_enabled
+        and app_config.payment_crypto_enabled
+        and (app_config.payment_trc20_address.strip() or enabled_evm_chains())
+    )
+
+
+def is_plan_afdian_ready(plan: PaymentCreditPlan) -> bool:
+    """True when `plan` can be safely purchased & classified via Afdian."""
+    return bool(
+        is_afdian_ready()
+        and (plan.afdian_sku_id.strip() or plan.afdian_plan_id.strip())
+        and (plan.afdian_url.strip() or app_config.payment_afdian_profile_url.strip())
+        and _positive_price(plan.cny_price)
+    )
+
+
+def is_plan_crypto_ready(plan: PaymentCreditPlan) -> bool:
+    """True when `plan` can be safely purchased via crypto (strictly positive USD price)."""
+    return bool(is_crypto_ready() and _positive_price(plan.usd_price))
+
+
+def available_credit_plans() -> list[PaymentCreditPlan]:
+    """Return plans that have at least one ready checkout channel."""
+    return [
+        plan
+        for plan in app_config.payment_credit_plans
+        if is_plan_afdian_ready(plan) or is_plan_crypto_ready(plan)
+    ]
+
+
+def has_any_buy_channel() -> bool:
+    return bool(available_credit_plans())
+
+
+def has_any_donate_channel() -> bool:
+    return bool(
+        (is_afdian_ready() and app_config.payment_afdian_profile_url.strip())
+        or is_crypto_ready()
+    )
+
+
 def get_credit_plan(plan_id: str) -> PaymentCreditPlan | None:
     for plan in app_config.payment_credit_plans:
         if plan.id == plan_id:
@@ -57,6 +126,13 @@ class ClaimResult:
     message: str
     credits_granted: int = 0
     new_balance: int = 0
+
+
+@dataclass(frozen=True)
+class ReviewResult:
+    ok: bool
+    finalized: bool
+    message: str
 
 
 def _format_plan_summary(matched_plans: tuple[tuple[str, int], ...]) -> str:
@@ -79,13 +155,23 @@ async def create_credits_order(
     chain: str | None = None,
 ) -> tuple[database.PaymentOrder, str | None]:
     """Create a pending paid-credits order and return `(order, checkout_url)`."""
+    if not app_config.payment_enabled:
+        raise ValueError("支付功能暂未开启")
     plan = get_credit_plan(plan_id)
     if plan is None:
         raise ValueError(f"Unknown credit plan: {plan_id}")
 
+    if target_scope == database.SCOPE_CHAT:
+        if target_id >= 0 or await database.get_chat_by_id(target_id) is None:
+            raise ValueError("未找到目标群聊记录，无法为该群创建订单")
+    elif target_scope != database.SCOPE_USER:
+        raise ValueError(f"Unsupported target_scope: {target_scope}")
+
     if provider == database.PROVIDER_AFDIAN:
-        if not app_config.payment_afdian_enabled:
-            raise ValueError("爱发电支付未启用")
+        if not is_afdian_ready():
+            raise ValueError("爱发电支付未启用或凭证未配置完整")
+        if not is_plan_afdian_ready(plan):
+            raise ValueError("该档位未配置爱发电商品绑定、价格或支付链接")
         order = await database.create_payment_order(
             purpose=database.PURPOSE_CREDITS,
             provider=database.PROVIDER_AFDIAN,
@@ -96,15 +182,17 @@ async def create_credits_order(
             payer_user_id=payer_user_id,
             currency="CNY",
             expected_amount=plan.cny_price,
-            ttl_minutes=120,
+            ttl_minutes=app_config.payment_order_ttl_minutes,
             allocate_unique_suffix=False,
         )
         return order, afdian.build_afdian_checkout_url(plan, order.order_no)
 
     if provider == database.PROVIDER_TRC20_USDT:
         addr = app_config.payment_trc20_address.strip()
-        if not (app_config.payment_crypto_enabled and addr):
+        if not (is_crypto_ready() and addr):
             raise ValueError("USDT-TRC20 收款未配置")
+        if not is_plan_crypto_ready(plan):
+            raise ValueError("该档位未配置有效的美元价格，不支持加密货币支付")
         order = await database.create_payment_order(
             purpose=database.PURPOSE_CREDITS,
             provider=database.PROVIDER_TRC20_USDT,
@@ -126,8 +214,10 @@ async def create_credits_order(
         addr = app_config.payment_evm_address.strip()
         chain_key = (chain or "").strip().lower()
         enabled_keys = {c.key for c in enabled_evm_chains()}
-        if not (app_config.payment_crypto_enabled and addr and chain_key in enabled_keys):
+        if not (is_crypto_ready() and addr and chain_key in enabled_keys):
             raise ValueError(f"不支持或未启用 USDC-{chain_key or 'EVM'}")
+        if not is_plan_crypto_ready(plan):
+            raise ValueError("该档位未配置有效的美元价格，不支持加密货币支付")
         order = await database.create_payment_order(
             purpose=database.PURPOSE_CREDITS,
             provider=database.PROVIDER_EVM_USDC,
@@ -159,7 +249,11 @@ async def create_donation_order(
     chain: str | None = None,
 ) -> tuple[database.PaymentOrder, str | None]:
     """Optionally pre-register donor name/note for an upcoming uncompensated sponsorship."""
+    if not app_config.payment_enabled:
+        raise ValueError("支付功能暂未开启")
     if provider == database.PROVIDER_AFDIAN:
+        if not is_afdian_ready():
+            raise ValueError("爱发电赞助未启用或凭证未配置完整")
         order = await database.create_payment_order(
             purpose=database.PURPOSE_DONATION,
             provider=database.PROVIDER_AFDIAN,
@@ -171,7 +265,7 @@ async def create_donation_order(
             donor_name=None if anonymous else donor_name,
             donor_note=donor_note,
             anonymous=anonymous,
-            ttl_minutes=120,
+            ttl_minutes=app_config.payment_order_ttl_minutes,
             allocate_unique_suffix=False,
         )
         base_url = app_config.payment_afdian_profile_url.strip()
@@ -182,8 +276,10 @@ async def create_donation_order(
         return order, checkout_url
 
     if provider in (database.PROVIDER_TRC20_USDT, database.PROVIDER_EVM_USDC):
-        if not amount:
-            raise ValueError("登记链上赞助寄语需要指定金额，或直接向公开地址转账")
+        if not is_crypto_ready():
+            raise ValueError("加密货币收款未启用")
+        if not amount or not _positive_price(amount):
+            raise ValueError("登记链上赞助寄语需要指定有效金额（>= 0.01），或直接向公开地址转账")
         if provider == database.PROVIDER_TRC20_USDT:
             addr = app_config.payment_trc20_address.strip()
             chain_key = "tron"
@@ -369,12 +465,22 @@ async def _deliver_purchase_praise(
         else payer_user_id
     )
     try:
-        await client.send_message(dest_chat_id, praise_text)
+        await client.send_message(
+            dest_chat_id,
+            praise_text,
+            parse_mode=ParseMode.DISABLED,
+            disable_web_page_preview=True,
+        )
         await database.mark_payment_record_praise_sent(record_id)
     except Exception as e:
         if dest_chat_id != payer_user_id:
             try:
-                await client.send_message(payer_user_id, praise_text)
+                await client.send_message(
+                    payer_user_id,
+                    praise_text,
+                    parse_mode=ParseMode.DISABLED,
+                    disable_web_page_preview=True,
+                )
                 await database.mark_payment_record_praise_sent(record_id)
                 return
             except Exception:
@@ -394,11 +500,10 @@ async def _post_sponsor_thanks_to_channel(
             f"payments: sponsor_thanks_channel not configured; skipping channel post for record {record.id}"
         )
         return None
-    target: int | str = (
-        int(channel_spec)
-        if channel_spec.lstrip("-").isdigit()
-        else channel_spec
+    is_int_channel = channel_spec.isdigit() or (
+        channel_spec.startswith("-") and channel_spec[1:].isdigit()
     )
+    target: int | str = int(channel_spec) if is_int_channel else channel_spec
     client = _get_tg_client()
     msg = await client.send_message(
         target,
@@ -413,6 +518,41 @@ async def _post_sponsor_thanks_to_channel(
         )
         return msg_id
     return None
+
+
+async def _send_donation_review_notice(
+    record: database.PaymentRecord, *, reason: str
+) -> None:
+    review_text = (
+        f"🛡 <b>无偿赞助待审核（未自动发频道）</b>\n"
+        f"• 记录 ID：<code>#{record.id}</code>\n"
+        f"• 触发原因：{html.escape(reason)}\n"
+        f"• 来源：<code>{html.escape(record.source_id or 'unknown')}</code>\n"
+        f"• 金额：<code>{html.escape(format_amount_display(record.amount))} {html.escape(record.currency)}</code>\n"
+        f"• 署名：{html.escape(record.donor_name or '(无)')}\n"
+        f"• 寄语：{html.escape(record.donor_note or '(无)')}"
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "✅ 放行发频道",
+                    callback_data=f"pay_review:approve:{record.id}",
+                ),
+                InlineKeyboardButton(
+                    "✅ 去寄语发频道",
+                    callback_data=f"pay_review:approve_no_note:{record.id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    "🚫 忽略",
+                    callback_data=f"pay_review:ignore:{record.id}",
+                )
+            ],
+        ]
+    )
+    await _notify_owners(review_text, reply_markup=markup)
 
 
 async def _handle_donation(
@@ -460,7 +600,7 @@ async def _handle_donation(
     initial_status = (
         database.RECORD_STATUS_PENDING_REVIEW
         if needs_review
-        else database.RECORD_STATUS_FULFILLED
+        else database.RECORD_STATUS_PUBLISHING
     )
     record, created = await database.record_donation_payment(
         provider=provider,
@@ -486,77 +626,92 @@ async def _handle_donation(
             if rate_limited
             else (rendered.spam_reason or "疑似包含广告或异常内容")
         )
-        review_text = (
-            f"🛡 <b>无偿赞助待审核（未自动发频道）</b>\n"
-            f"• 记录 ID：<code>#{record.id}</code>\n"
-            f"• 触发原因：{html.escape(reason)}\n"
-            f"• 来源：<code>{html.escape(source_id or 'unknown')}</code>\n"
-            f"• 金额：<code>{html.escape(format_amount_display(amount))} {html.escape(currency)}</code>\n"
-            f"• 署名：{html.escape(donor_name or '(无)')}\n"
-            f"• 寄语：{html.escape(donor_note or '(无)')}"
-        )
-        markup = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        "✅ 放行发频道",
-                        callback_data=f"pay_review:approve:{record.id}",
-                    ),
-                    InlineKeyboardButton(
-                        "✅ 去寄语发频道",
-                        callback_data=f"pay_review:approve_no_note:{record.id}",
-                    ),
-                ],
-                [
-                    InlineKeyboardButton(
-                        "🚫 忽略",
-                        callback_data=f"pay_review:ignore:{record.id}",
-                    )
-                ],
-            ]
-        )
-        await _notify_owners(review_text, reply_markup=markup)
+        await _send_donation_review_notice(record, reason=reason)
         return record
 
     try:
-        await _post_sponsor_thanks_to_channel(record, rendered.html_text)
+        msg_id = await _post_sponsor_thanks_to_channel(record, rendered.html_text)
     except Exception as e:
         logger.warning(
             f"payments: failed to post sponsor thanks for record {record.id}: "
             f"{e.__class__.__name__}: {e}"
         )
+        await database.revert_donation_publish_to_review(record.id)
+        await _send_donation_review_notice(
+            record, reason=f"频道自动发送失败（{e.__class__.__name__}），可手动重试"
+        )
+        return record
+
+    if msg_id is None:
+        await database.revert_donation_publish_to_review(record.id)
+        await _send_donation_review_notice(
+            record, reason="未配置 sponsor_thanks_channel 或发送未返回消息 ID，可配置后手动重试"
+        )
     return record
 
 
-async def owner_resolve_donation_review(record_id: int, action: str) -> str:
+async def owner_resolve_donation_review(record_id: int, action: str) -> ReviewResult:
     """Handle Owner review callback (`approve` | `approve_no_note` | `ignore`)."""
-    record = await database.get_payment_record_by_id(record_id)
-    if record is None:
-        return "未找到该赞助记录。"
-    if record.thanks_message_id is not None:
-        return "该赞助已发过频道鸣谢。"
     if action == "ignore":
-        await database.update_payment_record_status(
-            record.id, database.RECORD_STATUS_IGNORED
-        )
-        return f"已忽略赞助记录 #{record.id}。"
+        record, ignored = await database.ignore_donation_review(record_id)
+        if record is None:
+            return ReviewResult(False, True, "未找到该赞助记录。")
+        if ignored:
+            return ReviewResult(True, True, f"已忽略赞助记录 #{record.id}。")
+        if record.thanks_message_id is not None or (
+            record.status == database.RECORD_STATUS_FULFILLED
+        ):
+            return ReviewResult(False, True, "该赞助已发过频道鸣谢。")
+        if record.status == database.RECORD_STATUS_IGNORED:
+            return ReviewResult(False, True, "该赞助记录已被忽略。")
+        if record.status == database.RECORD_STATUS_PUBLISHING:
+            return ReviewResult(False, False, "该赞助正在发布处理中，请稍候。")
+        return ReviewResult(False, True, f"当前状态（{record.status}）不可忽略。")
+
+    record, claimed = await database.claim_donation_for_publish(record_id)
+    if record is None:
+        return ReviewResult(False, True, "未找到该赞助记录。")
+    if not claimed:
+        if record.thanks_message_id is not None or (
+            record.status == database.RECORD_STATUS_FULFILLED
+        ):
+            return ReviewResult(False, True, "该赞助已发过频道鸣谢。")
+        if record.status == database.RECORD_STATUS_IGNORED:
+            return ReviewResult(False, True, "该赞助记录已被忽略，无法再发布。")
+        if record.status == database.RECORD_STATUS_PUBLISHING:
+            return ReviewResult(False, False, "该赞助正在发布处理中，请稍候。")
+        return ReviewResult(False, True, f"当前状态（{record.status}）不可发布。")
 
     force_include_note = action == "approve"
-    rendered = await agent_hooks.generate_sponsor_thanks(
-        provider=record.provider,
-        chain=record.chain,
-        currency=record.currency,
-        amount=record.amount,
-        donor_name=record.donor_name,
-        donor_note=record.donor_note,
-        source_id=record.source_id,
-        tx_url=record.tx_url,
-        force_include_note=force_include_note,
-    )
-    msg_id = await _post_sponsor_thanks_to_channel(record, rendered.html_text)
+    try:
+        rendered = await agent_hooks.generate_sponsor_thanks(
+            provider=record.provider,
+            chain=record.chain,
+            currency=record.currency,
+            amount=record.amount,
+            donor_name=record.donor_name,
+            donor_note=record.donor_note,
+            source_id=record.source_id,
+            tx_url=record.tx_url,
+            force_include_note=force_include_note,
+        )
+        msg_id = await _post_sponsor_thanks_to_channel(record, rendered.html_text)
+    except Exception as e:
+        logger.warning(
+            f"payments: owner review publish failed for record {record.id}: "
+            f"{e.__class__.__name__}: {e}"
+        )
+        await database.revert_donation_publish_to_review(record.id)
+        return ReviewResult(
+            False, False, f"频道发送失败（{e.__class__.__name__}），请稍后重试。"
+        )
+
     if msg_id is None:
-        return "频道未配置或发送失败，请检查 sponsor_thanks_channel。"
-    return f"已发布频道鸣谢（message_id={msg_id}）。"
+        await database.revert_donation_publish_to_review(record.id)
+        return ReviewResult(
+            False, False, "频道未配置或发送失败，请检查 sponsor_thanks_channel 后重试。"
+        )
+    return ReviewResult(True, True, f"已发布频道鸣谢（message_id={msg_id}）。")
 
 
 async def process_afdian_order(order: dict[str, Any]) -> str:
@@ -748,9 +903,17 @@ async def claim_afdian_order_by_user(
                 )
             return ClaimResult(False, "订单已被领取或状态已变更。")
 
-    if not app_config.payment_afdian_enabled:
+    if not is_afdian_ready():
         return ClaimResult(False, "爱发电自动核销暂未开启。")
 
+    cd_key = f"payment:claim_cd:{payer_user_id}"
+    if await memttlcache.get(cd_key):
+        return ClaimResult(False, "查询太频繁啦，请稍等几秒后再试。")
+    miss_key = f"payment:claim_miss:{trade_no}"
+    if await memttlcache.get(miss_key):
+        return ClaimResult(False, "未在爱发电查到这笔订单，请稍后再试或核对订单号。")
+
+    await memttlcache.set(cd_key, True, ttl=_CLAIM_USER_COOLDOWN_SECONDS)
     try:
         orders = await afdian.query_orders(out_trade_no=trade_no)
     except Exception as e:
@@ -769,13 +932,57 @@ async def claim_afdian_order_by_user(
         None,
     )
     if matched_order is None:
+        await memttlcache.set(miss_key, True, ttl=_CLAIM_MISS_CACHE_SECONDS)
         return ClaimResult(False, "未在爱发电查到这笔订单，请核对订单号是否正确。")
-    if int(matched_order.get("status") or 0) != afdian.AFDIAN_ORDER_STATUS_PAID:
+    try:
+        status_val = int(matched_order.get("status") or 0)
+    except (TypeError, ValueError):
+        status_val = 0
+    if status_val != afdian.AFDIAN_ORDER_STATUS_PAID:
         return ClaimResult(False, "该订单尚未完成支付。")
 
     classification = afdian.classify_afdian_order(matched_order)
     if not classification.is_credits_purchase:
         return ClaimResult(False, "这笔订单不是额度商品（无偿赞助会自动发频道鸣谢，无需认领）。")
+
+    # Respect any existing local order or remark binding so /claim cannot hijack
+    # another user's or group's pre-bound purchase before the webhook arrives.
+    order_no, remark_uid, remark_chat_id = afdian.extract_order_binding(matched_order)
+    local_order = (
+        await database.get_payment_order_by_no(order_no) if order_no else None
+    )
+    is_owner = payer_user_id in app_config.owners
+    eff_scope = target_scope
+    eff_target_id = target_id
+    eff_payer_id = payer_user_id
+    eff_order_no: str | None = None
+
+    if local_order is not None:
+        if local_order.payer_user_id != payer_user_id and not is_owner:
+            return ClaimResult(
+                False, "这笔订单已绑定其他账号的下单记录，不能由当前账号认领。"
+            )
+        eff_scope = local_order.target_scope
+        eff_target_id = local_order.target_id
+        eff_payer_id = local_order.payer_user_id
+        eff_order_no = local_order.order_no
+    elif remark_chat_id is not None or remark_uid is not None:
+        if remark_uid is not None and remark_uid != payer_user_id and not is_owner:
+            return ClaimResult(
+                False, "这笔订单备注已绑定其他用户，不能由当前账号认领。"
+            )
+        if remark_chat_id is not None:
+            if await database.get_chat_by_id(remark_chat_id) is None:
+                return ClaimResult(
+                    False, "该订单备注绑定的群聊不存在或 Bot 不在群内，请联系管理员。"
+                )
+            eff_scope = database.SCOPE_CHAT
+            eff_target_id = remark_chat_id
+            eff_payer_id = remark_uid or payer_user_id
+        elif remark_uid is not None:
+            eff_scope = database.SCOPE_USER
+            eff_target_id = remark_uid
+            eff_payer_id = remark_uid
 
     amount = str(
         matched_order.get("total_amount") or matched_order.get("show_amount") or "0.00"
@@ -789,10 +996,11 @@ async def claim_afdian_order_by_user(
         currency="CNY",
         amount=amount,
         credits=classification.total_credits,
-        target_scope=target_scope,
-        target_id=target_id,
-        payer_user_id=payer_user_id,
+        target_scope=eff_scope,
+        target_id=eff_target_id,
+        payer_user_id=eff_payer_id,
         source_id=afdian_uid,
+        order_no=eff_order_no,
         raw_meta={
             "plans": [
                 {"name": name, "count": cnt}
@@ -897,13 +1105,8 @@ async def process_crypto_transfer(transfer: crypto.CryptoTransfer) -> str:
 
 
 async def poll_afdian_orders() -> int:
-    """Periodic fallback poller for Afdian orders (only processes orders newer than cursor)."""
-    if not app_config.payment_afdian_enabled:
-        return 0
-    if not (
-        app_config.payment_afdian_user_id.strip()
-        and app_config.payment_afdian_token.strip()
-    ):
+    """Periodic fallback poller for Afdian orders with pagination & per-order isolation."""
+    if not is_afdian_ready():
         return 0
 
     cursor_key = "afdian:poll_since"
@@ -916,24 +1119,68 @@ async def poll_afdian_orders() -> int:
         return 0
 
     poll_since = int(raw_cursor)
-    orders = await afdian.query_orders(page=1)
+    window_floor = max(0, poll_since - 300)
+    collected: list[dict[str, Any]] = []
+    page = 1
+    while page <= _AFDIAN_MAX_POLL_PAGES:
+        orders, total_page = await afdian.query_orders_page(page=page)
+        if not orders:
+            break
+        reached_older = False
+        for item in orders:
+            try:
+                create_ts = int(item.get("create_time") or 0)
+            except (TypeError, ValueError):
+                create_ts = 0
+            if create_ts and create_ts < window_floor:
+                reached_older = True
+                continue
+            collected.append(item)
+        if reached_older or page >= total_page:
+            break
+        page += 1
+
     processed = 0
-    newest_ts = poll_since
-    for item in reversed(orders):
+    newest_ok_ts = poll_since
+    hold_back_ts: int | None = None
+
+    for item in reversed(collected):
         try:
             create_ts = int(item.get("create_time") or 0)
         except (TypeError, ValueError):
             create_ts = 0
-        if create_ts and create_ts < poll_since - 300:
+        try:
+            outcome = await process_afdian_order(item)
+        except Exception as e:
+            trade_no = str(item.get("out_trade_no") or "?")
+            logger.warning(
+                f"payments: Afdian order {trade_no} processing failed (continuing): "
+                f"{e.__class__.__name__}: {e}"
+            )
+            if create_ts and (hold_back_ts is None or create_ts < hold_back_ts):
+                hold_back_ts = create_ts
             continue
-        outcome = await process_afdian_order(item)
-        if outcome not in ("duplicate", "not_paid", "missing_out_trade_no"):
-            processed += 1
-        if create_ts > newest_ts:
-            newest_ts = create_ts
 
-    if newest_ts > poll_since:
-        await database.set_payment_cursor(cursor_key, str(newest_ts))
+        if outcome == "not_paid":
+            # Hold cursor back for recent pending orders so they are not skipped once paid.
+            if (
+                create_ts
+                and (now_sec - create_ts) <= _AFDIAN_UNPAID_HOLD_SECONDS
+                and (hold_back_ts is None or create_ts < hold_back_ts)
+            ):
+                hold_back_ts = create_ts
+            continue
+
+        if outcome not in ("duplicate", "missing_out_trade_no"):
+            processed += 1
+        if create_ts > newest_ok_ts:
+            newest_ok_ts = create_ts
+
+    next_cursor = newest_ok_ts
+    if hold_back_ts is not None:
+        next_cursor = min(next_cursor, max(poll_since, hold_back_ts - 1))
+    if next_cursor > poll_since:
+        await database.set_payment_cursor(cursor_key, str(next_cursor))
     return processed
 
 
@@ -956,7 +1203,7 @@ async def poll_payments_tick() -> None:
 
         now_mono = time.monotonic()
         if (
-            app_config.payment_afdian_enabled
+            is_afdian_ready()
             and (now_mono - _last_afdian_poll_mono)
             >= app_config.payment_afdian_poll_interval_seconds
         ):
@@ -968,16 +1215,28 @@ async def poll_payments_tick() -> None:
                     f"payments: Afdian poll failed: {e.__class__.__name__}: {e}"
                 )
 
-        if app_config.payment_crypto_enabled:
-            transfers = await crypto.poll_all_crypto_transfers()
-            for tx in transfers:
-                try:
-                    await process_crypto_transfer(tx)
-                except Exception as e:
-                    logger.warning(
-                        f"payments: failed to process crypto tx {tx.external_tx_id}: "
-                        f"{e.__class__.__name__}: {e}"
-                    )
+        if is_crypto_ready():
+            chain_batches_list = await crypto.fetch_all_crypto_batches()
+            for chain_batches in chain_batches_list:
+                for batch in chain_batches:
+                    batch_ok = True
+                    for tx in batch.transfers:
+                        try:
+                            await process_crypto_transfer(tx)
+                        except Exception as e:
+                            batch_ok = False
+                            logger.warning(
+                                f"payments: failed to process crypto tx {tx.external_tx_id} "
+                                f"(cursor {batch.cursor_key} NOT advanced): "
+                                f"{e.__class__.__name__}: {e}"
+                            )
+                            break
+                    if not batch_ok:
+                        break
+                    if batch.next_cursor is not None:
+                        await database.set_payment_cursor(
+                            batch.cursor_key, batch.next_cursor
+                        )
 
 
 def format_evm_chain_label(chain_key: str) -> str:
@@ -987,12 +1246,20 @@ def format_evm_chain_label(chain_key: str) -> str:
 
 __all__ = [
     "ClaimResult",
+    "ReviewResult",
+    "available_credit_plans",
     "claim_afdian_order_by_user",
     "create_credits_order",
     "create_donation_order",
     "format_evm_chain_label",
     "get_credit_plan",
     "handle_afdian_webhook",
+    "has_any_buy_channel",
+    "has_any_donate_channel",
+    "is_afdian_ready",
+    "is_crypto_ready",
+    "is_plan_afdian_ready",
+    "is_plan_crypto_ready",
     "owner_resolve_donation_review",
     "poll_afdian_orders",
     "poll_payments_tick",

@@ -196,13 +196,17 @@ async def init_bot(client: Client = client):
         BotCommand("buygift", i18n.t("bot.cmd.buygift", locale=app_config.lang)),
         BotCommand("gift", i18n.t("bot.cmd.gift", locale=app_config.lang)),
     ]
-    if app_config.payment_enabled:
+    from kmua.payments import service as payment_service
+
+    if payment_service.has_any_buy_channel():
         common_commands.append(
             BotCommand("buy", i18n.t("bot.cmd.buy", locale=app_config.lang))
         )
+    if payment_service.has_any_donate_channel():
         common_commands.append(
             BotCommand("donate", i18n.t("bot.cmd.donate", locale=app_config.lang))
         )
+    if payment_service.is_afdian_ready():
         private_commands.append(
             BotCommand("claim", i18n.t("bot.cmd.claim", locale=app_config.lang))
         )
