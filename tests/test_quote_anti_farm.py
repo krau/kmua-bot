@@ -335,3 +335,43 @@ async def test_concurrent_quote_coin_rolls_only_reward_once(quote_env) -> None:
     results = await asyncio.gather(roll(), roll(), roll())
     assert results.count((True, True)) == 1
     assert quote_env.await_count == 2
+
+
+async def test_forwarded_quote_skips_coins(quote_env) -> None:
+    alice = _make_db_user(1001)
+    bob = _make_db_user(2002)
+    msg = _make_quote_message(1501, text="这是一条被转发进私群的他人语录")
+    msg.forward_origin = SimpleNamespace(type="user", sender_user=bob)
+
+    result = await quote_mod._maybe_reward_quote_coins(
+        alice, bob, msg, "https://t.me/privategroup/1501"
+    )
+    assert result == (False, False)
+    quote_env.assert_not_awaited()
+
+
+async def test_small_private_group_skips_quote_and_random_quote_coins(
+    quote_env, monkeypatch
+) -> None:
+    from kmua.common import coin_guard
+
+    coin_guard.clear_group_member_cache()
+    monkeypatch.setattr(app_config, "coin_group_min_members", 5)
+    monkeypatch.setattr(
+        coin_guard.database, "count_chat_human_members", AsyncMock(return_value=2)
+    )
+
+    alice = _make_db_user(1001)
+    bob = _make_db_user(2002)
+    msg = _make_quote_message(1601, text="二人私群里的正常长度语录")
+    assert await quote_mod._maybe_reward_quote_coins(
+        alice, bob, msg, "https://t.me/smallgrp/1601", chat_id=-100777
+    ) == (False, False)
+
+    quote = _make_quote_record(bob, "https://t.me/smallgrp/1602")
+    assert (
+        await quote_mod._maybe_reward_random_quote_coins(quote, chat_id=-100777)
+        is False
+    )
+    quote_env.assert_not_awaited()
+    coin_guard.clear_group_member_cache()
