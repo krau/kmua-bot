@@ -1,10 +1,10 @@
-from datetime import UTC, datetime
 from typing import Any
 
 from pyrogram import enums, errors, filters, types
 from pyrogram.client import Client
 
 from kmua import common, database, i18n
+from kmua.common import coin_guard
 from kmua.common.memory_store import memttlcache
 from kmua.common.utils import is_explicit_reply
 from kmua.config import app_config
@@ -822,16 +822,25 @@ async def handle_bottle_reply_message(client: Client, message: types.Message):
             and user_id > 0
             and app_config.coin_add_on_bottle_reply > 0
             and app_config.coin_bottle_reply_daily_limit > 0
+            and (
+                file_id is not None
+                or coin_guard.has_eligible_coin_text(
+                    text, app_config.coin_bottle_reply_min_text_length
+                )
+            )
         ):
             try:
-                day = datetime.now(UTC).strftime("%Y-%m-%d")
+                day = coin_guard.utc_day_str()
                 reply_coin_key = f"user:{user_id}:bottle_reply_coins:{day}"
-                rewarded = await memttlcache.get(reply_coin_key) or 0
-                if rewarded < app_config.coin_bottle_reply_daily_limit:
-                    await database.add_user_coins(
+                per_bottle_key = f"user:{user_id}:bottle_reply_rewarded:{bottle_id}"
+                if await coin_guard.reserve_daily_quota(
+                    daily_key=reply_coin_key,
+                    daily_limit=app_config.coin_bottle_reply_daily_limit,
+                    extra_once_keys=((per_bottle_key, 86400),),
+                ):
+                    await coin_guard.grant_activity_coins(
                         user_id, app_config.coin_add_on_bottle_reply
                     )
-                    await memttlcache.set(reply_coin_key, rewarded + 1, ttl=86400)
             except Exception as e:
                 logger.debug(f"bottle reply coin reward skipped: {e}")
         await message.reply_text(i18n.t("bot.msg.bottle.reply_sent", locale=lang))

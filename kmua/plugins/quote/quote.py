@@ -10,6 +10,7 @@ import pyrogram
 from pyrogram.client import Client as PyrogramClient
 
 from kmua import common, database, i18n
+from kmua.common import coin_guard
 from kmua.common.utils import is_explicit_reply
 from kmua.config import app_config
 
@@ -165,6 +166,8 @@ async def _maybe_reward_quote_coins(
     db_quote_user,
     quote_message: pyrogram.types.Message,
     quote_msg_link: str,
+    *,
+    chat_id: int | None = None,
 ) -> tuple[bool, bool]:
     """Grant /q coin rewards subject to anti-farming guards.
 
@@ -174,7 +177,14 @@ async def _maybe_reward_quote_coins(
         return False, False
     if db_user.id == db_quote_user.id:
         return False, False
+    # Forwarded messages carry the original sender as quote_user while creating
+    # a brand-new message_id/link, which would let a solo user bypass both the
+    # self-quote ban and message-link deduplication.
+    if getattr(quote_message, "forward_origin", None) is not None:
+        return False, False
     if not _is_quote_content_eligible_for_coins(quote_message):
+        return False, False
+    if not await coin_guard.is_group_eligible_for_coins(chat_id):
         return False, False
 
     quoter_eligible, author_eligible = await _reserve_quote_coin_roll(
@@ -187,15 +197,19 @@ async def _maybe_reward_quote_coins(
     if quoter_eligible and common.random_chance(
         app_config.coin_add_chance_for_user_make_quote
     ):
-        await database.add_user_coins(db_user.id, 16 * random.randint(1, 9))
-        rewarded_quoter = True
+        granted = await coin_guard.grant_activity_coins(
+            db_user.id, 16 * random.randint(1, 9)
+        )
+        rewarded_quoter = granted > 0
 
     rewarded_author = False
     if author_eligible and common.random_chance(
         app_config.coin_add_chance_for_quote_user
     ):
-        await database.add_user_coins(db_quote_user.id, 16 * random.randint(1, 9))
-        rewarded_author = True
+        granted = await coin_guard.grant_activity_coins(
+            db_quote_user.id, 16 * random.randint(1, 9)
+        )
+        rewarded_author = granted > 0
 
     return rewarded_quoter, rewarded_author
 
@@ -239,7 +253,9 @@ async def _reserve_random_quote_coin_roll(
         return True
 
 
-async def _maybe_reward_random_quote_coins(quote) -> bool:
+async def _maybe_reward_random_quote_coins(
+    quote, *, chat_id: int | None = None
+) -> bool:
     """Grant a random-quote coin reward under the same author guards as /q."""
     db_quote_user = getattr(quote, "user", None)
     if not _is_eligible_quote_coin_user(db_quote_user):
@@ -247,12 +263,16 @@ async def _maybe_reward_random_quote_coins(quote) -> bool:
     text = getattr(quote, "text", None)
     if text is not None and not _is_quote_text_eligible_for_coins(text):
         return False
+    if not await coin_guard.is_group_eligible_for_coins(chat_id):
+        return False
     quote_msg_link = getattr(quote, "link", "") or ""
     if not await _reserve_random_quote_coin_roll(db_quote_user, quote_msg_link):
         return False
     if common.random_chance(app_config.coin_add_chance_on_randquote):
-        await database.add_user_coins(db_quote_user.id, 16 * random.randint(1, 9))
-        return True
+        granted = await coin_guard.grant_activity_coins(
+            db_quote_user.id, 16 * random.randint(1, 9)
+        )
+        return granted > 0
     return False
 
 
@@ -317,6 +337,7 @@ async def make_quote(client: PyrogramClient, message: pyrogram.types.Message):
         db_quote_user=db_quote_user,
         quote_message=quote_message,
         quote_msg_link=quote_msg_link,
+        chat_id=chat.id,
     )
 
 
@@ -550,7 +571,7 @@ async def random_quote(client: PyrogramClient, message: pyrogram.types.Message):
         reply_markup=utils.build_quote_reply_markup(quote),
     )
     if quote.user_id > 0 and pb <= app_config.coin_add_on_randquote_max_pb:
-        await _maybe_reward_random_quote_coins(quote)
+        await _maybe_reward_random_quote_coins(quote, chat_id=chat.id)
 
 
 @PyrogramClient.on_callback_query(pyrogram.filters.regex(r"^user_quote_manage"))

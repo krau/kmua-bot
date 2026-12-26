@@ -7,7 +7,7 @@ import pyrogram.errors
 from pyrogram.client import Client as PyrogramClient
 
 from kmua import common, database, enums, i18n
-from kmua.common import ops
+from kmua.common import coin_guard, ops
 from kmua.config import app_config
 from kmua.database.models import ChatData, UserData
 from kmua.logger import logger
@@ -73,17 +73,16 @@ async def today_waifu(client: PyrogramClient, message: pyrogram.types.Message):
         if not is_got:
             if (
                 app_config.coin_add_on_daily_waifu > 0
-                and isinstance(user, pyrogram.types.User)
+                and user.is_real_user
                 and not user.is_bot
                 and user.id > 0
             ):
                 try:
                     waifu_coin_key = f"user:{user.id}:daily_waifu_coins"
-                    if not await common.memttlcache.get(waifu_coin_key):
-                        await database.add_user_coins(
+                    if await coin_guard.reserve_once_key(waifu_coin_key, ttl=86400):
+                        await coin_guard.grant_activity_coins(
                             user.id, app_config.coin_add_on_daily_waifu
                         )
-                        await common.memttlcache.set(waifu_coin_key, True, ttl=86400)
                 except Exception as e:
                     logger.debug(f"waifu daily coin bonus skipped: {e}")
             try:
