@@ -5,6 +5,7 @@ fallback ``message``. The frontend renders the user-facing text from the code, s
 adding a language never requires a backend change.
 """
 
+import re
 from typing import Any
 
 from fastapi import FastAPI, Request, status
@@ -103,6 +104,13 @@ _STATUS_TO_CODE = {
 }
 
 
+_WEBHOOK_SECRET_PATH_RE = re.compile(r"^(/api/webhooks/[^/]+/).+$")
+
+
+def _safe_log_path(path: str) -> str:
+    return _WEBHOOK_SECRET_PATH_RE.sub(r"\1***", path)
+
+
 def install_error_handlers(app: FastAPI) -> None:
     """Register handlers so every failure shares one response shape."""
 
@@ -147,7 +155,7 @@ def install_error_handlers(app: FastAPI) -> None:
     async def _handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
         # Log the traceback, return only the code: internals stay server-side.
         logger.opt(exception=exc).error(
-            f"webapp: unhandled error on {request.method} {request.url.path}"
+            f"webapp: unhandled error on {request.method} {_safe_log_path(request.url.path)}"
         )
         return JSONResponse(
             {"code": ErrorCode.INTERNAL_ERROR, "message": "Internal server error"},

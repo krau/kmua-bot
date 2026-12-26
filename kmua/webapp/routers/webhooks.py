@@ -28,7 +28,7 @@ async def afdian_webhook(secret: str, request: Request) -> dict[str, Any]:
         app_config.payment_enabled
         and app_config.payment_afdian_enabled
         and expected
-        and hmac.compare_digest(secret, expected)
+        and hmac.compare_digest(secret.encode("utf-8"), expected.encode("utf-8"))
     ):
         raise HTTPException(status_code=404, detail="Not found")
 
@@ -37,11 +37,8 @@ async def afdian_webhook(secret: str, request: Request) -> dict[str, Any]:
     except Exception:
         return {"ec": 200, "em": ""}
 
-    order = (
-        (payload.get("data") or {}).get("order")
-        if isinstance(payload, dict)
-        else None
-    )
+    data_obj = payload.get("data") if isinstance(payload, dict) else None
+    order = data_obj.get("order") if isinstance(data_obj, dict) else None
     out_trade_no = (
         str(order.get("out_trade_no") or "").strip()
         if isinstance(order, dict)
