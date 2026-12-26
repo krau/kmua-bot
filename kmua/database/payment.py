@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import sqlalchemy
@@ -32,7 +33,28 @@ ORDER_STATUS_CANCELLED = "cancelled"
 RECORD_STATUS_FULFILLED = "fulfilled"
 RECORD_STATUS_UNCLAIMED = "unclaimed"
 RECORD_STATUS_PENDING_REVIEW = "pending_review"
+RECORD_STATUS_PUBLISHING = "publishing"
 RECORD_STATUS_IGNORED = "ignored"
+
+CRYPTO_MATCH_GRACE_MINUTES = 15
+
+_alloc_lock: asyncio.Lock | None = None
+_alloc_lock_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_order_alloc_lock() -> asyncio.Lock:
+    global _alloc_lock, _alloc_lock_loop
+    loop = asyncio.get_running_loop()
+    if _alloc_lock is None or _alloc_lock_loop is not loop:
+        _alloc_lock = asyncio.Lock()
+        _alloc_lock_loop = loop
+    return _alloc_lock
+
+
+def _clip(value: str | None, max_len: int) -> str | None:
+    if value is None:
+        return None
+    return value[:max_len] if len(value) > max_len else value
 
 
 def _utc_now() -> datetime:
@@ -44,9 +66,29 @@ def _new_order_no() -> str:
 
 
 def normalize_decimal_str(value: str | Decimal, places: int = 4) -> str:
-    """Format a decimal value with fixed fractional precision for exact matching."""
+    """Format a decimal value with fixed fractional precision."""
     quant = Decimal(10) ** (-places)
     return str(Decimal(str(value)).quantize(quant))
+
+
+def exact_decimal_str(value: str | Decimal, places: int = 4) -> str | None:
+    """Return fixed-precision string ONLY if `value` has no sub-precision remainder.
+
+    Unlike `normalize_decimal_str`, this never rounds (e.g. `1.99015` returns
+    `None` at `places=4` instead of rounding to `1.9902`).
+    """
+    try:
+        dec = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    if not dec.is_finite():
+        return None
+    factor = Decimal(10) ** places
+    scaled = dec * factor
+    if scaled != scaled.to_integral_value():
+        return None
+    quant = Decimal(10) ** (-places)
+    return str(dec.quantize(quant))
 
 
 @with_session
@@ -123,6 +165,114 @@ async def expire_stale_payment_orders(
 
 
 @with_tx
+async def _create_payment_order_tx(
+    *,
+    purpose: str,
+    provider: str,
+    target_scope: str,
+    target_id: int,
+    payer_user_id: int,
+    currency: str,
+    expected_amount: str,
+    chain: str | None = None,
+    plan_id: str | None = None,
+    credits: int = 0,
+    pay_address: str | None = None,
+    donor_name: str | None = None,
+    donor_note: str | None = None,
+    anonymous: bool = False,
+    ttl_minutes: int = 30,
+    allocate_unique_suffix: bool = False,
+    session: AsyncSession | None = None,
+) -> PaymentOrder:
+    assert session is not None
+    now = _utc_now()
+    expires_at = now + timedelta(minutes=ttl_minutes) if ttl_minutes > 0 else None
+
+    amount_str = expected_amount
+    if allocate_unique_suffix:
+        try:
+            raw_dec = Decimal(str(expected_amount))
+        except InvalidOperation as e:
+            raise ValueError(f"Invalid expected_amount: {expected_amount!r}") from e
+        if not raw_dec.is_finite() or raw_dec < Decimal("0.01"):
+            raise ValueError(f"expected_amount must be >= 0.01: {expected_amount!r}")
+        base = raw_dec.quantize(Decimal("0.01"))
+        if session.bind is not None and session.bind.dialect.name == "postgresql":
+            lock_key = f"payment_order_alloc:{provider}:{chain or ''}"
+            await session.execute(
+                sqlalchemy.text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": lock_key},
+            )
+        # Reserve every amount that could still match in find_matching_pending_crypto_order
+        # (both active PENDING orders and recently EXPIRED orders within the grace window).
+        grace_cutoff = now - timedelta(minutes=CRYPTO_MATCH_GRACE_MINUTES)
+        active_amounts = set(
+            (
+                await session.scalars(
+                    sqlalchemy.select(PaymentOrder.expected_amount).where(
+                        PaymentOrder.status.in_(
+                            (ORDER_STATUS_PENDING, ORDER_STATUS_EXPIRED)
+                        ),
+                        PaymentOrder.provider == provider,
+                        PaymentOrder.chain == chain,
+                        sqlalchemy.or_(
+                            PaymentOrder.expires_at.is_(None),
+                            PaymentOrder.expires_at >= grace_cutoff,
+                        ),
+                    )
+                )
+            ).all()
+        )
+        chosen: str | None = None
+        for _ in range(64):
+            suffix = secrets.randbelow(999) + 1  # 0.0001 .. 0.0999
+            candidate = str(
+                (base + Decimal(suffix) / Decimal(10_000)).quantize(Decimal("0.0001"))
+            )
+            if candidate not in active_amounts:
+                chosen = candidate
+                break
+        if chosen is None:
+            for suffix in range(1, 1000):
+                candidate = str(
+                    (base + Decimal(suffix) / Decimal(10_000)).quantize(
+                        Decimal("0.0001")
+                    )
+                )
+                if candidate not in active_amounts:
+                    chosen = candidate
+                    break
+        if chosen is None:
+            raise RuntimeError(
+                "No available unique amount suffix for pending crypto orders"
+            )
+        amount_str = chosen
+
+    order = PaymentOrder(
+        order_no=_new_order_no(),
+        purpose=purpose,
+        provider=provider,
+        chain=chain,
+        plan_id=_clip(plan_id, 32),
+        credits=credits,
+        target_scope=target_scope,
+        target_id=target_id,
+        payer_user_id=payer_user_id,
+        currency=currency,
+        expected_amount=_clip(amount_str, 32) or "0.00",
+        pay_address=_clip(pay_address, 128),
+        donor_name=_clip(donor_name, 128),
+        donor_note=_clip(donor_note, 256),
+        anonymous=anonymous,
+        status=ORDER_STATUS_PENDING,
+        expires_at=expires_at,
+    )
+    session.add(order)
+    await session.flush()
+    return order
+
+
 async def create_payment_order(
     *,
     purpose: str,
@@ -144,67 +294,29 @@ async def create_payment_order(
     session: AsyncSession | None = None,
 ) -> PaymentOrder:
     """Create a pending checkout or donation order, optionally allocating a unique 4-decimal crypto suffix."""
-    assert session is not None
-    now = _utc_now()
-    expires_at = now + timedelta(minutes=ttl_minutes) if ttl_minutes > 0 else None
-
-    amount_str = expected_amount
-    if allocate_unique_suffix:
-        base = Decimal(str(expected_amount)).quantize(Decimal("0.01"))
-        active_amounts = set(
-            (
-                await session.scalars(
-                    sqlalchemy.select(PaymentOrder.expected_amount).where(
-                        PaymentOrder.status == ORDER_STATUS_PENDING,
-                        PaymentOrder.provider == provider,
-                        PaymentOrder.chain == chain,
-                        sqlalchemy.or_(
-                            PaymentOrder.expires_at.is_(None),
-                            PaymentOrder.expires_at > now,
-                        ),
-                    )
-                )
-            ).all()
-        )
-        chosen: str | None = None
-        for _ in range(64):
-            suffix = secrets.randbelow(999) + 1  # 0.0001 .. 0.0999
-            candidate = str((base + Decimal(suffix) / Decimal(10_000)).quantize(Decimal("0.0001")))
-            if candidate not in active_amounts:
-                chosen = candidate
-                break
-        if chosen is None:
-            for suffix in range(1, 1000):
-                candidate = str((base + Decimal(suffix) / Decimal(10_000)).quantize(Decimal("0.0001")))
-                if candidate not in active_amounts:
-                    chosen = candidate
-                    break
-        if chosen is None:
-            raise RuntimeError("No available unique amount suffix for pending crypto orders")
-        amount_str = chosen
-
-    order = PaymentOrder(
-        order_no=_new_order_no(),
+    kwargs = dict(
         purpose=purpose,
         provider=provider,
-        chain=chain,
-        plan_id=plan_id,
-        credits=credits,
         target_scope=target_scope,
         target_id=target_id,
         payer_user_id=payer_user_id,
         currency=currency,
-        expected_amount=amount_str,
+        expected_amount=expected_amount,
+        chain=chain,
+        plan_id=plan_id,
+        credits=credits,
         pay_address=pay_address,
         donor_name=donor_name,
         donor_note=donor_note,
         anonymous=anonymous,
-        status=ORDER_STATUS_PENDING,
-        expires_at=expires_at,
+        ttl_minutes=ttl_minutes,
+        allocate_unique_suffix=allocate_unique_suffix,
+        session=session,
     )
-    session.add(order)
-    await session.flush()
-    return order
+    if allocate_unique_suffix and session is None:
+        async with _get_order_alloc_lock():
+            return await _create_payment_order_tx(**kwargs)
+    return await _create_payment_order_tx(**kwargs)
 
 
 @with_session
@@ -213,26 +325,31 @@ async def find_matching_pending_crypto_order(
     provider: str,
     chain: str,
     amount_str: str,
-    grace_minutes: int = 15,
+    grace_minutes: int = CRYPTO_MATCH_GRACE_MINUTES,
     session: AsyncSession | None = None,
 ) -> PaymentOrder | None:
     """Find an active (or recently expired within grace) pending crypto order by exact 4-decimal amount."""
     assert session is not None
-    normalized = normalize_decimal_str(amount_str, places=4)
+    exact = exact_decimal_str(amount_str, places=4)
+    if exact is None:
+        return None
     cutoff = _utc_now() - timedelta(minutes=grace_minutes)
+    status_priority = sqlalchemy.case(
+        (PaymentOrder.status == ORDER_STATUS_PENDING, 0), else_=1
+    )
     return await session.scalar(
         sqlalchemy.select(PaymentOrder)
         .where(
             PaymentOrder.provider == provider,
             PaymentOrder.chain == chain,
-            PaymentOrder.expected_amount == normalized,
+            PaymentOrder.expected_amount == exact,
             PaymentOrder.status.in_((ORDER_STATUS_PENDING, ORDER_STATUS_EXPIRED)),
             sqlalchemy.or_(
                 PaymentOrder.expires_at.is_(None),
                 PaymentOrder.expires_at >= cutoff,
             ),
         )
-        .order_by(PaymentOrder.id.desc())
+        .order_by(status_priority.asc(), PaymentOrder.id.desc())
         .limit(1)
     )
 
@@ -290,18 +407,18 @@ async def fulfill_credits_payment(
 
     record = PaymentRecord(
         provider=provider,
-        external_tx_id=external_tx_id,
+        external_tx_id=_clip(external_tx_id, 160) or external_tx_id,
         chain=chain,
         purpose=PURPOSE_CREDITS,
         status=RECORD_STATUS_FULFILLED,
         currency=currency,
-        amount=amount,
+        amount=_clip(amount, 32) or "0.00",
         credits_granted=credits,
         target_scope=target_scope,
         target_id=target_id,
         payer_user_id=payer_user_id,
-        source_id=source_id,
-        tx_url=tx_url,
+        source_id=_clip(source_id, 128),
+        tx_url=_clip(tx_url, 256),
         raw_meta=raw_meta,
     )
     try:
@@ -315,8 +432,7 @@ async def fulfill_credits_payment(
                 PaymentRecord.external_tx_id == external_tx_id,
             )
         )
-        assert dup is not None
-        return dup, False, 0
+        return dup or record, False, 0
 
     new_balance = await adjust_credits(
         target_scope,
@@ -370,17 +486,17 @@ async def record_unclaimed_credits_payment(
 
     record = PaymentRecord(
         provider=provider,
-        external_tx_id=external_tx_id,
+        external_tx_id=_clip(external_tx_id, 160) or external_tx_id,
         chain=chain,
         purpose=PURPOSE_CREDITS,
         status=RECORD_STATUS_UNCLAIMED,
         currency=currency,
-        amount=amount,
+        amount=_clip(amount, 32) or "0.00",
         credits_granted=credits,
-        source_id=source_id,
-        donor_name=donor_name,
-        donor_note=donor_note,
-        tx_url=tx_url,
+        source_id=_clip(source_id, 128),
+        donor_name=_clip(donor_name, 128),
+        donor_note=_clip(donor_note, 256),
+        tx_url=_clip(tx_url, 256),
         raw_meta=raw_meta,
     )
     try:
@@ -394,8 +510,7 @@ async def record_unclaimed_credits_payment(
                 PaymentRecord.external_tx_id == external_tx_id,
             )
         )
-        assert dup is not None
-        return dup, False
+        return dup or record, False
     return record, True
 
 
@@ -486,18 +601,18 @@ async def record_donation_payment(
 
     record = PaymentRecord(
         provider=provider,
-        external_tx_id=external_tx_id,
+        external_tx_id=_clip(external_tx_id, 160) or external_tx_id,
         chain=chain,
         purpose=PURPOSE_DONATION,
         status=status,
         currency=currency,
-        amount=amount,
+        amount=_clip(amount, 32) or "0.00",
         credits_granted=0,
         payer_user_id=payer_user_id,
-        source_id=source_id,
-        donor_name=donor_name,
-        donor_note=donor_note,
-        tx_url=tx_url,
+        source_id=_clip(source_id, 128),
+        donor_name=_clip(donor_name, 128),
+        donor_note=_clip(donor_note, 256),
+        tx_url=_clip(tx_url, 256),
         raw_meta=raw_meta,
     )
     try:
@@ -511,8 +626,7 @@ async def record_donation_payment(
                 PaymentRecord.external_tx_id == external_tx_id,
             )
         )
-        assert dup is not None
-        return dup, False
+        return dup or record, False
 
     if order_no:
         await session.execute(
@@ -559,6 +673,89 @@ async def update_payment_record_status(
 
 
 @with_tx
+async def claim_donation_for_publish(
+    record_id: int, session: AsyncSession | None = None
+) -> tuple[PaymentRecord | None, bool]:
+    """Atomically claim a `pending_review` donation for channel publishing.
+
+    Prevents concurrent owner clicks from double-posting and prevents approving
+    a record that was already ignored or published.
+    """
+    assert session is not None
+    record = await session.get(PaymentRecord, record_id)
+    if record is None:
+        return None, False
+    if (
+        record.purpose != PURPOSE_DONATION
+        or record.status != RECORD_STATUS_PENDING_REVIEW
+        or record.thanks_message_id is not None
+    ):
+        return record, False
+    result = await session.execute(
+        sqlalchemy.update(PaymentRecord)
+        .where(
+            PaymentRecord.id == record_id,
+            PaymentRecord.status == RECORD_STATUS_PENDING_REVIEW,
+            PaymentRecord.thanks_message_id.is_(None),
+        )
+        .values(status=RECORD_STATUS_PUBLISHING)
+        .execution_options(synchronize_session=False)
+    )
+    claimed = int(result.rowcount or 0) == 1  # type: ignore[attr-defined]
+    await session.refresh(record)
+    return record, claimed
+
+
+@with_tx
+async def revert_donation_publish_to_review(
+    record_id: int, session: AsyncSession | None = None
+) -> bool:
+    """Revert a `publishing` donation back to `pending_review` when sending fails."""
+    assert session is not None
+    result = await session.execute(
+        sqlalchemy.update(PaymentRecord)
+        .where(
+            PaymentRecord.id == record_id,
+            PaymentRecord.status == RECORD_STATUS_PUBLISHING,
+            PaymentRecord.thanks_message_id.is_(None),
+        )
+        .values(status=RECORD_STATUS_PENDING_REVIEW)
+        .execution_options(synchronize_session=False)
+    )
+    return int(result.rowcount or 0) == 1  # type: ignore[attr-defined]
+
+
+@with_tx
+async def ignore_donation_review(
+    record_id: int, session: AsyncSession | None = None
+) -> tuple[PaymentRecord | None, bool]:
+    """Atomically mark a `pending_review` donation as `ignored`."""
+    assert session is not None
+    record = await session.get(PaymentRecord, record_id)
+    if record is None:
+        return None, False
+    if (
+        record.purpose != PURPOSE_DONATION
+        or record.status != RECORD_STATUS_PENDING_REVIEW
+        or record.thanks_message_id is not None
+    ):
+        return record, False
+    result = await session.execute(
+        sqlalchemy.update(PaymentRecord)
+        .where(
+            PaymentRecord.id == record_id,
+            PaymentRecord.status == RECORD_STATUS_PENDING_REVIEW,
+            PaymentRecord.thanks_message_id.is_(None),
+        )
+        .values(status=RECORD_STATUS_IGNORED)
+        .execution_options(synchronize_session=False)
+    )
+    ignored = int(result.rowcount or 0) == 1  # type: ignore[attr-defined]
+    await session.refresh(record)
+    return record, ignored
+
+
+@with_tx
 async def mark_payment_record_praise_sent(
     record_id: int, session: AsyncSession | None = None
 ) -> None:
@@ -594,6 +791,7 @@ async def count_recent_donations_from_source(
 
 __all__ = [
     "CREDIT_REASON_PAYMENT",
+    "CRYPTO_MATCH_GRACE_MINUTES",
     "ORDER_STATUS_CANCELLED",
     "ORDER_STATUS_EXPIRED",
     "ORDER_STATUS_FULFILLED",
@@ -606,11 +804,14 @@ __all__ = [
     "RECORD_STATUS_FULFILLED",
     "RECORD_STATUS_IGNORED",
     "RECORD_STATUS_PENDING_REVIEW",
+    "RECORD_STATUS_PUBLISHING",
     "RECORD_STATUS_UNCLAIMED",
     "cancel_payment_order",
+    "claim_donation_for_publish",
     "claim_unclaimed_credits_record",
     "count_recent_donations_from_source",
     "create_payment_order",
+    "exact_decimal_str",
     "expire_stale_payment_orders",
     "find_matching_pending_crypto_order",
     "fulfill_credits_payment",
@@ -618,11 +819,13 @@ __all__ = [
     "get_payment_order_by_no",
     "get_payment_record_by_external",
     "get_payment_record_by_id",
+    "ignore_donation_review",
     "mark_payment_record_praise_sent",
     "mark_payment_record_thanks",
     "normalize_decimal_str",
     "record_donation_payment",
     "record_unclaimed_credits_payment",
+    "revert_donation_publish_to_review",
     "set_payment_cursor",
     "update_payment_record_status",
 ]
