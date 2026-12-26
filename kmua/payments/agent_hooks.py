@@ -194,23 +194,22 @@ async def generate_sponsor_thanks(
                     f"寄语: {cleaned_note or '(无)'}\n"
                     "请输出结构化结果。"
                 )
-                session = await trace.start_trace(
+                async with trace.trace_scope(
                     "sponsor_thanks",
                     chat_id=None,
                     user_id=None,
                     message_id=None,
+                    model_role="struct",
                     streaming=False,
-                )
-                try:
-                    with trace.bind_trace(session):
-                        res = await asyncio.wait_for(
-                            thanks_agent.run(prompt),
-                            timeout=_AGENT_HOOK_TIMEOUT_SECONDS,
-                        )
+                ) as session:
+                    res = await asyncio.wait_for(
+                        thanks_agent.run(prompt),
+                        timeout=_AGENT_HOOK_TIMEOUT_SECONDS,
+                    )
                     out = res.output
                     trace.mark_trace(
                         session,
-                        usage=res.usage(),
+                        usage=res.usage,
                         output=out.thanks_text,
                         model_name=getattr(struct_model, "model_name", None),
                         model_role="struct",
@@ -219,9 +218,9 @@ async def generate_sponsor_thanks(
                         thanks_text = out.thanks_text.strip()[:300]
                     is_spam = bool(out.is_spam)
                     spam_reason = out.spam_reason
-                    include_note = bool(out.include_note) and bool(cleaned_note) and not hard_ad
-                finally:
-                    trace.finish_trace(session)
+                    include_note = (
+                        bool(out.include_note) and bool(cleaned_note) and not hard_ad
+                    )
             except Exception as e:
                 logger.warning(
                     f"payments: sponsor_thanks agent failed, falling back to template: "
@@ -295,17 +294,20 @@ async def generate_purchase_praise(
 
         profile_block = ""
         try:
-            mem = await database.get_user_memory(payer_user_id)
-            if mem is not None and mem.profile:
-                from kmua.plugins.agent.datatype import UserMemoryProfile
+            from kmua.plugins.agent import user_memory as user_memory_service
 
-                profile_text = UserMemoryProfile.from_dict(mem.profile).to_text(
-                    is_group_chat=is_group_target
-                )
+            profile = await user_memory_service.get_user_memory(
+                payer_user_id, for_prompt=True
+            )
+            if profile is not None:
+                profile_text = profile.to_text(is_group_chat=is_group_target)
                 if profile_text:
                     profile_block = f"<user_profile>\n{profile_text}\n</user_profile>\n"
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(
+                f"payments: failed to load user memory for {payer_user_id}: "
+                f"{e.__class__.__name__}: {e}"
+            )
 
         channel_label = _provider_label(provider, chain)
         if is_group_target:
@@ -335,30 +337,27 @@ async def generate_purchase_praise(
                 app_config.agent_model_options
             ),
         )
-        session = await trace.start_trace(
+        async with trace.trace_scope(
             "purchase_praise",
             chat_id=target_chat_id or payer_user_id,
             user_id=payer_user_id,
             message_id=None,
+            model_role="main",
             streaming=False,
-        )
-        try:
-            with trace.bind_trace(session):
-                res = await asyncio.wait_for(
-                    praise_agent.run(user_prompt),
-                    timeout=_AGENT_HOOK_TIMEOUT_SECONDS,
-                )
+        ) as session:
+            res = await asyncio.wait_for(
+                praise_agent.run(user_prompt),
+                timeout=_AGENT_HOOK_TIMEOUT_SECONDS,
+            )
             text = (res.output or "").strip()
             trace.mark_trace(
                 session,
-                usage=res.usage(),
+                usage=res.usage,
                 output=text,
                 model_name=getattr(main_model, "model_name", None),
                 model_role="main",
             )
             return text or None
-        finally:
-            trace.finish_trace(session)
     except Exception as e:
         logger.warning(
             f"payments: purchase_praise agent failed for user {payer_user_id}: "
