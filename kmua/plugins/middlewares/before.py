@@ -8,9 +8,13 @@ from pyrogram.enums import ChatType
 from pyrogram.types import CallbackQuery, InlineQuery, Message
 
 from kmua import common, database, enums
+from kmua.common import coin_guard
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.logger import logger
+
+_MSG_COIN_CD_PREFIX = "msg_coin:cd:"
+_MSG_COIN_DAILY_FMT = "user:{user_id}:msg_coins:{day}"
 
 # Local L1 cache for daily coin reset markers so ordinary group messages do
 # not perform a Redis roundtrip on every message.
@@ -55,18 +59,73 @@ async def _maybe_grant_daily_coins(user_id: int) -> None:
     now = time.monotonic()
     if _daily_coins_l1_active(user_id, now):
         return
-    if not await common.memttlcache.get(f"user:{user_id}:daily_coins_reset"):
+    # Atomically claim the daily reset slot BEFORE awaiting DB so burst messages
+    # arriving simultaneously after TTL expiry cannot double-grant daily coins.
+    claimed = await coin_guard.reserve_once_key(
+        f"user:{user_id}:daily_coins_reset",
+        app_config.coin_daily_add_interval,
+    )
+    _daily_coins_l1_mark(user_id, now, app_config.coin_daily_add_interval)
+    if claimed:
         await database.add_user_coins(
             user_id,
             app_config.coin_daily_add_count,
             soft_cap=app_config.coin_passive_soft_cap,
         )
-        await common.memttlcache.set(
-            f"user:{user_id}:daily_coins_reset",
-            True,
-            app_config.coin_daily_add_interval,
-        )
-    _daily_coins_l1_mark(user_id, now, app_config.coin_daily_add_interval)
+
+
+async def _maybe_reward_message_coins(
+    user_id: int,
+    message: Message,
+    chat_id: int | None,
+    *,
+    text: str,
+    is_command: bool,
+) -> bool:
+    """Grant random group chat message coins subject to anti-farming guards."""
+    if (
+        is_command
+        or getattr(message, "outgoing", False)
+        or getattr(message, "service", False)
+        or getattr(message, "automatic_forward", False)
+        or getattr(message, "forward_origin", None) is not None
+    ):
+        return False
+    if not coin_guard.has_eligible_coin_text(
+        text, app_config.coin_message_min_text_length
+    ):
+        return False
+    if not await coin_guard.is_group_eligible_for_coins(chat_id):
+        return False
+
+    cd = app_config.coin_message_cooldown
+    cd_key = f"{_MSG_COIN_CD_PREFIX}{user_id}"
+    daily_limit = app_config.coin_message_daily_limit
+    daily_key = _MSG_COIN_DAILY_FMT.format(
+        user_id=user_id, day=coin_guard.utc_day_str()
+    )
+
+    # Gate roll rate by cooldown before RNG so spamming messages cannot force drops.
+    async with coin_guard._guard_lock():
+        if cd > 0 and await common.memttlcache.get(cd_key):
+            return False
+        if daily_limit > 0:
+            if int(await common.memttlcache.get(daily_key) or 0) >= daily_limit:
+                return False
+        if cd > 0:
+            await common.memttlcache.set(cd_key, True, ttl=cd)
+
+    if random.uniform(0, 1) >= app_config.coin_add_chance_on_message:
+        return False
+    if not await coin_guard.reserve_daily_quota(
+        daily_key=daily_key, daily_limit=daily_limit
+    ):
+        return False
+    coins = 16 * random.randint(1, 5)
+    granted = await coin_guard.grant_activity_coins(
+        user_id, coins, soft_cap=app_config.coin_passive_soft_cap
+    )
+    return granted > 0
 
 
 @Client.on_message(group=-100)
@@ -119,11 +178,13 @@ async def on_m(client: Client, message: Message):
             if not getattr(message, "empty", False) and isinstance(msg_id, int) and msg_id > 0:
                 await common.tgmethod.record_chat_latest_message_id(chat.id, msg_id)
         if _is_eligible_coin_user(user):
-            if random.uniform(0, 1) < app_config.coin_add_chance_on_message:
-                coins = 16 * random.randint(1, 5)
-                await database.add_user_coins(
-                    user_id, coins, soft_cap=app_config.coin_passive_soft_cap
-                )
+            await _maybe_reward_message_coins(
+                user_id,
+                message,
+                chat.id,
+                text=text,
+                is_command=is_command,
+            )
             await _maybe_grant_daily_coins(user_id)
         if app_config.agent and chat_config.ai_reply:
             if (
