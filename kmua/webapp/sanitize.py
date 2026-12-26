@@ -15,6 +15,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pydantic
+
 from kmua.config import app_config
 
 _REDACTED = "***"
@@ -180,6 +182,7 @@ _PUBLIC_FIELDS: dict[str, tuple[str, ...]] = {
         "payment_enabled",
         "payment_order_ttl_minutes",
         "payment_poll_interval_seconds",
+        "payment_credit_plans",
         "payment_afdian_enabled",
         "payment_afdian_profile_url",
         "payment_afdian_poll_interval_seconds",
@@ -220,6 +223,8 @@ _SECRET_FIELDS: tuple[str, ...] = (
 
 def _plain(value: Any) -> Any:
     """Coerce a config value into something JSON-serialisable."""
+    if isinstance(value, pydantic.BaseModel):
+        return _plain(value.model_dump())
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, (list, tuple)):

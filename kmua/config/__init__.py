@@ -1,4 +1,6 @@
 import json
+import re
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -73,6 +75,27 @@ class SearchConfig(pydantic.BaseModel):
     )
 
 
+_PLAN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def _validate_price_str(value: Any, *, field_name: str) -> str:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a valid decimal price")
+    raw = str(value).strip()
+    if not raw:
+        raise ValueError(f"{field_name} must not be empty")
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation as e:
+        raise ValueError(f"{field_name} must be a valid decimal price: {raw!r}") from e
+    if not dec.is_finite() or dec < 0:
+        raise ValueError(f"{field_name} must be a non-negative finite decimal: {raw!r}")
+    scaled = dec * Decimal(100)
+    if scaled != scaled.to_integral_value():
+        raise ValueError(f"{field_name} must have at most 2 decimal places: {raw!r}")
+    return f"{dec.quantize(Decimal('0.01')):.2f}"
+
+
 class PaymentCreditPlan(pydantic.BaseModel):
     """One paid credits SKU offered via Afdian and/or crypto checkout."""
 
@@ -84,6 +107,34 @@ class PaymentCreditPlan(pydantic.BaseModel):
     afdian_sku_id: str = ""
     afdian_plan_id: str = ""
     afdian_url: str = ""
+
+    @pydantic.field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _PLAN_ID_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"PaymentCreditPlan.id must match [A-Za-z0-9_-]{{1,32}}: {value!r}"
+            )
+        return cleaned
+
+    @pydantic.field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("PaymentCreditPlan.name must not be empty")
+        return cleaned
+
+    @pydantic.field_validator("cny_price", "usd_price", mode="before")
+    @classmethod
+    def _validate_price(cls, value: Any, info: pydantic.ValidationInfo) -> str:
+        return _validate_price_str(value, field_name=str(info.field_name or "price"))
+
+    @pydantic.field_validator("afdian_sku_id", "afdian_plan_id", "afdian_url")
+    @classmethod
+    def _strip_optional_str(cls, value: str) -> str:
+        return value.strip()
 
 
 def _default_payment_credit_plans() -> list[PaymentCreditPlan]:
@@ -767,6 +818,50 @@ class _AppConfig(pydantic.BaseModel):
     sponsor_thanks_rate_limit_max: int = pydantic.Field(default=2, ge=1, le=20)
     # Proactive kmua praise sent to buyers immediately after paid credits arrive.
     payment_purchase_praise_enabled: bool = True
+
+    @pydantic.field_validator("payment_credit_plans")
+    @classmethod
+    def _validate_credit_plans(
+        cls, plans: list[PaymentCreditPlan]
+    ) -> list[PaymentCreditPlan]:
+        seen_ids: set[str] = set()
+        seen_skus: set[str] = set()
+        seen_plans: set[str] = set()
+        for plan in plans:
+            if plan.id in seen_ids:
+                raise ValueError(f"Duplicate payment_credit_plans id: {plan.id!r}")
+            seen_ids.add(plan.id)
+            if plan.afdian_sku_id:
+                if plan.afdian_sku_id in seen_skus:
+                    raise ValueError(
+                        f"Duplicate payment_credit_plans afdian_sku_id: {plan.afdian_sku_id!r}"
+                    )
+                seen_skus.add(plan.afdian_sku_id)
+            if plan.afdian_plan_id:
+                if plan.afdian_plan_id in seen_plans:
+                    raise ValueError(
+                        f"Duplicate payment_credit_plans afdian_plan_id: {plan.afdian_plan_id!r}"
+                    )
+                seen_plans.add(plan.afdian_plan_id)
+        return plans
+
+    @pydantic.field_validator("payment_crypto_dust_threshold_usd", mode="before")
+    @classmethod
+    def _validate_dust_threshold(cls, value: Any) -> str:
+        if isinstance(value, bool):
+            raise ValueError("payment_crypto_dust_threshold_usd must be a decimal")
+        raw = str(value).strip()
+        try:
+            dec = Decimal(raw)
+        except InvalidOperation as e:
+            raise ValueError(
+                f"payment_crypto_dust_threshold_usd must be a valid decimal: {raw!r}"
+            ) from e
+        if not dec.is_finite() or dec < 0:
+            raise ValueError(
+                f"payment_crypto_dust_threshold_usd must be non-negative: {raw!r}"
+            )
+        return raw
 
 
 class _InternalConfig(pydantic.BaseModel):
