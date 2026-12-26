@@ -200,7 +200,16 @@ async def transfer_gift_owner(
         raise ValueError("This is not your gift")
 
     bonus_each = 0
-    if bonus_per_rarity > 0 and not already_transferred:
+    if (
+        bonus_per_rarity > 0
+        and not already_transferred
+        and sender.is_real_user
+        and not sender.is_bot
+        and sender.id > 0
+        and target.is_real_user
+        and not target.is_bot
+        and target.id > 0
+    ):
         bonus_each = bonus_per_rarity * rarity
         sender_cfg = sender.user_config
         sender_cfg.coins += bonus_each

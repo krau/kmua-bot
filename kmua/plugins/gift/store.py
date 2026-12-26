@@ -595,6 +595,7 @@ def _translate_gift_error(message: str) -> str:
         "Gift was already sent": "这件礼物已经送过了哦",
         "Unknown gift": "收到了一件奇怪的礼物呢",
         "Cannot transfer a gift to yourself": "不能把礼物转赠给自己哦",
+        "Daily gift transfer limit reached": "今天转赠或接收礼物次数已达上限，明天再来吧",
         "Recipient user not found": "对方还没有在系统里登记过",
         "This rarity cannot be upgraded further": "已经达到最高品质，无法继续升阶",
         "Missing required high-rarity flowers for hybridization": "缺少所需的仪花及以上材料",

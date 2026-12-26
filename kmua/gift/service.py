@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from kmua import affection, common, database
+from kmua.config import app_config
 from kmua.database.models import Gift as GiftRow
 from kmua.gift.define import (
     ALL_GIFTS,
@@ -57,6 +58,18 @@ def _daily_drop_key(user_id: int) -> str:
 
 def _bot_return_gift_key(user_id: int) -> str:
     return f"gift_bot_return_cd:{user_id}"
+
+
+def _transfer_out_day_key(user_id: int, day: str) -> str:
+    return f"gift_xfer_out:{user_id}:{day}"
+
+
+def _transfer_in_day_key(user_id: int, day: str) -> str:
+    return f"gift_xfer_in:{user_id}:{day}"
+
+
+def _transfer_bonus_day_key(user_id: int, day: str) -> str:
+    return f"gift_xfer_bonus:{user_id}:{day}"
 
 
 @dataclass(frozen=True)
@@ -239,6 +252,15 @@ async def transfer_gift(
 ) -> GiftTransferResult:
     """Transfer an unsent gift to another user; Mirror Butterfly pays once per flower."""
     async with _gift_op_lock:
+        day = datetime.now(UTC).strftime("%Y-%m-%d")
+        xfer_limit = app_config.gift_transfer_daily_limit
+        out_key = _transfer_out_day_key(from_user_id, day)
+        in_key = _transfer_in_day_key(to_user_id, day)
+        out_cnt = int(await common.memttlcache.get(out_key, 0) or 0)
+        in_cnt = int(await common.memttlcache.get(in_key, 0) or 0)
+        if xfer_limit > 0 and (out_cnt >= xfer_limit or in_cnt >= xfer_limit):
+            raise ValueError("Daily gift transfer limit reached")
+
         existing = await database.get_gift_by_db_id(gift_db_id)
         if existing is None:
             raise ValueError("Gift not found")
@@ -248,14 +270,38 @@ async def transfer_gift(
             gift_id = GiftID.OTHERWORLDLY_FLOWER
         gift_def = get_gift_by_id(gift_id)
         base_bonus = int(gift_def.effects.get("transfer_bonus_coins", 0))
+
+        bonus_limit = app_config.gift_transfer_bonus_daily_limit
+        sender_bonus_key = _transfer_bonus_day_key(from_user_id, day)
+        target_bonus_key = _transfer_bonus_day_key(to_user_id, day)
+        sender_bonus_cnt = int(await common.memttlcache.get(sender_bonus_key, 0) or 0)
+        target_bonus_cnt = int(await common.memttlcache.get(target_bonus_key, 0) or 0)
+        effective_bonus = base_bonus
+        if (
+            effective_bonus > 0
+            and bonus_limit > 0
+            and (sender_bonus_cnt >= bonus_limit or target_bonus_cnt >= bonus_limit)
+        ):
+            effective_bonus = 0
+
         transferred, bonus_each, already_transferred = (
             await database.transfer_gift_owner(
                 gift_db_id,
                 from_user_id,
                 to_user_id,
-                bonus_per_rarity=base_bonus,
+                bonus_per_rarity=effective_bonus,
             )
         )
+        if xfer_limit > 0:
+            await common.memttlcache.set(out_key, out_cnt + 1, ttl=90_000)
+            await common.memttlcache.set(in_key, in_cnt + 1, ttl=90_000)
+        if bonus_each > 0 and bonus_limit > 0:
+            await common.memttlcache.set(
+                sender_bonus_key, sender_bonus_cnt + 1, ttl=90_000
+            )
+            await common.memttlcache.set(
+                target_bonus_key, target_bonus_cnt + 1, ttl=90_000
+            )
         return GiftTransferResult(
             gift=transferred,
             display_name=get_display_name(gift_def.id),
