@@ -46,6 +46,26 @@ _PITY_CACHE_TTL = 86400 * 30  # 30 days
 _BOT_RETURN_GIFT_COOLDOWN = 86400 * 7  # 1 spontaneous return gift / user / 7 days
 _BOT_RETURN_GIFT_MIN_AFFECTION = 20
 
+# Gift recycle pricing: strictly non-arbitrageable across buy, transfer, and craft:
+# - Transferred gifts always recycle at flat 80 coins (so MIRROR_BUTTERFLY bought at
+#   80% = 1599 -> Legendary transfer 1500 + recycle 80 = 1580 < 1599, and free drops
+#   cannot be laundered into 30% shop-price recycles via transfer).
+# - Free drops and 3-to-1 crafted upgrades recycle by rarity (< 3x per tier).
+# - Only directly shop-bought gifts recycle at 30% of base price (<< 80% min buy).
+_RARITY_RECYCLE_SOURCES = frozenset(
+    {"waifu", "bottle", "bot_gift", "checkin", "craft"}
+)
+FREE_DROP_RECYCLE_BY_RARITY: dict[int, int] = {
+    int(GiftRarity.COMMON): 80,
+    int(GiftRarity.ENCHANTED): 160,
+    int(GiftRarity.RARE): 320,
+    int(GiftRarity.EPIC): 500,
+    int(GiftRarity.LEGENDARY): 800,
+}
+TRANSFER_RECYCLE_COINS = 80
+SHOP_RECYCLE_RATE = 0.30
+HYBRID_RECYCLE_COINS = 1200
+
 
 def _pity_key(user_id: int) -> str:
     return f"gift_pity:{user_id}"
@@ -103,6 +123,16 @@ class GiftTransferResult:
     emoji: str
     bonus_coins_each: int
     already_transferred: bool = False
+
+
+@dataclass(frozen=True)
+class GiftRecycleResult:
+    display_name: str
+    rarity: int
+    rarity_name: str
+    emoji: str
+    coins_refunded: int
+    new_balance: int
 
 
 @dataclass(frozen=True)
@@ -238,6 +268,9 @@ async def _send_gift_to_bot(user_id: int, gift_db_id: int) -> GiftUseResult:
     gift_def = get_gift_by_id(gift_id)
     detail = await apply_gift_effect(user_id, gift_item, gift_def)
     await database.mark_gift_as_sent(gift_db_id)
+    from kmua.economy import service as economy_service
+
+    await economy_service.record_quest_progress(user_id, "gift_action")
     return GiftUseResult(
         display_name=get_display_name(gift_def.id),
         rarity=gift_item.rarity,
@@ -302,6 +335,9 @@ async def transfer_gift(
             await common.memttlcache.set(
                 target_bonus_key, target_bonus_cnt + 1, ttl=90_000
             )
+        from kmua.economy import service as economy_service
+
+        await economy_service.record_quest_progress(from_user_id, "gift_action")
         return GiftTransferResult(
             gift=transferred,
             display_name=get_display_name(gift_def.id),
@@ -310,6 +346,58 @@ async def transfer_gift(
             emoji=gift_def.emoji,
             bonus_coins_each=bonus_each,
             already_transferred=already_transferred,
+        )
+
+
+def compute_recycle_value(gift_row: GiftRow) -> int:
+    """Compute coin refund for recycling an unsent gift (always non-arbitrageable)."""
+    source = str(getattr(gift_row, "source", "shop") or "shop")
+    rarity = max(int(GiftRarity.COMMON), min(int(GiftRarity.LEGENDARY), int(gift_row.rarity)))
+    if source == "transfer":
+        return TRANSFER_RECYCLE_COINS
+    if source in _RARITY_RECYCLE_SOURCES:
+        return FREE_DROP_RECYCLE_BY_RARITY.get(rarity, 80)
+    try:
+        gid = GiftID(str(gift_row.gift_id))
+    except ValueError:
+        return 50
+    gdef = get_gift_by_id(gid)
+    if source == "shop" and gdef.price > 0:
+        return max(50, round(gdef.price * SHOP_RECYCLE_RATE))
+    if source == "hybrid" and gid == GiftID.STARDUST_TUBEROSE:
+        return HYBRID_RECYCLE_COINS
+    return 50
+
+
+async def recycle_gift(user_id: int, gift_db_id: int) -> GiftRecycleResult:
+    """Atomically recycle one unsent gift in `user_id`'s bag for a coin refund."""
+    async with _gift_op_lock:
+        existing = await database.get_gift_by_db_id(gift_db_id)
+        if existing is None:
+            raise ValueError("Gift not found")
+        if existing.owner_id != user_id:
+            raise ValueError("This is not your gift")
+        if existing.sent_to_bot:
+            raise ValueError("Gift was already sent")
+        refund = compute_recycle_value(existing)
+        try:
+            gid = GiftID(str(existing.gift_id))
+        except ValueError:
+            gid = GiftID.OTHERWORLDLY_FLOWER
+        gdef = get_gift_by_id(gid)
+        _, new_balance = await database.recycle_gift_for_user(
+            user_id, gift_db_id, refund
+        )
+        from kmua.economy import service as economy_service
+
+        await economy_service.record_quest_progress(user_id, "gift_action")
+        return GiftRecycleResult(
+            display_name=get_display_name(gdef.id),
+            rarity=int(existing.rarity),
+            rarity_name=get_rarity_display_name(int(existing.rarity)),
+            emoji=gdef.emoji,
+            coins_refunded=refund,
+            new_balance=new_balance,
         )
 
 
@@ -404,13 +492,18 @@ async def craft_upgrade(
                 f"Need {CRAFT_UPGRADE_COST} identical gifts of this rarity to upgrade"
             )
         to_consume = [g.id for g in matching[:CRAFT_UPGRADE_COST]]
-        return await database.consume_and_mint_gift(
+        minted = await database.consume_and_mint_gift(
             user_id,
             to_consume,
             gift_id,
             from_rarity + 1,
             source="craft",
         )
+        from kmua.economy import service as economy_service
+
+        await economy_service.record_quest_progress(user_id, "gift_action")
+        await economy_service.unlock_milestone(user_id, "first_craft")
+        return minted
 
 
 async def craft_hybrid(
@@ -460,13 +553,18 @@ async def craft_hybrid(
         final_rarity = min(
             int(GiftRarity.LEGENDARY), max(int(recipe.min_rarity), avg_rarity)
         )
-        return await database.consume_and_mint_gift(
+        minted = await database.consume_and_mint_gift(
             user_id,
             [pick_a.id, pick_b.id],
             recipe.result_gift_id,
             final_rarity,
             source="hybrid",
         )
+        from kmua.economy import service as economy_service
+
+        await economy_service.record_quest_progress(user_id, "gift_action")
+        await economy_service.unlock_milestone(user_id, "first_hybrid")
+        return minted
 
 
 async def list_craft_options(
@@ -527,11 +625,17 @@ async def list_craft_options(
 
 async def get_herbarium(user_id: int) -> list[HerbariumEntry]:
     stats = await database.get_user_herbarium_stats(user_id)
+    user_data = await database.get_user_by_id(user_id)
+    persisted = (
+        user_data.user_config.herbarium_unlocked if user_data is not None else {}
+    )
     entries: list[HerbariumEntry] = []
     for item in list_all_gifts():
-        row = stats.get(str(item.id))
-        unlocked = row is not None
-        max_r = row["max_rarity"] if row else 0
+        gid_str = str(item.id)
+        row = stats.get(gid_str)
+        saved_r = int(persisted.get(gid_str, 0) or 0)
+        unlocked = row is not None or saved_r > 0
+        max_r = max(row["max_rarity"] if row else 0, saved_r)
         entries.append(
             HerbariumEntry(
                 gift_id=item.id,
@@ -595,12 +699,18 @@ def format_gift_label(gift_id: GiftID | str, rarity: int) -> str:
 __all__ = [
     "CraftHybridOption",
     "CraftUpgradeOption",
+    "FREE_DROP_RECYCLE_BY_RARITY",
     "GiftBuyResult",
     "GiftOverview",
+    "GiftRecycleResult",
     "GiftTransferResult",
     "GiftUseResult",
+    "HYBRID_RECYCLE_COINS",
     "HerbariumEntry",
+    "SHOP_RECYCLE_RATE",
+    "TRANSFER_RECYCLE_COINS",
     "buy_gift",
+    "compute_recycle_value",
     "craft_hybrid",
     "craft_upgrade",
     "format_gift_label",
@@ -610,6 +720,7 @@ __all__ = [
     "grant_bot_return_gift",
     "list_craft_options",
     "maybe_grant_activity_gift",
+    "recycle_gift",
     "send_gift_to_bot",
     "transfer_gift",
 ]
