@@ -1,6 +1,7 @@
 import json
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy import (
@@ -37,15 +38,57 @@ class UserConfig:
     lang: str = "zh-CN"
     affection: int = 0
     coins: int = 144 * 16
+    checkin_last_day: str | None = None
+    checkin_streak: int = 0
+    claimed_milestones: list[str] = field(default_factory=list)
+    unlocked_milestones: list[str] = field(default_factory=list)
+    daily_quests: dict[str, Any] = field(default_factory=dict)
+    herbarium_unlocked: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "UserConfig":
         if data is None:
             return cls()
+        raw_claimed = data.get("claimed_milestones")
+        claimed = (
+            [str(x) for x in raw_claimed if isinstance(x, str)]
+            if isinstance(raw_claimed, list)
+            else []
+        )
+        raw_unlocked = data.get("unlocked_milestones")
+        unlocked = (
+            [str(x) for x in raw_unlocked if isinstance(x, str)]
+            if isinstance(raw_unlocked, list)
+            else []
+        )
+        raw_quests = data.get("daily_quests")
+        quests = dict(raw_quests) if isinstance(raw_quests, dict) else {}
+        raw_herb = data.get("herbarium_unlocked")
+        herb_unlocked: dict[str, int] = {}
+        if isinstance(raw_herb, dict):
+            for k, v in raw_herb.items():
+                try:
+                    r = int(v)
+                except (TypeError, ValueError):
+                    continue
+                if r > 0:
+                    herb_unlocked[str(k)] = r
+        raw_last_day = data.get("checkin_last_day")
+        last_day = str(raw_last_day) if isinstance(raw_last_day, str) and raw_last_day else None
+        try:
+            streak = max(0, int(data.get("checkin_streak", 0) or 0))
+        except (TypeError, ValueError):
+            streak = 0
         return cls(
             lang=data.get("lang", "zh-CN"),
             coins=data.get("coins", 144 * 16),
             affection=data.get("affection", 0),
+            checkin_last_day=last_day,
+            checkin_streak=streak,
+            claimed_milestones=claimed,
+            unlocked_milestones=unlocked,
+            daily_quests=quests,
+            herbarium_unlocked=herb_unlocked,
         )
 
     def to_dict(self) -> dict:

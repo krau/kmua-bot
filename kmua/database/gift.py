@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from kmua import gift
 from kmua.database.db import with_session, with_tx
 from kmua.database.models import Gift, UserData
+from kmua.database.user import user_config_lock
 
 
 @with_tx
@@ -90,7 +91,7 @@ async def mark_gift_as_sent(
 
 
 @with_tx
-async def buy_gift_for_user(
+async def _buy_gift_for_user_tx(
     owner_id: int,
     gift_id: gift.GiftID,
     rarity: int = 1,
@@ -103,7 +104,7 @@ async def buy_gift_for_user(
     if not item.purchasable:
         raise ValueError("Gift is not purchasable")
     cost = item.price if price_override is None else max(0, int(price_override))
-    user_data = await session.get(UserData, owner_id)
+    user_data = await session.get(UserData, owner_id, with_for_update=True)
     if user_data is None:
         raise ValueError("User not found")
     config = user_data.user_config
@@ -114,6 +115,28 @@ async def buy_gift_for_user(
     return await add_gift_to_user(
         owner_id, gift_id, rarity, source="shop", session=session
     )
+
+
+async def buy_gift_for_user(
+    owner_id: int,
+    gift_id: gift.GiftID,
+    rarity: int = 1,
+    *,
+    price_override: int | None = None,
+    session: AsyncSession | None = None,
+) -> Gift:
+    if session is not None:
+        return await _buy_gift_for_user_tx(
+            owner_id,
+            gift_id,
+            rarity,
+            price_override=price_override,
+            session=session,
+        )
+    async with user_config_lock(owner_id):
+        return await _buy_gift_for_user_tx(
+            owner_id, gift_id, rarity, price_override=price_override
+        )
 
 
 @with_tx
@@ -147,7 +170,7 @@ async def consume_and_mint_gift(
 
 
 @with_tx
-async def transfer_gift_owner(
+async def _transfer_gift_owner_tx(
     gift_db_id: int,
     from_user_id: int,
     to_user_id: int,
@@ -155,19 +178,16 @@ async def transfer_gift_owner(
     bonus_per_rarity: int = 0,
     session: AsyncSession | None = None,
 ) -> tuple[Gift, int, bool]:
-    """Atomically transfer an unsent gift and optionally pay first-transfer coin bonus.
-
-    Returns `(transferred_gift, bonus_coins_each, already_transferred)`.
-    All mutations (conditional ownership UPDATE + coin payouts to both users)
-    run in a single transaction so partial failures roll back completely.
-    """
     assert session is not None, "Session must be provided"
     if from_user_id == to_user_id:
         raise ValueError("Cannot transfer a gift to yourself")
-    sender = await session.get(UserData, from_user_id)
+    first_id, second_id = sorted((from_user_id, to_user_id))
+    first_u = await session.get(UserData, first_id, with_for_update=True)
+    second_u = await session.get(UserData, second_id, with_for_update=True)
+    sender = first_u if from_user_id == first_id else second_u
+    target = second_u if to_user_id == second_id else first_u
     if sender is None:
         raise ValueError("User not found")
-    target = await session.get(UserData, to_user_id)
     if target is None:
         raise ValueError("Recipient user not found")
     gift_entry = await session.get(Gift, gift_db_id)
@@ -221,6 +241,124 @@ async def transfer_gift_owner(
     await session.flush()
     await session.refresh(gift_entry)
     return gift_entry, bonus_each, already_transferred
+
+
+async def transfer_gift_owner(
+    gift_db_id: int,
+    from_user_id: int,
+    to_user_id: int,
+    *,
+    bonus_per_rarity: int = 0,
+    session: AsyncSession | None = None,
+) -> tuple[Gift, int, bool]:
+    """Atomically transfer an unsent gift and optionally pay first-transfer coin bonus.
+
+    Returns `(transferred_gift, bonus_coins_each, already_transferred)`.
+    All mutations (conditional ownership UPDATE + coin payouts to both users)
+    run in a single transaction so partial failures roll back completely.
+    """
+    if from_user_id == to_user_id:
+        raise ValueError("Cannot transfer a gift to yourself")
+    if session is not None:
+        return await _transfer_gift_owner_tx(
+            gift_db_id,
+            from_user_id,
+            to_user_id,
+            bonus_per_rarity=bonus_per_rarity,
+            session=session,
+        )
+    first_id, second_id = sorted((from_user_id, to_user_id))
+    async with user_config_lock(first_id):
+        async with user_config_lock(second_id):
+            return await _transfer_gift_owner_tx(
+                gift_db_id,
+                from_user_id,
+                to_user_id,
+                bonus_per_rarity=bonus_per_rarity,
+            )
+
+
+@with_tx
+async def _recycle_gift_for_user_tx(
+    owner_id: int,
+    gift_db_id: int,
+    refund_coins: int,
+    session: AsyncSession | None = None,
+) -> tuple[Gift, int]:
+    assert session is not None, "Session must be provided"
+    user_data = await session.get(UserData, owner_id, with_for_update=True)
+    if user_data is None:
+        raise ValueError("User not found")
+    gift_entry = await session.get(Gift, gift_db_id)
+    if gift_entry is None:
+        raise ValueError("Gift not found")
+    if gift_entry.owner_id != owner_id:
+        raise ValueError("This is not your gift")
+    if gift_entry.sent_to_bot:
+        raise ValueError("Gift was already sent")
+
+    del_result = await session.execute(
+        sa.delete(Gift).where(
+            Gift.id == gift_db_id,
+            Gift.owner_id == owner_id,
+            Gift.sent_to_bot.is_(False),
+        )
+    )
+    if (del_result.rowcount or 0) != 1:
+        raise ValueError("Gift was already used or removed")
+
+    refund = max(0, int(refund_coins))
+    cfg = user_data.user_config
+    # Preserve herbarium unlock & craft/hybrid milestone record before row deletion
+    # so recycling a user's only copy never erases unlocked collection progress.
+    gid_str = str(gift_entry.gift_id)
+    prev_rarity = int(cfg.herbarium_unlocked.get(gid_str, 0) or 0)
+    cfg.herbarium_unlocked[gid_str] = max(prev_rarity, int(gift_entry.rarity))
+    if gift_entry.source == "craft" and (
+        "first_craft" not in cfg.unlocked_milestones
+        and "first_craft" not in cfg.claimed_milestones
+    ):
+        cfg.unlocked_milestones = [*cfg.unlocked_milestones, "first_craft"]
+    elif gift_entry.source == "hybrid" and (
+        "first_hybrid" not in cfg.unlocked_milestones
+        and "first_hybrid" not in cfg.claimed_milestones
+    ):
+        cfg.unlocked_milestones = [*cfg.unlocked_milestones, "first_hybrid"]
+    if refund > 0 and user_data.is_real_user and not user_data.is_bot and user_data.id > 0:
+        cfg.coins += refund
+    user_data.user_config = cfg
+    await session.flush()
+    return gift_entry, user_data.user_config.coins
+
+
+async def recycle_gift_for_user(
+    owner_id: int,
+    gift_db_id: int,
+    refund_coins: int,
+    session: AsyncSession | None = None,
+) -> tuple[Gift, int]:
+    """Atomically delete one unsent gift owned by `owner_id` and credit `refund_coins`."""
+    if session is not None:
+        return await _recycle_gift_for_user_tx(
+            owner_id, gift_db_id, refund_coins, session=session
+        )
+    async with user_config_lock(owner_id):
+        return await _recycle_gift_for_user_tx(owner_id, gift_db_id, refund_coins)
+
+
+@with_session
+async def get_user_gift_sources(
+    owner_id: int,
+    session: AsyncSession | None = None,
+) -> set[str]:
+    """Return distinct Gift.source values ever obtained by `owner_id`."""
+    assert session is not None, "Session must be provided"
+    rows = (
+        await session.execute(
+            sa.select(sa.distinct(Gift.source)).where(Gift.owner_id == owner_id)
+        )
+    ).scalars().all()
+    return {str(s) for s in rows if s}
 
 
 @with_session
