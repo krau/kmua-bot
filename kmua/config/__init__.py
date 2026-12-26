@@ -615,6 +615,14 @@ class _AppConfig(pydantic.BaseModel):
     cost_pick_bottle_pow: int = 1
 
     coin_add_chance_on_message: float = 0.02
+    # 群消息发言掉币防刷保护（仅限制掉币，不影响正常聊天）
+    coin_message_min_text_length: int = pydantic.Field(default=4, ge=0)
+    coin_message_cooldown: int = pydantic.Field(default=60, ge=0)
+    coin_message_daily_limit: int = pydantic.Field(default=8, ge=0)
+    # 全渠道非日常活跃硬币产出 UTC 每日总上限（0 = 不限制）
+    coin_activity_daily_cap: int = pydantic.Field(default=1000, ge=0)
+    # 群组触发硬币掉落所需的最少真实人类成员数（防止 1~4 人私密刷币群；0 = 不限制）
+    coin_group_min_members: int = pydantic.Field(default=5, ge=0)
     coin_add_chance_for_quote_user: float = 0.7
     coin_add_chance_for_user_make_quote: float = 0.5
     # /q 语录防刷币保护（仅限制掉币奖励，不影响正常生成语录）
@@ -635,10 +643,19 @@ class _AppConfig(pydantic.BaseModel):
     # Daily cap on raw permanent affection gained via gifts (UTC day; 0 = unlimited).
     # Prevents coin-rich users from buying unlimited permanent affection / AI quota tiers.
     gift_daily_affection_cap: int = pydantic.Field(default=25, ge=0)
+    # Daily caps on gift transfers (sent/received per user per UTC day; 0 = unlimited)
+    # and Mirror Butterfly first-transfer coin bonus payouts per user per UTC day.
+    gift_transfer_daily_limit: int = pydantic.Field(default=5, ge=0)
+    gift_transfer_bonus_daily_limit: int = pydantic.Field(default=2, ge=0)
     coin_add_on_randquote_max_pb: float = 0.4  # 防止某些群组设置过高的主动引用概率
     coin_add_chance_on_randquote: float = 0.5
     coin_add_chance_on_slash: float = 0.05
     coin_add_chance_on_be_slash: float = 0.05
+    # /slash 交互防刷币保护（仅限制掉币，不影响正常互动回复）
+    coin_slash_user_cooldown: int = pydantic.Field(default=180, ge=0)
+    coin_slash_target_cooldown: int = pydantic.Field(default=180, ge=0)
+    coin_slash_pair_cooldown: int = pydantic.Field(default=600, ge=0)
+    coin_slash_daily_limit: int = pydantic.Field(default=5, ge=0)
     # 日常奖励间隔 (秒)
     coin_daily_add_interval: int = 86400
     # 每次日常活跃补贴数量 (足够覆盖常规换老婆/漂流瓶限流, 同时抑制长期通胀)
@@ -649,6 +666,7 @@ class _AppConfig(pydantic.BaseModel):
     coin_add_on_daily_waifu: int = 48
     coin_add_on_bottle_reply: int = 32
     coin_bottle_reply_daily_limit: int = 5
+    coin_bottle_reply_min_text_length: int = pydantic.Field(default=4, ge=0)
 
     # RSS subscription push.
     #

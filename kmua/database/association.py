@@ -35,6 +35,27 @@ async def count_associations(session: AsyncSession | None = None):
     return result.scalar() or 0
 
 
+@with_session
+async def count_chat_human_members(
+    chat_id: int, session: AsyncSession | None = None
+) -> int:
+    """Count real, non-bot user accounts associated with `chat_id`."""
+    assert session is not None
+    stmt = (
+        sqlalchemy.select(sqlalchemy.func.count())
+        .select_from(UserChatAssociation)
+        .join(UserData, UserData.id == UserChatAssociation.user_id)
+        .where(
+            UserChatAssociation.chat_id == chat_id,
+            UserData.id > 0,
+            sqlalchemy.not_(UserData.is_bot),
+            UserData.is_real_user.is_(True),
+        )
+    )
+    result = await session.execute(stmt)
+    return int(result.scalar() or 0)
+
+
 async def ensure_association_in_chat(chat_id: int, user_id: int) -> None:
     """Ensure a (user_id, chat_id) membership row exists without returning it.
 
