@@ -19,12 +19,15 @@ from kmua.logger import logger
 AFDIAN_API_BASE = "https://afdian.com/api/open"
 AFDIAN_ORDER_STATUS_PAID = 2
 
-_ORDER_NO_RE = re.compile(r"\b(KM[0-9A-F]{10})\b", re.IGNORECASE)
+_ORDER_NO_RE = re.compile(
+    r"(?<![A-Za-z0-9])(KM[0-9A-F]{10})(?![A-Za-z0-9])", re.IGNORECASE
+)
 _TG_CHAT_BIND_RE = re.compile(r"(?:chat|group)\s*[:=：]\s*(-\d{6,})", re.IGNORECASE)
 _TG_USER_BIND_RE = re.compile(r"(?:tg|uid|user)\s*[:=：]\s*(\d{5,})", re.IGNORECASE)
 _BARE_TG_ID_RE = re.compile(r"^\s*(\d{6,14})\s*$")
 
 _SPONSOR_NAME_TTL = 3600
+_MAX_SPONSOR_PAGES = 20
 
 
 @dataclass(frozen=True)
@@ -69,20 +72,32 @@ async def _post_afdian(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
     return data.get("data") or {}
 
 
-async def query_orders(
+async def query_orders_page(
     *, out_trade_no: str | None = None, page: int = 1
-) -> list[dict[str, Any]]:
-    """Fetch paid/recent orders from Afdian `query-order`."""
+) -> tuple[list[dict[str, Any]], int]:
+    """Fetch one page from Afdian `query-order` and return `(orders, total_page)`."""
     params: dict[str, Any] = {"page": page}
     if out_trade_no:
         params["out_trade_no"] = out_trade_no.strip()
     data = await _post_afdian("query-order", params)
     items = data.get("list") or []
-    return [item for item in items if isinstance(item, dict)]
+    try:
+        total_page = max(1, int(data.get("total_page") or 1))
+    except (TypeError, ValueError):
+        total_page = 1
+    return [item for item in items if isinstance(item, dict)], total_page
+
+
+async def query_orders(
+    *, out_trade_no: str | None = None, page: int = 1
+) -> list[dict[str, Any]]:
+    """Fetch paid/recent orders from Afdian `query-order`."""
+    items, _ = await query_orders_page(out_trade_no=out_trade_no, page=page)
+    return items
 
 
 async def query_sponsor_name(afdian_user_id: str) -> str | None:
-    """Resolve an Afdian sponsor's display name (cached for 1 hour)."""
+    """Resolve an Afdian sponsor's display name (paginated and cached for 1 hour)."""
     uid = (afdian_user_id or "").strip()
     if not uid:
         return None
@@ -91,17 +106,41 @@ async def query_sponsor_name(afdian_user_id: str) -> str | None:
     if isinstance(cached, str):
         return cached or None
     try:
-        data = await _post_afdian("query-sponsor", {"user_id": uid, "page": 1})
-        for entry in data.get("list") or []:
-            user_obj = entry.get("user") if isinstance(entry, dict) else None
-            if isinstance(user_obj, dict) and user_obj.get("user_id") == uid:
-                name = str(user_obj.get("name") or "").strip()
-                await memttlcache.set(cache_key, name, ttl=_SPONSOR_NAME_TTL)
-                return name or None
+        page = 1
+        while page <= _MAX_SPONSOR_PAGES:
+            data = await _post_afdian("query-sponsor", {"page": page})
+            entries = data.get("list") or []
+            found_name: str | None = None
+            for entry in entries:
+                user_obj = entry.get("user") if isinstance(entry, dict) else None
+                if not isinstance(user_obj, dict):
+                    continue
+                entry_uid = str(user_obj.get("user_id") or "").strip()
+                entry_name = str(user_obj.get("name") or "").strip()
+                if entry_uid and entry_name:
+                    await memttlcache.set(
+                        f"afdian:sponsor_name:{entry_uid}",
+                        entry_name,
+                        ttl=_SPONSOR_NAME_TTL,
+                    )
+                if entry_uid == uid:
+                    found_name = entry_name
+            if found_name is not None:
+                if not found_name:
+                    await memttlcache.set(cache_key, "", ttl=_SPONSOR_NAME_TTL)
+                return found_name or None
+            try:
+                total_page = int(data.get("total_page") or 1)
+            except (TypeError, ValueError):
+                total_page = 1
+            if not entries or page >= total_page:
+                break
+            page += 1
     except Exception as e:
         logger.debug(
             f"afdian: query-sponsor lookup failed for {uid}: {e.__class__.__name__}: {e}"
         )
+        return None
     await memttlcache.set(cache_key, "", ttl=300)
     return None
 
@@ -226,6 +265,7 @@ __all__ = [
     "classify_afdian_order",
     "extract_order_binding",
     "query_orders",
+    "query_orders_page",
     "query_sponsor_name",
     "sign_afdian_request",
 ]

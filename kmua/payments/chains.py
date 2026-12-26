@@ -124,7 +124,13 @@ def units_to_decimal(raw_units: int | str, decimals: int = 6) -> Decimal:
 
 def format_amount_display(value: str | Decimal) -> str:
     """Render an amount nicely (strip trailing zeros while keeping at least 2 decimals)."""
-    d = Decimal(str(value)).normalize()
+    try:
+        d = Decimal(str(value))
+        if not d.is_finite():
+            return str(value)
+        d = d.normalize()
+    except Exception:
+        return str(value)
     if d == d.to_integral():
         return f"{d:.2f}"
     text = format(d, "f")
