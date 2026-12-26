@@ -180,6 +180,8 @@ _PUBLIC_FIELDS: dict[str, tuple[str, ...]] = {
         "coin_add_on_bottle_reply",
         "coin_bottle_reply_daily_limit",
         "coin_bottle_reply_min_text_length",
+        "coin_qquiz_reward",
+        "coin_qquiz_daily_limit",
         "coin_quote_min_text_length",
         "coin_quote_msg_cooldown",
         "coin_quote_user_cooldown",

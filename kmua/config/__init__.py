@@ -667,6 +667,9 @@ class _AppConfig(pydantic.BaseModel):
     coin_add_on_bottle_reply: int = 32
     coin_bottle_reply_daily_limit: int = 5
     coin_bottle_reply_min_text_length: int = pydantic.Field(default=4, ge=0)
+    # 语录猜作者小游戏 (/qquiz) 奖励与每日领奖次数上限
+    coin_qquiz_reward: int = pydantic.Field(default=70, ge=0)
+    coin_qquiz_daily_limit: int = pydantic.Field(default=5, ge=0)
 
     # RSS subscription push.
     #
