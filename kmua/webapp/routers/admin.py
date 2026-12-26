@@ -464,16 +464,14 @@ async def _apply_user_field(
             if config.lang == value:
                 return None
             old = config.lang
-            config.lang = str(value)
-            await database.update_user_config(target.id, config)
+            await database.patch_user_config(target.id, lang=str(value))
             return audit.FieldChange(field=field, old=old, new=value)
 
         case "coins":
             if config.coins == value:
                 return None
             old = config.coins
-            config.coins = int(value)  # type: ignore[arg-type]
-            await database.update_user_config(target.id, config)
+            await database.patch_user_config(target.id, coins=int(value))  # type: ignore[arg-type]
             return audit.FieldChange(field=field, old=old, new=value)
 
         case "affection":

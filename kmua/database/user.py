@@ -1,4 +1,6 @@
+import asyncio
 import datetime
+import weakref
 from collections import OrderedDict
 
 import sqlalchemy
@@ -20,6 +22,26 @@ from .models import UserChatAssociation, UserConfig, UserData
 # key: user_id, value: ((username, full_name, is_bot, is_real_user), is_blocked)
 _UPSERT_USER_CACHE_MAX = 20_000
 _upsert_user_cache: OrderedDict[int, tuple[tuple, bool]] = OrderedDict()
+
+# Per-user config mutation locks (weak per event loop and per user_id) so
+# concurrent JSON writes to UserData.config (coins, quests, milestones, checkin)
+# cannot clobber each other via lost updates.
+_USER_CONFIG_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, weakref.WeakValueDictionary[int, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
+
+
+def user_config_lock(user_id: int) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    per_loop = _USER_CONFIG_LOCKS.get(loop)
+    if per_loop is None:
+        per_loop = weakref.WeakValueDictionary()
+        _USER_CONFIG_LOCKS[loop] = per_loop
+    lock = per_loop.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        per_loop[user_id] = lock
+    return lock
 
 
 def _extract_user_snapshot(
@@ -254,7 +276,7 @@ async def get_user_config(user: int | UserData | User) -> UserConfig:
 
 
 @with_tx
-async def add_user_coins(
+async def _add_user_coins_tx(
     user_id: int,
     coins: int,
     session: AsyncSession | None = None,
@@ -263,7 +285,7 @@ async def add_user_coins(
 ) -> UserConfig:
     assert session is not None
 
-    user_data = await session.get(UserData, user_id)
+    user_data = await session.get(UserData, user_id, with_for_update=True)
     if user_data is None:
         raise ValueError(f"User with id {user_id} not found")
     config = user_data.user_config
@@ -282,14 +304,28 @@ async def add_user_coins(
     return user_data.user_config
 
 
+async def add_user_coins(
+    user_id: int,
+    coins: int,
+    session: AsyncSession | None = None,
+    *,
+    soft_cap: int | None = None,
+) -> UserConfig:
+    if session is not None:
+        return await _add_user_coins_tx(
+            user_id, coins, session=session, soft_cap=soft_cap
+        )
+    async with user_config_lock(user_id):
+        return await _add_user_coins_tx(user_id, coins, soft_cap=soft_cap)
+
+
 @with_tx
-async def spend_user_coins(
+async def _spend_user_coins_tx(
     user_id: int, coins: int, session: AsyncSession | None = None
 ) -> UserConfig:
-    """Atomically deduct `coins` if balance is sufficient; raises ValueError otherwise."""
     assert session is not None
 
-    user_data = await session.get(UserData, user_id)
+    user_data = await session.get(UserData, user_id, with_for_update=True)
     if user_data is None:
         raise ValueError(f"User with id {user_id} not found")
     config = user_data.user_config
@@ -302,13 +338,23 @@ async def spend_user_coins(
     return user_data.user_config
 
 
+async def spend_user_coins(
+    user_id: int, coins: int, session: AsyncSession | None = None
+) -> UserConfig:
+    """Atomically deduct `coins` if balance is sufficient; raises ValueError otherwise."""
+    if session is not None:
+        return await _spend_user_coins_tx(user_id, coins, session=session)
+    async with user_config_lock(user_id):
+        return await _spend_user_coins_tx(user_id, coins)
+
+
 @with_tx
-async def cost_user_coins(
+async def _cost_user_coins_tx(
     user_id: int, coins: int, session: AsyncSession | None = None
 ) -> UserConfig:
     assert session is not None
 
-    user_data = await session.get(UserData, user_id)
+    user_data = await session.get(UserData, user_id, with_for_update=True)
     if user_data is None:
         raise ValueError(f"User with id {user_id} not found")
     config = user_data.user_config
@@ -317,17 +363,67 @@ async def cost_user_coins(
     return user_data.user_config
 
 
+async def cost_user_coins(
+    user_id: int, coins: int, session: AsyncSession | None = None
+) -> UserConfig:
+    if session is not None:
+        return await _cost_user_coins_tx(user_id, coins, session=session)
+    async with user_config_lock(user_id):
+        return await _cost_user_coins_tx(user_id, coins)
+
+
 @with_tx
-async def update_user_config(
+async def _update_user_config_tx(
     user_id: int, config: UserConfig, session: AsyncSession | None = None
 ) -> UserConfig:
     assert session is not None
 
-    user_data = await session.get(UserData, user_id)
+    user_data = await session.get(UserData, user_id, with_for_update=True)
     if user_data is None:
         raise ValueError(f"User with id {user_id} not found")
     user_data.user_config = config
     return user_data.user_config
+
+
+async def update_user_config(
+    user_id: int, config: UserConfig, session: AsyncSession | None = None
+) -> UserConfig:
+    if session is not None:
+        return await _update_user_config_tx(user_id, config, session=session)
+    async with user_config_lock(user_id):
+        return await _update_user_config_tx(user_id, config)
+
+
+@with_tx
+async def _patch_user_config_tx(
+    user_id: int,
+    updates: dict[str, object],
+    session: AsyncSession | None = None,
+) -> UserConfig:
+    assert session is not None
+
+    user_data = await session.get(UserData, user_id, with_for_update=True)
+    if user_data is None:
+        raise ValueError(f"User with id {user_id} not found")
+    cfg = user_data.user_config
+    for key, val in updates.items():
+        if not hasattr(cfg, key):
+            raise ValueError(f"Unknown UserConfig field: {key}")
+        setattr(cfg, key, val)
+    user_data.user_config = cfg
+    return user_data.user_config
+
+
+async def patch_user_config(
+    user_id: int,
+    session: AsyncSession | None = None,
+    **updates: object,
+) -> UserConfig:
+    """Atomically patch selected `UserConfig` fields without clobbering concurrent writes."""
+    if session is not None:
+        return await _patch_user_config_tx(user_id, updates, session=session)
+    async with user_config_lock(user_id):
+        return await _patch_user_config_tx(user_id, updates)
 
 
 @with_tx

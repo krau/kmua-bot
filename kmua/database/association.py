@@ -14,6 +14,7 @@ from kmua.config import app_config, runtime_config
 
 from .db import AsyncSessionFactory, with_session, with_tx
 from .models import ChatData, UserChatAssociation, UserData
+from .user import user_config_lock
 
 _ASSOCIATION_CACHE_MAX = 100_000
 _association_cache: OrderedDict[tuple[int, int], None] = OrderedDict()
@@ -625,7 +626,7 @@ async def get_chat_associations(
 
 
 @with_tx
-async def change_user_waifu_in_chat(
+async def _change_user_waifu_in_chat_tx(
     user_id: int,
     chat: ChatData,
     cost: int = app_config.cost_user_change_waifu_base,
@@ -633,7 +634,7 @@ async def change_user_waifu_in_chat(
 ) -> UserData | None:
     assert session is not None
 
-    user = await session.get(UserData, user_id)
+    user = await session.get(UserData, user_id, with_for_update=True)
     if user is None:
         raise ValueError("User not found")
     association = await get_association(user.id, chat.id, session)
@@ -653,6 +654,20 @@ async def change_user_waifu_in_chat(
         user.user_config = config
     association.waifu_id = new_waifu.id
     return new_waifu
+
+
+async def change_user_waifu_in_chat(
+    user_id: int,
+    chat: ChatData,
+    cost: int = app_config.cost_user_change_waifu_base,
+    session: AsyncSession | None = None,
+) -> UserData | None:
+    if session is not None:
+        return await _change_user_waifu_in_chat_tx(
+            user_id, chat, cost=cost, session=session
+        )
+    async with user_config_lock(user_id):
+        return await _change_user_waifu_in_chat_tx(user_id, chat, cost=cost)
 
 
 @with_session

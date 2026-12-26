@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from kmua.config import app_config
 from kmua.database.db import with_session, with_tx
 from kmua.database.models import Bottle, BottleReply, UserData
+from kmua.database.user import user_config_lock
 
 
 @with_tx
@@ -44,7 +45,7 @@ async def pick_random_bottle(session: AsyncSession | None = None) -> Bottle | No
 
 
 @with_tx
-async def add_bottle(
+async def _add_bottle_tx(
     sender_id: int,
     text: str | None,
     file_id: str | None,
@@ -53,7 +54,7 @@ async def add_bottle(
     session: AsyncSession | None = None,
 ):
     assert session is not None, "Session must be provided"
-    user = await session.get(UserData, sender_id)
+    user = await session.get(UserData, sender_id, with_for_update=True)
     if user is None:
         raise ValueError("User not found")
     config = user.user_config
@@ -71,6 +72,23 @@ async def add_bottle(
         media_type=media_type,
     )
     session.add(bottle)
+
+
+async def add_bottle(
+    sender_id: int,
+    text: str | None,
+    file_id: str | None,
+    media_type: str | None,
+    cost: int = app_config.cost_throw_bottle_base,
+    session: AsyncSession | None = None,
+):
+    if session is not None or cost <= 0:
+        await _add_bottle_tx(
+            sender_id, text, file_id, media_type, cost=cost, session=session
+        )
+        return
+    async with user_config_lock(sender_id):
+        await _add_bottle_tx(sender_id, text, file_id, media_type, cost=cost)
 
 
 @with_tx

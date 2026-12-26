@@ -145,9 +145,7 @@ async def update_my_config(
     write_limiter.check(client_key(request, user.id))
 
     if payload.lang is not None:
-        config = user.data.user_config
-        config.lang = payload.lang
-        await database.update_user_config(user.id, config)
+        await database.patch_user_config(user.id, lang=payload.lang)
 
     if payload.waifu_mention is not None:
         await database.set_user_waifu_mention(user.id, payload.waifu_mention)

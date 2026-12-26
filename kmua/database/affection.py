@@ -9,6 +9,7 @@ from kmua.logger import logger
 
 from .db import engine, with_session, with_tx
 from .models import Base, UserConfig, UserData
+from .user import user_config_lock
 
 
 def affection_bucket(x: int) -> int:
@@ -320,14 +321,14 @@ EXECUTE FUNCTION update_affection_histogram();
 
 
 @with_tx
-async def update_user_affection(
+async def _update_user_affection_tx(
     user_id: int,
     new_affection: int,
     session: AsyncSession | None = None,
 ):
     assert session is not None
 
-    user = await session.get(UserData, user_id)
+    user = await session.get(UserData, user_id, with_for_update=True)
     if user is None:
         raise ValueError("User not found")
 
@@ -377,6 +378,20 @@ async def update_user_affection(
         await session.execute(stmt, {"bucket": new_bucket})
 
 
+async def update_user_affection(
+    user_id: int,
+    new_affection: int,
+    session: AsyncSession | None = None,
+):
+    if session is not None:
+        await _update_user_affection_tx(
+            user_id=user_id, new_affection=new_affection, session=session
+        )
+        return
+    async with user_config_lock(user_id):
+        await _update_user_affection_tx(user_id=user_id, new_affection=new_affection)
+
+
 async def init_affection_histogram() -> None:
     from .db import AsyncSessionFactory
 
@@ -414,25 +429,37 @@ async def uninstall_postgres_trigger() -> None:
 
 
 @with_tx
-async def add_user_affection(
+async def _add_user_affection_tx(
     user_id: int,
     delta: int,
     session: AsyncSession | None = None,
 ):
     assert session is not None
 
-    user_data = await session.get(UserData, user_id)
+    user_data = await session.get(UserData, user_id, with_for_update=True)
     if user_data is None:
         raise ValueError(f"User with id {user_id} not found")
 
     old_config = user_data.user_config
     new_affection = old_config.affection + delta
 
-    await update_user_affection(
+    await _update_user_affection_tx(
         user_id=user_id,
         new_affection=new_affection,
         session=session,
     )
+
+
+async def add_user_affection(
+    user_id: int,
+    delta: int,
+    session: AsyncSession | None = None,
+):
+    if session is not None:
+        await _add_user_affection_tx(user_id=user_id, delta=delta, session=session)
+        return
+    async with user_config_lock(user_id):
+        await _add_user_affection_tx(user_id=user_id, delta=delta)
 
 
 __all__ = [
