@@ -646,7 +646,7 @@ async def test_claim_enforces_bindings_and_cooldown(payment_db, monkeypatch) -> 
     assert miss3.ok is False
     assert len(api_calls) == calls_before + 1
 
-    # 4. Truly unclaimed order self-claim still works once.
+    # 4. Unclaimed order: /claim only submits a request; Owner approval grants once.
     outcome = await service.process_afdian_order(
         {
             "out_trade_no": "20261225UNCLAIMED1",
@@ -665,7 +665,33 @@ async def test_claim_enforces_bindings_and_cooldown(payment_db, monkeypatch) -> 
         target_scope=database.SCOPE_USER,
         target_id=1001,
     )
-    assert res1.ok is True and res1.credits_granted == 1600
+    assert res1.ok is True and res1.pending_review is True
+    assert res1.credits_granted == 0
+    assert await database.get_credit(database.SCOPE_USER, 1001) == 0
+
+    # A second claimant cannot overwrite the first request.
+    await memttlcache.delete("payment:claim_cd:2002")
+    steal = await service.claim_afdian_order_by_user(
+        out_trade_no="20261225UNCLAIMED1",
+        payer_user_id=2002,
+        target_scope=database.SCOPE_USER,
+        target_id=2002,
+    )
+    assert steal.ok is False
+    rec = await database.get_payment_record_by_external(
+        database.PROVIDER_AFDIAN, "20261225UNCLAIMED1"
+    )
+    assert rec is not None
+    assert rec.status == database.RECORD_STATUS_CREDITS_REVIEW
+    assert rec.target_id == 1001
+
+    approve = await service.owner_resolve_credits_review(rec.id, "approve")
+    assert approve.ok is True
+    assert await database.get_credit(database.SCOPE_USER, 1001) == 1600
+    again = await service.owner_resolve_credits_review(rec.id, "approve")
+    assert again.ok is False
+    assert await database.get_credit(database.SCOPE_USER, 1001) == 1600
+
     res2 = await service.claim_afdian_order_by_user(
         out_trade_no="20261225UNCLAIMED1",
         payer_user_id=1001,
@@ -674,6 +700,203 @@ async def test_claim_enforces_bindings_and_cooldown(payment_db, monkeypatch) -> 
     )
     assert res2.ok is False
     assert await database.get_credit(database.SCOPE_USER, 1001) == 1600
+
+    # 5. Fresh /claim of an unbound order (no webhook yet) also goes to review.
+    await memttlcache.delete("payment:claim_cd:2002")
+
+    async def fake_unbound(*, out_trade_no=None, page=1):
+        return [
+            {
+                "out_trade_no": "20261225FRESH01",
+                "status": 2,
+                "total_amount": "5.00",
+                "user_id": "afd_u3",
+                "custom_order_id": "",
+                "sku_detail": [{"sku_id": "sku_small", "count": 1}],
+                "remark": "123456789",  # bare number must not bind a user
+            }
+        ]
+
+    monkeypatch.setattr(afdian, "query_orders", fake_unbound)
+    fresh = await service.claim_afdian_order_by_user(
+        out_trade_no="20261225FRESH01",
+        payer_user_id=2002,
+        target_scope=database.SCOPE_USER,
+        target_id=2002,
+    )
+    assert fresh.ok is True and fresh.pending_review is True
+    assert await database.get_credit(database.SCOPE_USER, 2002) == 0
+    fresh_rec = await database.get_payment_record_by_external(
+        database.PROVIDER_AFDIAN, "20261225FRESH01"
+    )
+    assert fresh_rec is not None and fresh_rec.target_id == 2002
+    review_notices = [
+        txt for cid, txt, _ in fake_tg.sent if cid == 9999 and f"#{fresh_rec.id}" in txt
+    ]
+    assert len(review_notices) == 1
+    reject = await service.owner_resolve_credits_review(fresh_rec.id, "reject")
+    assert reject.ok is True
+    assert await database.get_credit(database.SCOPE_USER, 2002) == 0
+    fresh_rec = await database.get_payment_record_by_id(fresh_rec.id)
+    assert fresh_rec is not None and fresh_rec.status == database.RECORD_STATUS_IGNORED
+
+
+async def test_afdian_underpaid_order_and_remark_guards(payment_db, monkeypatch) -> None:
+    fake_tg = _FakeTgClient()
+    _enable_afdian(monkeypatch)
+    monkeypatch.setattr(app_config, "payment_purchase_praise_enabled", False)
+    monkeypatch.setattr(app_config, "owners", [9999])
+    monkeypatch.setattr(service, "_get_tg_client", lambda: fake_tg)
+
+    order, _ = await service.create_credits_order(
+        plan_id="medium",
+        provider=database.PROVIDER_AFDIAN,
+        payer_user_id=1001,
+        target_scope=database.SCOPE_USER,
+        target_id=1001,
+    )
+    # Paid less than the configured 13.90 (e.g. coupon) -> review, no credits.
+    outcome = await service.process_afdian_order(
+        {
+            "out_trade_no": "20261225UNDERPAID",
+            "status": 2,
+            "total_amount": "1.00",
+            "user_id": "afd_u1",
+            "custom_order_id": order.order_no,
+            "sku_detail": [{"sku_id": "sku_medium", "count": 1}],
+            "remark": "",
+        }
+    )
+    assert outcome == "credits_review"
+    assert await database.get_credit(database.SCOPE_USER, 1001) == 0
+    rec = await database.get_payment_record_by_external(
+        database.PROVIDER_AFDIAN, "20261225UNDERPAID"
+    )
+    assert rec is not None and rec.target_id == 1001
+    approved = await service.owner_resolve_credits_review(rec.id, "approve")
+    assert approved.ok is True
+    assert await database.get_credit(database.SCOPE_USER, 1001) == 8000
+    updated_order = await database.get_payment_order_by_no(order.order_no)
+    assert updated_order is not None
+    assert updated_order.status == database.ORDER_STATUS_FULFILLED
+
+    # Bare numeric remark no longer binds a user.
+    assert afdian.extract_order_binding({"remark": "123456789"}) == (None, None, None)
+
+    # Remark naming an unknown chat is not auto-fulfilled.
+    outcome2 = await service.process_afdian_order(
+        {
+            "out_trade_no": "20261225BADCHAT1",
+            "status": 2,
+            "total_amount": "5.00",
+            "user_id": "afd_u9",
+            "custom_order_id": "",
+            "sku_detail": [{"sku_id": "sku_small", "count": 1}],
+            "remark": "chat:-100777777777",
+        }
+    )
+    assert outcome2 == "unclaimed_credits"
+    assert await database.get_credit(database.SCOPE_CHAT, -100777777777) == 0
+
+    # Receipt delivery failures never propagate after credits are committed.
+    async def boom(**_kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(service, "_deliver_credits_receipt", boom)
+    outcome3 = await service.process_afdian_order(
+        {
+            "out_trade_no": "20261225RECEIPT1",
+            "status": 2,
+            "total_amount": "5.00",
+            "user_id": "afd_u1",
+            "custom_order_id": "",
+            "sku_detail": [{"sku_id": "sku_small", "count": 1}],
+            "remark": "tg:100100",
+        }
+    )
+    assert outcome3 == "fulfilled_credits"
+    assert await database.get_credit(database.SCOPE_USER, 100100) == 1600
+
+
+async def test_crypto_near_miss_amount_goes_to_review(payment_db, monkeypatch) -> None:
+    fake_tg = _FakeTgClient()
+    receive_evm = "0x1111111111111111111111111111111111111111"
+    monkeypatch.setattr(app_config, "payment_enabled", True)
+    monkeypatch.setattr(app_config, "payment_crypto_enabled", True)
+    monkeypatch.setattr(app_config, "payment_evm_address", receive_evm)
+    monkeypatch.setattr(app_config, "payment_evm_chains", ["base"])
+    monkeypatch.setattr(app_config, "payment_credit_plans", _sample_plans())
+    monkeypatch.setattr(app_config, "payment_purchase_praise_enabled", False)
+    monkeypatch.setattr(app_config, "owners", [9999])
+    monkeypatch.setattr(app_config, "sponsor_thanks_channel", "@kmua_channel")
+    monkeypatch.setattr(app_config, "sponsor_thanks_agent_enabled", False)
+    monkeypatch.setattr(service, "_get_tg_client", lambda: fake_tg)
+
+    order, _ = await service.create_credits_order(
+        plan_id="medium",
+        provider=database.PROVIDER_EVM_USDC,
+        chain="base",
+        payer_user_id=1001,
+        target_scope=database.SCOPE_USER,
+        target_id=1001,
+    )
+
+    def _tx(amount: str, n: int) -> crypto.CryptoTransfer:
+        return crypto.CryptoTransfer(
+            provider=database.PROVIDER_EVM_USDC,
+            chain="base",
+            currency="USDC",
+            tx_hash=f"0x{n:064x}",
+            log_index=0,
+            from_address="0x2222222222222222222222222222222222222222",
+            to_address=receive_evm,
+            amount=Decimal(amount),
+            tx_url=f"https://basescan.org/tx/0x{n:064x}",
+            block_or_ts=1,
+        )
+
+    # Paid the plan price without the unique suffix -> review, not a donation.
+    assert await service.process_crypto_transfer(_tx("1.99", 1)) == "credits_review"
+    rec = await database.get_payment_record_by_external(
+        database.PROVIDER_EVM_USDC, _tx("1.99", 1).external_tx_id
+    )
+    assert rec is not None
+    assert rec.status == database.RECORD_STATUS_CREDITS_REVIEW
+    assert rec.target_id == 1001 and rec.credits_granted == 8000
+    assert not any(cid == "@kmua_channel" for cid, _, _ in fake_tg.sent)
+    assert await database.get_credit(database.SCOPE_USER, 1001) == 0
+    assert (await service.owner_resolve_credits_review(rec.id, "approve")).ok
+    assert await database.get_credit(database.SCOPE_USER, 1001) == 8000
+
+    # Approval marks the candidate order fulfilled, so its suffix can't be reused.
+    approved_order = await database.get_payment_order_by_no(order.order_no)
+    assert approved_order is not None
+    assert approved_order.status == database.ORDER_STATUS_FULFILLED
+
+    # The exact suffixed amount of a pending order still auto-fulfills.
+    order2, _ = await service.create_credits_order(
+        plan_id="medium",
+        provider=database.PROVIDER_EVM_USDC,
+        chain="base",
+        payer_user_id=1001,
+        target_scope=database.SCOPE_USER,
+        target_id=1001,
+    )
+    assert (
+        await service.process_crypto_transfer(_tx(order2.expected_amount, 2))
+        == "fulfilled_credits"
+    )
+    assert await database.get_credit(database.SCOPE_USER, 1001) == 16000
+
+    # An amount far from any order price stays a donation.
+    assert await service.process_crypto_transfer(_tx("50", 3)) == "donation"
+
+
+def test_plan_id_fits_callback_budget() -> None:
+    with pytest.raises(pydantic.ValidationError):
+        PaymentCreditPlan(id="x" * 13, name="Too long", credits=1)
+    longest = f"pay_go:chat:-1009999999999999:{'x' * 12}:trc20_usdt:optimism"
+    assert len(longest.encode()) <= 64
 
 
 async def test_donation_sponsor_pagination_html_escape_failure_recovery_and_review_races(
@@ -1436,3 +1659,155 @@ async def test_plugin_callbacks_channel_availability_and_negative_int_parsing(
     cq_rev_ignore = _FakeCQ(9999, f"pay_review:ignore:{rec.id}")
     await payment_plugin.cb_pay_review(None, cq_rev_ignore)  # type: ignore[arg-type]
     assert len(edited) == 1 and edited[-1][1] is None
+
+
+async def test_evm_catchup_gap_notifies_owner_and_trc20_skips_malformed_rows(
+    payment_db, monkeypatch
+) -> None:
+    fake_tg = _FakeTgClient()
+    receive_evm = "0x1111111111111111111111111111111111111111"
+    receive_tron = "TReceiveAddr1111111111111111111111"
+    monkeypatch.setattr(app_config, "payment_enabled", True)
+    monkeypatch.setattr(app_config, "payment_crypto_enabled", True)
+    monkeypatch.setattr(app_config, "payment_evm_address", receive_evm)
+    monkeypatch.setattr(app_config, "payment_evm_chains", ["base"])
+    monkeypatch.setattr(app_config, "payment_trc20_address", receive_tron)
+    monkeypatch.setattr(app_config, "payment_afdian_enabled", False)
+    monkeypatch.setattr(app_config, "owners", [9999])
+    monkeypatch.setattr(service, "_get_tg_client", lambda: fake_tg)
+
+    base_chain = chains.EVM_USDC_CHAINS["base"]
+    cap = base_chain.max_block_span * 10
+    await database.set_payment_cursor("evm_usdc:base", "100")
+    head = 100 + cap + 1000 + (base_chain.confirmations - 1)
+
+    def rpc_handler(request: httpx.Request) -> httpx.Response:
+        method = json.loads(request.content.decode())["method"]
+        if method == "eth_blockNumber":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": hex(head)})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(rpc_handler)) as hc:
+        batches = await crypto.fetch_evm_usdc_chain_batches(base_chain, http_client=hc)
+    safe_head = head - (base_chain.confirmations - 1)
+    assert batches[0].skipped_range == (101, safe_head - cap - 1)
+    assert all(b.skipped_range is None for b in batches[1:])
+
+    monkeypatch.setattr(
+        crypto, "fetch_all_crypto_batches", lambda: asyncio.sleep(0, result=[batches])
+    )
+    await service.poll_payments_tick()
+    gap_notices = [txt for cid, txt, _ in fake_tg.sent if cid == 9999 and "跳过区块" in txt]
+    assert len(gap_notices) == 1
+    assert str(safe_head - cap - 1) in gap_notices[0]
+
+    # TRC20: a malformed row is skipped without failing the whole poll.
+    await database.set_payment_cursor("trc20_usdt:tron", "1000")
+
+    def tron_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "transaction_id": "badrow",
+                        "to": receive_tron,
+                        "from": "TFrom",
+                        "value": "1000000",
+                        "token_info": {"decimals": "not-a-number"},
+                        "block_timestamp": 2000,
+                    },
+                    {
+                        "transaction_id": "goodrow",
+                        "to": receive_tron,
+                        "from": "TFrom",
+                        "value": "2500000",
+                        "token_info": {"decimals": 6},
+                        "block_timestamp": 3000,
+                    },
+                ],
+                "meta": {},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(tron_handler)) as hc:
+        tron_batches = await crypto.fetch_trc20_usdt_batches(http_client=hc)
+    assert [t.tx_hash for t in tron_batches[0].transfers] == ["goodrow"]
+    assert tron_batches[0].transfers[0].amount == Decimal("2.5")
+
+
+async def test_plugin_claim_reply_order_error_and_credit_review_callback(
+    payment_db, monkeypatch
+) -> None:
+    _enable_afdian(monkeypatch)
+    monkeypatch.setattr(app_config, "owners", [9999])
+    replies: list[str] = []
+
+    class _Msg:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.from_user = SimpleNamespace(id=1001)
+
+        async def reply_text(self, text, **_kwargs):
+            replies.append(text)
+
+    async def fake_claim(**_kwargs):
+        return service.ClaimResult(True, "认领成功！已发放 +1,600 Credits。")
+
+    monkeypatch.setattr(service, "claim_afdian_order_by_user", fake_claim)
+    await payment_plugin.claim_command(None, _Msg("/claim 20261225ABCDEF"))  # type: ignore[arg-type]
+    assert replies == ["认领成功！已发放 +1,600 Credits。"]
+
+    answered: list[tuple[str, bool]] = []
+    edited: list[tuple[str, object]] = []
+
+    class _FakeMsg:
+        text = "card"
+
+        async def edit_text(self, text, **kwargs):
+            edited.append((text, kwargs.get("reply_markup")))
+
+    class _FakeCQ:
+        def __init__(self, uid: int, data: str) -> None:
+            self.from_user = SimpleNamespace(id=uid)
+            self.message = _FakeMsg()
+            self.data = data
+
+        async def answer(self, text="", show_alert=False):
+            answered.append((text, show_alert))
+
+    # Internal errors never leak raw exception text to users.
+    async def broken_order(**_kwargs):
+        raise RuntimeError("sqlite3.OperationalError: database is locked at /srv/db")
+
+    monkeypatch.setattr(service, "create_credits_order", broken_order)
+    await payment_plugin.cb_pay_go(
+        None, _FakeCQ(1001, "pay_go:user:1001:small:afdian:-")  # type: ignore[arg-type]
+    )
+    assert answered[-1] == ("创建订单失败，请稍后再试。", True)
+
+    # Only Owners may resolve credits reviews.
+    record, _ = await database.record_unclaimed_credits_payment(
+        provider=database.PROVIDER_AFDIAN,
+        external_tx_id="20261225CBREVIEW",
+        currency="CNY",
+        amount="5.00",
+        credits=1600,
+        status=database.RECORD_STATUS_CREDITS_REVIEW,
+        target_scope=database.SCOPE_USER,
+        target_id=2002,
+        payer_user_id=2002,
+    )
+    await payment_plugin.cb_pay_credit_review(
+        None, _FakeCQ(2002, f"pay_credit:approve:{record.id}")  # type: ignore[arg-type]
+    )
+    assert answered[-1][1] is True and "Owner" in answered[-1][0]
+    assert await database.get_credit(database.SCOPE_USER, 2002) == 0
+
+    monkeypatch.setattr(service, "_get_tg_client", lambda: _FakeTgClient())
+    monkeypatch.setattr(app_config, "payment_purchase_praise_enabled", False)
+    await payment_plugin.cb_pay_credit_review(
+        None, _FakeCQ(9999, f"pay_credit:approve:{record.id}")  # type: ignore[arg-type]
+    )
+    assert await database.get_credit(database.SCOPE_USER, 2002) == 1600
+    assert edited and edited[-1][1] is None
