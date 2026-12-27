@@ -1,4 +1,6 @@
 import json
+import re
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -71,6 +73,101 @@ class SearchConfig(pydantic.BaseModel):
     duckduckgo: SearchProviderConfig = pydantic.Field(
         default_factory=SearchProviderConfig
     )
+
+
+_PLAN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def _validate_price_str(value: Any, *, field_name: str) -> str:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a valid decimal price")
+    raw = str(value).strip()
+    if not raw:
+        raise ValueError(f"{field_name} must not be empty")
+    try:
+        dec = Decimal(raw)
+    except InvalidOperation as e:
+        raise ValueError(f"{field_name} must be a valid decimal price: {raw!r}") from e
+    if not dec.is_finite() or dec < 0:
+        raise ValueError(f"{field_name} must be a non-negative finite decimal: {raw!r}")
+    scaled = dec * Decimal(100)
+    if scaled != scaled.to_integral_value():
+        raise ValueError(f"{field_name} must have at most 2 decimal places: {raw!r}")
+    return f"{dec.quantize(Decimal('0.01')):.2f}"
+
+
+class PaymentCreditPlan(pydantic.BaseModel):
+    """One paid credits SKU offered via Afdian and/or crypto checkout."""
+
+    id: str
+    name: str
+    credits: int = pydantic.Field(gt=0)
+    cny_price: str = "0.00"
+    usd_price: str = "0.00"
+    afdian_sku_id: str = ""
+    afdian_plan_id: str = ""
+    afdian_url: str = ""
+
+    @pydantic.field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _PLAN_ID_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"PaymentCreditPlan.id must match [A-Za-z0-9_-]{{1,32}}: {value!r}"
+            )
+        return cleaned
+
+    @pydantic.field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("PaymentCreditPlan.name must not be empty")
+        return cleaned
+
+    @pydantic.field_validator("cny_price", "usd_price", mode="before")
+    @classmethod
+    def _validate_price(cls, value: Any, info: pydantic.ValidationInfo) -> str:
+        return _validate_price_str(value, field_name=str(info.field_name or "price"))
+
+    @pydantic.field_validator("afdian_sku_id", "afdian_plan_id", "afdian_url")
+    @classmethod
+    def _strip_optional_str(cls, value: str) -> str:
+        return value.strip()
+
+
+def _default_payment_credit_plans() -> list[PaymentCreditPlan]:
+    return [
+        PaymentCreditPlan(
+            id="small",
+            name="小杯",
+            credits=1600,
+            cny_price="5.00",
+            usd_price="0.70",
+        ),
+        PaymentCreditPlan(
+            id="medium",
+            name="中杯",
+            credits=8000,
+            cny_price="13.90",
+            usd_price="1.99",
+        ),
+        PaymentCreditPlan(
+            id="large",
+            name="大杯",
+            credits=24000,
+            cny_price="29.90",
+            usd_price="4.20",
+        ),
+        PaymentCreditPlan(
+            id="xlarge",
+            name="超大杯",
+            credits=64000,
+            cny_price="68.00",
+            usd_price="9.50",
+        ),
+    ]
 
 
 class _AppConfig(pydantic.BaseModel):
@@ -719,6 +816,95 @@ class _AppConfig(pydantic.BaseModel):
     # Silently skip proactive check-ins when remaining credits are below this floor.
     agent_proactive_min_remaining_credits: int = pydantic.Field(default=30, ge=0)
     agent_proactive_timeout: float = pydantic.Field(default=60.0, gt=0)
+
+    # Payments (paid credits SKUs) & uncompensated sponsor thanks automation.
+    payment_enabled: bool = False
+    payment_order_ttl_minutes: int = pydantic.Field(default=30, ge=5, le=180)
+    payment_poll_interval_seconds: int = pydantic.Field(default=30, ge=10, le=600)
+    payment_credit_plans: list[PaymentCreditPlan] = pydantic.Field(
+        default_factory=_default_payment_credit_plans
+    )
+    # Afdian (爱发电) integration: Webhook wake-up + query-order verification & polling.
+    payment_afdian_enabled: bool = False
+    payment_afdian_user_id: str = ""
+    payment_afdian_token: str = ""
+    payment_afdian_webhook_secret: str = ""
+    payment_afdian_profile_url: str = ""
+    payment_afdian_poll_interval_seconds: int = pydantic.Field(
+        default=120, ge=30, le=3600
+    )
+    # Crypto integration (read-only receive addresses, zero private keys).
+    payment_crypto_enabled: bool = False
+    payment_trc20_address: str = ""
+    payment_trc20_trongrid_api_key: str = ""
+    payment_trc20_usdt_contract: str = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+    payment_evm_address: str = ""
+    payment_evm_chains: list[str] = pydantic.Field(
+        default_factory=lambda: [
+            "base",
+            "arbitrum",
+            "optimism",
+            "polygon",
+            "ethereum",
+        ]
+    )
+    payment_evm_rpc_overrides: dict[str, str] = pydantic.Field(default_factory=dict)
+    payment_crypto_dust_threshold_usd: str = "0.01"
+    # Uncompensated sponsor channel acknowledgements (all amounts except spam/dust).
+    sponsor_thanks_channel: str = ""
+    sponsor_thanks_agent_enabled: bool = True
+    sponsor_thanks_rate_limit_window_seconds: int = pydantic.Field(
+        default=600, ge=60, le=86400
+    )
+    sponsor_thanks_rate_limit_max: int = pydantic.Field(default=2, ge=1, le=20)
+    # Proactive kmua praise sent to buyers immediately after paid credits arrive.
+    payment_purchase_praise_enabled: bool = True
+
+    @pydantic.field_validator("payment_credit_plans")
+    @classmethod
+    def _validate_credit_plans(
+        cls, plans: list[PaymentCreditPlan]
+    ) -> list[PaymentCreditPlan]:
+        seen_ids: set[str] = set()
+        seen_skus: set[str] = set()
+        seen_plans: set[str] = set()
+        for plan in plans:
+            if plan.id in seen_ids:
+                raise ValueError(f"Duplicate payment_credit_plans id: {plan.id!r}")
+            seen_ids.add(plan.id)
+            if plan.afdian_sku_id:
+                if plan.afdian_sku_id in seen_skus:
+                    raise ValueError(
+                        f"Duplicate payment_credit_plans afdian_sku_id: {plan.afdian_sku_id!r}"
+                    )
+                seen_skus.add(plan.afdian_sku_id)
+            elif plan.afdian_plan_id:
+                # Multiple SKU variants of the same Afdian shop item legitimately share
+                # one parent `afdian_plan_id`; enforce uniqueness only for standalone plans.
+                if plan.afdian_plan_id in seen_plans:
+                    raise ValueError(
+                        f"Duplicate payment_credit_plans afdian_plan_id: {plan.afdian_plan_id!r}"
+                    )
+                seen_plans.add(plan.afdian_plan_id)
+        return plans
+
+    @pydantic.field_validator("payment_crypto_dust_threshold_usd", mode="before")
+    @classmethod
+    def _validate_dust_threshold(cls, value: Any) -> str:
+        if isinstance(value, bool):
+            raise ValueError("payment_crypto_dust_threshold_usd must be a decimal")
+        raw = str(value).strip()
+        try:
+            dec = Decimal(raw)
+        except InvalidOperation as e:
+            raise ValueError(
+                f"payment_crypto_dust_threshold_usd must be a valid decimal: {raw!r}"
+            ) from e
+        if not dec.is_finite() or dec < 0:
+            raise ValueError(
+                f"payment_crypto_dust_threshold_usd must be non-negative: {raw!r}"
+            )
+        return raw
 
 
 class _InternalConfig(pydantic.BaseModel):
