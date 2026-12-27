@@ -7,8 +7,9 @@ delete one-shot or recurring (cron) scheduled prompts on behalf of the user.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
+import pyrogram.enums
 from pydantic_ai import RunContext
 from pydantic_ai.tools import ToolDefinition
 
@@ -105,6 +106,26 @@ async def _check_task_limits(
                     f"({chat_count}/{chat_limit}). "
                     "Delete or complete an existing task in this group first."
                 )
+    return None
+
+
+def _extract_forum_thread_id(message: Any) -> int | None:
+    """Return a non-General forum topic id (> 1), or None for non-forum chats."""
+    if message is None:
+        return None
+    chat = getattr(message, "chat", None)
+    is_forum = bool(
+        chat is not None
+        and (
+            getattr(chat, "type", None) == pyrogram.enums.ChatType.FORUM
+            or getattr(chat, "is_forum", False)
+        )
+    )
+    if not is_forum:
+        return None
+    thread_id = getattr(message, "message_thread_id", None)
+    if isinstance(thread_id, int) and thread_id > 1:
+        return thread_id
     return None
 
 
@@ -224,11 +245,7 @@ async def manage_scheduled_tasks(
         if max_runs is not None and max_runs < 1:
             return "Error: 'max_runs' must be at least 1."
 
-        thread_id = (
-            getattr(ctx.deps.message, "message_thread_id", None)
-            if ctx.deps.message is not None
-            else None
-        )
+        thread_id = _extract_forum_thread_id(ctx.deps.message)
         task = await database.create_scheduled_task(
             user_id=user_id,
             chat_id=chat_id,

@@ -1370,3 +1370,111 @@ async def test_group_prompt_hides_zero_message_id() -> None:
         fake_client, msg_real, [], None  # type: ignore[arg-type]
     )
     assert "消息 ID: 88" in str(prompt_real[0])
+
+
+async def test_scheduled_task_drops_non_forum_and_general_thread_id(
+    schedule_db, monkeypatch
+) -> None:
+    import pyrogram
+
+    monkeypatch.setattr(app_config, "agent_schedule_allow_groups", True)
+    future_iso = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
+
+    # Non-forum supergroup: even if message_thread_id were set, task must store None.
+    supergroup_chat = pyrogram.types.Chat(
+        id=-1009988, type=pyrogram.enums.ChatType.SUPERGROUP, title="普通群"
+    )
+    sg_ctx = SimpleNamespace(
+        deps=SimpleNamespace(
+            user_id=1001,
+            chat_id=-1009988,
+            is_group_chat=True,
+            message=SimpleNamespace(chat=supergroup_chat, message_thread_id=61238),
+        )
+    )
+    res_sg = await manage_scheduled_tasks(
+        sg_ctx,  # type: ignore[arg-type]
+        operation="create",
+        mode="agent",
+        title="普通群日报",
+        prompt="总结群聊",
+        schedule_type="once",
+        run_at=future_iso,
+    )
+    assert res_sg.startswith("Created scheduled task:")
+    sg_tasks = await agent_schedule.list_scheduled_tasks(1001, chat_id=-1009988)
+    assert len(sg_tasks) == 1
+    assert sg_tasks[0].thread_id is None
+
+    # Forum group General topic (id=1) stores None; custom topic (id=55) is kept.
+    forum_chat = pyrogram.types.Chat(
+        id=-1009989, type=pyrogram.enums.ChatType.FORUM, title="话题群", is_forum=True
+    )
+    general_ctx = SimpleNamespace(
+        deps=SimpleNamespace(
+            user_id=1001,
+            chat_id=-1009989,
+            is_group_chat=True,
+            message=SimpleNamespace(chat=forum_chat, message_thread_id=1),
+        )
+    )
+    topic_ctx = SimpleNamespace(
+        deps=SimpleNamespace(
+            user_id=1001,
+            chat_id=-1009989,
+            is_group_chat=True,
+            message=SimpleNamespace(chat=forum_chat, message_thread_id=55),
+        )
+    )
+    await manage_scheduled_tasks(
+        general_ctx,  # type: ignore[arg-type]
+        operation="create",
+        mode="agent",
+        title="综合话题日报",
+        prompt="总结群聊",
+        schedule_type="once",
+        run_at=future_iso,
+    )
+    await manage_scheduled_tasks(
+        topic_ctx,  # type: ignore[arg-type]
+        operation="create",
+        mode="agent",
+        title="专属话题日报",
+        prompt="总结群聊",
+        schedule_type="once",
+        run_at=future_iso,
+    )
+    forum_tasks = await agent_schedule.list_scheduled_tasks(1001, chat_id=-1009989)
+    assert [t.thread_id for t in forum_tasks] == [None, 55]
+
+    # _build_trigger_message drops stale thread_id in non-forum chats and keeps
+    # custom topic thread_id (> 1) in forum chats.
+    sent_kwargs: list[dict[str, object]] = []
+
+    class _SendClient:
+        async def send_message(self, _cid: int, _text: str, **kwargs):
+            sent_kwargs.append(dict(kwargs))
+            return SimpleNamespace(id=70010)
+
+    user = pyrogram.types.User(id=1001, first_name="Alice")
+    trigger_sg = scheduler._build_trigger_message(
+        client=_SendClient(),  # type: ignore[arg-type]
+        chat=supergroup_chat,
+        user=user,
+        text="trigger",
+        thread_id=61238,
+    )
+    assert trigger_sg.message_thread_id is None
+    await trigger_sg.reply_text("群晚报", message_thread_id=61238)
+    assert sent_kwargs[-1] == {}
+
+    trigger_forum = scheduler._build_trigger_message(
+        client=_SendClient(),  # type: ignore[arg-type]
+        chat=forum_chat,
+        user=user,
+        text="trigger",
+        thread_id=55,
+    )
+    assert trigger_forum.message_thread_id == 55
+    await trigger_forum.reply_text("话题晚报")
+    assert sent_kwargs[-1] == {"message_thread_id": 55}

@@ -81,6 +81,43 @@ def _get_chat_schedule_lock(chat_id: int) -> asyncio.Lock:
     return lock
 
 
+def _is_forum_chat(chat: Any) -> bool:
+    """Return True only when `chat` is a Telegram forum supergroup."""
+    if chat is None:
+        return False
+    return bool(
+        getattr(chat, "type", None) == pyrogram.enums.ChatType.FORUM
+        or getattr(chat, "is_forum", False)
+    )
+
+
+def _normalize_forum_thread_id(thread_id: int | None, chat: Any) -> int | None:
+    """Keep `thread_id` only for non-General topics (> 1) in a forum chat.
+
+    Kurigram converts `message_thread_id` into `InputReplyToMessage(reply_to_msg_id=...)`,
+    so passing a thread id in a non-forum chat (or General topic id 1) would turn
+    a scheduled broadcast into an unexpected reply to another message.
+    """
+    if not _is_forum_chat(chat):
+        return None
+    if isinstance(thread_id, int) and thread_id > 1:
+        return thread_id
+    return None
+
+
+async def _resolve_send_thread_id(
+    client: PyrogramClient, chat_id: int, thread_id: int | None
+) -> int | None:
+    """Best-effort check that a stored `thread_id` still targets a forum topic."""
+    if not isinstance(thread_id, int) or thread_id <= 1:
+        return None
+    try:
+        chat = await client.get_chat(chat_id)
+    except Exception:
+        return thread_id
+    return _normalize_forum_thread_id(thread_id, chat)
+
+
 def _build_trigger_message(
     *,
     client: PyrogramClient,
@@ -97,6 +134,7 @@ def _build_trigger_message(
     `reply_parameters`, and `ephemeral_message_parameters`) while tracking
     permanent Telegram delivery errors for auto-pause handling.
     """
+    effective_thread = _normalize_forum_thread_id(thread_id, chat)
     message = tg_types.Message(
         id=0,
         chat=chat,
@@ -104,7 +142,7 @@ def _build_trigger_message(
         sender_chat=chat if is_pseudo_user else None,
         text=text,
         date=datetime.now(UTC),
-        message_thread_id=thread_id,
+        message_thread_id=effective_thread,
     )
     message._client = client
     setattr(message, "_schedule_unreachable", False)
@@ -114,7 +152,9 @@ def _build_trigger_message(
         send_kwargs.pop("quote", None)
         send_kwargs.pop("reply_parameters", None)
         send_kwargs.pop("ephemeral_message_parameters", None)
-        thread = send_kwargs.pop("message_thread_id", self.message_thread_id)
+        thread = _normalize_forum_thread_id(
+            send_kwargs.pop("message_thread_id", self.message_thread_id), chat
+        )
         if thread is not None:
             send_kwargs["message_thread_id"] = thread
         try:
@@ -241,8 +281,9 @@ async def _deliver_scheduled_output(
     if creator_label:
         full_md += f"\n\n_由 {creator_label} 设定_"
     kwargs: dict[str, Any] = {}
-    if thread_id is not None:
-        kwargs["message_thread_id"] = thread_id
+    effective_thread = await _resolve_send_thread_id(client, chat_id, thread_id)
+    if effective_thread is not None:
+        kwargs["message_thread_id"] = effective_thread
 
     for plain, entities in convert_md_chunks(full_md):
         sent: Any = None
@@ -272,8 +313,9 @@ async def _notify_paused(
     from kmua.bot.client import client
 
     kwargs: dict[str, Any] = {"parse_mode": pyrogram.enums.ParseMode.HTML}
-    if thread_id is not None:
-        kwargs["message_thread_id"] = thread_id
+    effective_thread = await _resolve_send_thread_id(client, chat_id, thread_id)
+    if effective_thread is not None:
+        kwargs["message_thread_id"] = effective_thread
     try:
         await client.send_message(
             chat_id,
@@ -545,12 +587,15 @@ async def execute_scheduled_task(
                             )
 
                         prompt_text = build_scheduled_prompt(task, ran_at)
+                        effective_thread_id = _normalize_forum_thread_id(
+                            task.thread_id, chat
+                        )
                         trigger_msg = _build_trigger_message(
                             client=client,
                             chat=chat,
                             user=user,
                             text=prompt_text,
-                            thread_id=task.thread_id,
+                            thread_id=effective_thread_id,
                             is_pseudo_user=task.user_id in quota.PSEUDO_USER_IDS,
                         )
                         # Group and recurring cron tasks run stateless so the
