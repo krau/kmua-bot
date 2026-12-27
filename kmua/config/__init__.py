@@ -670,6 +670,13 @@ class _AppConfig(pydantic.BaseModel):
     # 语录猜作者小游戏 (/qquiz) 奖励与每日领奖次数上限
     coin_qquiz_reward: int = pydantic.Field(default=70, ge=0)
     coin_qquiz_daily_limit: int = pydantic.Field(default=5, ge=0)
+    # 温室寻花小游戏 (/garden, 仅私聊) 每日领奖局数上限
+    coin_garden_daily_limit: int = pydantic.Field(default=3, ge=0)
+    # 少数派二选一小游戏 (/votegame, 仅群聊) 奖励与投票参数
+    coin_vote_reward: int = pydantic.Field(default=100, ge=0)
+    coin_vote_daily_limit: int = pydantic.Field(default=3, ge=0)
+    coin_vote_min_voters: int = pydantic.Field(default=4, ge=2)
+    coin_vote_duration_seconds: int = pydantic.Field(default=3600, ge=30, le=86400)
 
     # RSS subscription push.
     #

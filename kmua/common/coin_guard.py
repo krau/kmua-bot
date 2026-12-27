@@ -111,12 +111,12 @@ async def is_group_eligible_for_coins(chat_id: int | None) -> bool:
     return count >= min_members
 
 
-async def reserve_once_key(key: str, ttl: int) -> bool:
+async def reserve_once_key(key: str, ttl: int, value: object = True) -> bool:
     """Atomically claim a one-shot key; returns True only on the first caller."""
     async with _guard_lock():
         if await memttlcache.get(key):
             return False
-        await memttlcache.set(key, True, ttl=ttl)
+        await memttlcache.set(key, value, ttl=ttl)
         return True
 
 
