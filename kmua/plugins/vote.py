@@ -454,7 +454,7 @@ async def _generate_topic_with_ai(
             timeout=_AI_GEN_TIMEOUT,
         )
         try:
-            await quota.settle(subject, result.usage())
+            await quota.settle(subject, result.usage)
         except Exception as e:
             logger.debug(f"vote: quota settle failed for chat {chat_id}: {e}")
         return _normalize_topic(result.output)
