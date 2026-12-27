@@ -1171,6 +1171,14 @@ async def poll_payments_tick() -> None:
                         await database.set_payment_cursor(
                             batch.cursor_key, batch.next_cursor
                         )
+                    if batch.skipped_range is not None:
+                        await _notify_owners(
+                            "⚠️ <b>链上轮询落后过多，已跳过部分区块</b>\n"
+                            f"• 游标：<code>{html.escape(batch.cursor_key)}</code>\n"
+                            f"• 跳过区块：<code>{batch.skipped_range[0]}</code> - "
+                            f"<code>{batch.skipped_range[1]}</code>\n"
+                            "这段区间内的转账不会自动处理，请在区块浏览器手动对账。"
+                        )
 
 
 def format_evm_chain_label(chain_key: str) -> str:

@@ -66,6 +66,8 @@ class CryptoPollBatch:
     cursor_key: str
     next_cursor: str | None
     transfers: list[CryptoTransfer]
+    # Block range `(from, to)` skipped by the catch-up cap; needs manual reconciliation.
+    skipped_range: tuple[int, int] | None = None
 
 
 async def fetch_trc20_usdt_batches(
@@ -175,12 +177,15 @@ async def fetch_trc20_usdt_batches(
         token_info = (
             row.get("token_info") if isinstance(row.get("token_info"), dict) else {}
         )
-        decimals = int(token_info.get("decimals", TRC20_USDT_DECIMALS))
         try:
+            decimals = int(token_info.get("decimals", TRC20_USDT_DECIMALS))
             amount = units_to_decimal(row.get("value", "0"), decimals=decimals)
-        except Exception:
+            ts = int(row.get("block_timestamp") or 0)
+        except (TypeError, ValueError, ArithmeticError):
+            logger.warning(
+                f"payments: skipping malformed TronGrid row for tx {tx_hash}"
+            )
             continue
-        ts = int(row.get("block_timestamp") or 0)
         if ts > max_ts:
             max_ts = ts
         if amount < dust_floor:
@@ -290,12 +295,16 @@ async def fetch_evm_usdc_chain_batches(
 
         start_block = last_block + 1
         max_total_blocks = chain.max_block_span * 10
+        skipped_range: tuple[int, int] | None = None
         if safe_head - start_block > max_total_blocks:
+            new_start = safe_head - max_total_blocks
+            skipped_range = (start_block, new_start - 1)
             logger.warning(
                 f"payments: {chain.key} lag ({safe_head - start_block} blocks) exceeds catch-up "
-                f"cap; advancing start block"
+                f"cap; skipping blocks {skipped_range[0]}-{skipped_range[1]} "
+                "(manual reconciliation required)"
             )
-            start_block = safe_head - max_total_blocks
+            start_block = new_start
 
         to_topic = pad_evm_address_topic(receive_addr)
         dust_floor = dust_threshold_decimal()
@@ -371,6 +380,8 @@ async def fetch_evm_usdc_chain_batches(
                     cursor_key=cursor_key,
                     next_cursor=str(end),
                     transfers=chunk_transfers,
+                    # Report the gap once, with the first chunk that commits past it.
+                    skipped_range=skipped_range if not batches else None,
                 )
             )
             cur = end + 1
