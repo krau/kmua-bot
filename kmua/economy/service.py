@@ -64,7 +64,7 @@ DAILY_QUEST_DEFS: dict[str, QuestDef] = {
     "qquiz_win": QuestDef(
         key="qquiz_win",
         title="猜中 1 道语录",
-        hint="发 /qquiz 玩一局语录猜猜看",
+        hint="在群里发 /qquiz 玩一局语录猜猜看",
         target=1,
         reward=150,
     ),

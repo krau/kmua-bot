@@ -1,4 +1,4 @@
-"""Group & DM Quote Author Guessing Quiz (/qquiz) — opt-in active coin earning."""
+"""Group-only Quote Author Guessing Quiz (/qquiz) — opt-in active coin earning."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pyrogram import enums, errors, filters, types
 from pyrogram.client import Client as PyrogramClient
 
 from kmua import common, database
+from kmua import enums as kmua_enums
 from kmua.common import coin_guard
 from kmua.config import app_config
 from kmua.economy import service as economy_service
@@ -20,12 +21,27 @@ from . import utils
 
 _QUIZ_ROUND_PREFIX = "qquiz:round:"
 _QUIZ_CHAT_CD_PREFIX = "qquiz:chat_cd:"
-_QUIZ_USER_CD_PREFIX = "qquiz:user_cd:"
 _QUIZ_DAILY_FMT = "user:{user_id}:qquiz_coins:{day}"
 _QUIZ_ROUND_TTL = 120
 _QUIZ_GROUP_COOLDOWN = 15
-_QUIZ_DM_COOLDOWN = 5
 _OPTION_LETTERS = ("A", "B", "C", "D")
+_SYSTEM_USER_IDS = frozenset(
+    {
+        kmua_enums.ChatID.ANONYMOUS_ADMIN,
+        kmua_enums.ChatID.SERVICE_CHAT,
+        kmua_enums.ChatID.FAKE_CHANNEL,
+    }
+)
+
+
+def _is_human_tg_user(user: types.User | None) -> bool:
+    return bool(
+        user is not None
+        and not user.is_bot
+        and user.id is not None
+        and user.id > 0
+        and user.id not in _SYSTEM_USER_IDS
+    )
 
 _QUIZ_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, asyncio.Lock
@@ -85,41 +101,28 @@ async def _grant_qquiz_reward(user_id: int, source_chat_id: int) -> int:
     return await coin_guard.grant_activity_coins(user_id, reward)
 
 
-@PyrogramClient.on_message(filters.command("qquiz"), group=0)
+@PyrogramClient.on_message(filters.command("qquiz") & filters.group, group=0)
 async def start_quote_quiz(client: PyrogramClient, message: types.Message) -> None:
     del client
     user = message.from_user
     chat = message.chat
-    if user is None or chat is None or user.id is None or chat.id is None:
+    if not _is_human_tg_user(user) or chat is None or chat.id is None:
         return
-    if user.is_bot or user.id <= 0:
+    if chat.type == enums.ChatType.PRIVATE:
         return
+    assert user is not None and user.id is not None
 
-    is_private = chat.type == enums.ChatType.PRIVATE
-    if is_private:
-        cd_key = f"{_QUIZ_USER_CD_PREFIX}{user.id}"
-        if not await coin_guard.reserve_once_key(cd_key, _QUIZ_DM_COOLDOWN):
-            await message.reply_text("出题太快啦，稍等几秒再来一局~")
-            return
-        candidate = await database.get_user_quote_quiz_candidates(user.id)
-        if candidate is None:
-            await common.memttlcache.delete(cd_key)
-            await message.reply_text(
-                "你所在的群里暂时还没有足够的文字语录（至少需要 4 位不同群友的语录）哦，去群里用 /q 多收集几条吧！"
-            )
-            return
-    else:
-        cd_key = f"{_QUIZ_CHAT_CD_PREFIX}{chat.id}"
-        if not await coin_guard.reserve_once_key(cd_key, _QUIZ_GROUP_COOLDOWN):
-            await message.reply_text("本群刚开过一局语录猜猜，稍等几秒再开新题~")
-            return
-        candidate = await database.get_chat_quote_quiz_candidates(chat.id)
-        if candidate is None:
-            await common.memttlcache.delete(cd_key)
-            await message.reply_text(
-                "本群文字语录还不够玩猜作者（至少需要 4 位不同群友的文字语录）哦，先用 /q 多收集几条吧！"
-            )
-            return
+    cd_key = f"{_QUIZ_CHAT_CD_PREFIX}{chat.id}"
+    if not await coin_guard.reserve_once_key(cd_key, _QUIZ_GROUP_COOLDOWN):
+        await message.reply_text("本群刚开过一局语录猜猜，稍等几秒再开新题~")
+        return
+    candidate = await database.get_chat_quote_quiz_candidates(chat.id)
+    if candidate is None:
+        await common.memttlcache.delete(cd_key)
+        await message.reply_text(
+            "本群文字语录还不够玩猜作者（至少需要 4 位不同群友的文字语录）哦，先用 /q 多收集几条吧！"
+        )
+        return
 
     quote, authors = candidate
     assert quote.text is not None
@@ -142,7 +145,6 @@ async def start_quote_quiz(client: PyrogramClient, message: types.Message) -> No
         "solved": False,
         "guessed_users": [],
         "initiator_id": user.id,
-        "is_private": is_private,
     }
     await common.memttlcache.set(
         f"{_QUIZ_ROUND_PREFIX}{token}", round_data, ttl=_QUIZ_ROUND_TTL
@@ -178,8 +180,9 @@ async def handle_quote_quiz_answer(
 ) -> None:
     del client
     user = callback_query.from_user
-    if user is None or user.id is None or user.is_bot or user.id <= 0:
+    if not _is_human_tg_user(user):
         return
+    assert user is not None and user.id is not None
     data = str(callback_query.data or "")
     parts = data.split(":")
     if len(parts) != 3:
@@ -188,6 +191,14 @@ async def handle_quote_quiz_answer(
     try:
         choice_idx = int(parts[2])
     except ValueError:
+        return
+
+    cb_chat = getattr(getattr(callback_query, "message", None), "chat", None)
+    if cb_chat is None or cb_chat.type == enums.ChatType.PRIVATE:
+        try:
+            await callback_query.answer("语录猜猜看只能在群里玩哦", show_alert=True)
+        except errors.BadRequest:
+            pass
         return
 
     round_key = f"{_QUIZ_ROUND_PREFIX}{token}"
@@ -202,8 +213,8 @@ async def handle_quote_quiz_answer(
             reject_toast = ("这局语录猜猜已过期，发 /qquiz 再开一局吧~", True)
         elif round_data.get("solved"):
             reject_toast = ("这题已经揭晓答案啦~", False)
-        elif round_data.get("is_private") and user.id != round_data.get("initiator_id"):
-            reject_toast = ("这不是你的题目哦", True)
+        elif cb_chat.id != round_data.get("chat_id"):
+            reject_toast = ("请在原群聊中参与答题哦", True)
         else:
             guessed: list[int] = list(round_data.get("guessed_users") or [])
             if user.id in guessed:
@@ -212,7 +223,7 @@ async def handle_quote_quiz_answer(
                 guessed.append(user.id)
                 round_data["guessed_users"] = guessed
                 is_correct = choice_idx == int(round_data.get("correct_idx", -1))
-                if is_correct or round_data.get("is_private"):
+                if is_correct:
                     round_data["solved"] = True
                 await common.memttlcache.set(
                     round_key, round_data, ttl=_QUIZ_ROUND_TTL
@@ -220,7 +231,10 @@ async def handle_quote_quiz_answer(
                 round_snapshot = dict(round_data)
 
     if reject_toast is not None:
-        await callback_query.answer(reject_toast[0], show_alert=reject_toast[1])
+        try:
+            await callback_query.answer(reject_toast[0], show_alert=reject_toast[1])
+        except errors.BadRequest:
+            pass
         return
 
     correct_name = html.escape(str(round_snapshot.get("correct_name") or "未知"))
@@ -235,21 +249,15 @@ async def handle_quote_quiz_answer(
     )
 
     if not is_correct:
-        if round_snapshot.get("is_private"):
-            await callback_query.answer("猜错啦~", show_alert=False)
-            try:
-                await callback_query.edit_message_text(
-                    f"❌ <b>猜错啦！</b>\n"
-                    f"<blockquote>{quote_text}</blockquote>\n"
-                    f"正确答案是：<b>{correct_name}</b>",
-                    parse_mode=enums.ParseMode.HTML,
-                    reply_markup=link_markup,
-                )
-            except (errors.MessageNotModified, errors.BadRequest):
-                pass
-        else:
+        try:
             await callback_query.answer("❌ 猜错啦！这句不是 ta 说的~", show_alert=False)
+        except errors.BadRequest:
+            pass
         return
+
+    # Ensure winner is persisted before granting coins/quests/milestones.
+    if not await database.get_user_by_id(user.id):
+        await database.upsert_user(user)
 
     # Winner! Only count towards coins, quest, and milestone in coin-eligible groups.
     source_chat_id = int(round_snapshot.get("chat_id") or 0)
@@ -269,7 +277,10 @@ async def handle_quote_quiz_answer(
         reward_line = ""
         toast = "猜对啦！"
 
-    await callback_query.answer(toast, show_alert=False)
+    try:
+        await callback_query.answer(toast, show_alert=False)
+    except errors.BadRequest:
+        pass
     try:
         await callback_query.edit_message_text(
             f"🎉 <b>{winner_name} 猜对啦！</b>{reward_line}\n"
