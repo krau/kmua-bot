@@ -675,7 +675,11 @@ class _AppConfig(pydantic.BaseModel):
     # 少数派二选一小游戏 (/votegame, 仅群聊) 奖励与投票参数
     coin_vote_reward: int = pydantic.Field(default=100, ge=0)
     coin_vote_daily_limit: int = pydantic.Field(default=3, ge=0)
+    coin_vote_chat_reward_daily_limit: int = pydantic.Field(default=6, ge=0)
+    coin_vote_user_start_daily_limit: int = pydantic.Field(default=5, ge=0)
+    coin_vote_max_active_per_chat: int = pydantic.Field(default=3, ge=1, le=10)
     coin_vote_min_voters: int = pydantic.Field(default=4, ge=2)
+    coin_vote_min_member_age_hours: int = pydantic.Field(default=24, ge=0)
     coin_vote_duration_seconds: int = pydantic.Field(default=3600, ge=30, le=86400)
 
     # RSS subscription push.
