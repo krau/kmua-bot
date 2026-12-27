@@ -7,6 +7,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -24,7 +25,6 @@ _ORDER_NO_RE = re.compile(
 )
 _TG_CHAT_BIND_RE = re.compile(r"(?:chat|group)\s*[:=：]\s*(-\d{6,})", re.IGNORECASE)
 _TG_USER_BIND_RE = re.compile(r"(?:tg|uid|user)\s*[:=：]\s*(\d{5,})", re.IGNORECASE)
-_BARE_TG_ID_RE = re.compile(r"^\s*(\d{6,14})\s*$")
 
 _SPONSOR_NAME_TTL = 3600
 _MAX_SPONSOR_PAGES = 20
@@ -35,6 +35,15 @@ class AfdianOrderClassification:
     is_credits_purchase: bool
     total_credits: int
     matched_plans: tuple[tuple[str, int], ...]  # ((plan_name, count), ...)
+    # Sum of configured `cny_price * count`; compared against the paid amount.
+    expected_cny: Decimal = Decimal("0")
+
+
+def _price_dec(raw: str) -> Decimal:
+    try:
+        return Decimal(str(raw).strip())
+    except InvalidOperation:
+        return Decimal("0")
 
 
 def sign_afdian_request(
@@ -175,6 +184,7 @@ def classify_afdian_order(
     sku_detail = order.get("sku_detail")
     matched: list[tuple[str, int]] = []
     total_credits = 0
+    expected_cny = Decimal("0")
 
     if isinstance(sku_detail, list) and sku_detail:
         for item in sku_detail:
@@ -188,12 +198,14 @@ def classify_afdian_order(
                 except (TypeError, ValueError):
                     count = 1
                 total_credits += plan.credits * count
+                expected_cny += _price_dec(plan.cny_price) * count
                 matched.append((plan.name, count))
         if matched:
             return AfdianOrderClassification(
                 is_credits_purchase=True,
                 total_credits=total_credits,
                 matched_plans=tuple(matched),
+                expected_cny=expected_cny,
             )
 
     plan_id = str(order.get("plan_id") or "").strip()
@@ -207,6 +219,7 @@ def classify_afdian_order(
             is_credits_purchase=True,
             total_credits=plan.credits * months,
             matched_plans=((plan.name, months),),
+            expected_cny=_price_dec(plan.cny_price) * months,
         )
 
     return AfdianOrderClassification(
@@ -217,7 +230,12 @@ def classify_afdian_order(
 def extract_order_binding(
     order: dict[str, Any],
 ) -> tuple[str | None, int | None, int | None]:
-    """Extract `(order_no, tg_user_id, tg_chat_id)` from `custom_order_id` or `remark`."""
+    """Extract `(order_no, tg_user_id, tg_chat_id)` from `custom_order_id` or `remark`.
+
+    Only explicit `tg:`/`uid:`/`user:` and `chat:`/`group:` prefixes bind a
+    Telegram target; bare numbers in a remark are ignored so a casual note can
+    never route credits to a stranger's account.
+    """
     custom_id = str(order.get("custom_order_id") or "").strip()
     remark = str(order.get("remark") or "").strip()
 
@@ -239,8 +257,6 @@ def extract_order_binding(
         mu = _TG_USER_BIND_RE.search(remark)
         if mu:
             tg_user_id = int(mu.group(1))
-        elif _BARE_TG_ID_RE.match(remark):
-            tg_user_id = int(remark)
 
     return order_no, tg_user_id, tg_chat_id
 

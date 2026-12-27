@@ -233,7 +233,7 @@ async def claim_command(client: Client, message: Message) -> None:
     if not args:
         await message.reply_text(
             "用法：<code>/claim &lt;爱发电订单号&gt; [群ID]</code>\n"
-            "如果你没有通过 /buy 下单而直接在爱发电购买了额度商品，可凭爱发电订单号在此自助领取；"
+            "如果你没有通过 /buy 下单而直接在爱发电购买了额度商品，可凭爱发电订单号在此提交认领（需管理员确认后发放）；"
             "加上群 ID（如 <code>-100123456</code>）可直接充进对应群聊共享池。",
             parse_mode=ParseMode.HTML,
         )
@@ -485,6 +485,36 @@ async def cb_pay_cancel(client: Client, cq: CallbackQuery) -> None:
         await cq.answer("已取消")
     else:
         await cq.answer("订单已结束或无法取消。", show_alert=True)
+
+
+@Client.on_callback_query(filters.regex(r"^pay_credit:(approve|reject):(\d+)$"))
+async def cb_pay_credit_review(client: Client, cq: CallbackQuery) -> None:
+    if not cq.from_user or not cq.message or not cq.data:
+        return
+    if cq.from_user.id not in app_config.owners:
+        await cq.answer("仅 Owner 可操作。", show_alert=True)
+        return
+    _, action, raw_id = cq.data.split(":")
+    record_id = int(raw_id)
+    try:
+        result = await payment_service.owner_resolve_credits_review(record_id, action)
+    except Exception as e:
+        logger.warning(
+            f"payments: owner credits review {action} on #{record_id} failed: "
+            f"{e.__class__.__name__}: {e}"
+        )
+        await cq.answer(f"处理失败: {e.__class__.__name__}", show_alert=True)
+        return
+    if result.ok or result.finalized:
+        prefix = "✅" if result.ok else "ℹ️"
+        await _safe_edit_text(
+            cq.message,
+            f"{cq.message.text or ''}\n\n—\n{prefix} 处理结果：{result.message}",
+            reply_markup=None,
+        )
+        await cq.answer(result.message[:180])
+    else:
+        await cq.answer(result.message[:180], show_alert=True)
 
 
 @Client.on_callback_query(

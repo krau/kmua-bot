@@ -1270,7 +1270,7 @@ class PaymentRecord(Base):
     chain: Mapped[str | None] = mapped_column(String(24), nullable=True)
     # "credits" (paid SKU purchase) | "donation" (uncompensated sponsorship)
     purpose: Mapped[str] = mapped_column(String(16), nullable=False)
-    # "fulfilled" | "unclaimed" | "pending_review" | "ignored"
+    # "fulfilled" | "unclaimed" | "credits_review" | "pending_review" | "publishing" | "ignored"
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     currency: Mapped[str] = mapped_column(String(16), nullable=False)
     amount: Mapped[str] = mapped_column(String(32), nullable=False)

@@ -33,6 +33,8 @@ ORDER_STATUS_CANCELLED = "cancelled"
 RECORD_STATUS_FULFILLED = "fulfilled"
 RECORD_STATUS_UNCLAIMED = "unclaimed"
 RECORD_STATUS_PENDING_REVIEW = "pending_review"
+# Credits purchase whose recipient or amount needs Owner confirmation before granting.
+RECORD_STATUS_CREDITS_REVIEW = "credits_review"
 RECORD_STATUS_PUBLISHING = "publishing"
 RECORD_STATUS_IGNORED = "ignored"
 
@@ -338,6 +340,55 @@ async def find_matching_pending_crypto_order(
     )
 
 
+@with_session
+async def find_recent_crypto_orders_near_amount(
+    *,
+    provider: str,
+    chain: str,
+    amount_str: str,
+    tolerance: str = "0.10",
+    lookback_hours: int = 24,
+    session: AsyncSession | None = None,
+) -> list[PaymentOrder]:
+    """Find recent orders on this chain whose base price is within `tolerance` of `amount_str`.
+
+    Used to spot buyers who paid the plan price without the unique suffix, a
+    sub-precision amount, or after the grace window, so the transfer goes to
+    Owner review instead of silently becoming a donation.
+    """
+    assert session is not None
+    try:
+        amount = Decimal(str(amount_str))
+        tol = Decimal(tolerance)
+    except InvalidOperation:
+        return []
+    cutoff = _utc_now() - timedelta(hours=lookback_hours)
+    rows = (
+        await session.scalars(
+            sqlalchemy.select(PaymentOrder)
+            .where(
+                PaymentOrder.provider == provider,
+                PaymentOrder.chain == chain,
+                PaymentOrder.status.in_(
+                    (ORDER_STATUS_PENDING, ORDER_STATUS_EXPIRED, ORDER_STATUS_CANCELLED)
+                ),
+                PaymentOrder.created_at >= cutoff,
+            )
+            .order_by(PaymentOrder.id.desc())
+            .limit(200)
+        )
+    ).all()
+    out: list[PaymentOrder] = []
+    for row in rows:
+        try:
+            expected = Decimal(row.expected_amount)
+        except InvalidOperation:
+            continue
+        if abs(expected - amount) <= tol:
+            out.append(row)
+    return out
+
+
 @with_tx
 async def cancel_payment_order(
     order_no: str, payer_user_id: int, session: AsyncSession | None = None
@@ -450,6 +501,10 @@ async def record_unclaimed_credits_payment(
     amount: str,
     credits: int,
     chain: str | None = None,
+    status: str = RECORD_STATUS_UNCLAIMED,
+    target_scope: str | None = None,
+    target_id: int | None = None,
+    payer_user_id: int | None = None,
     source_id: str | None = None,
     donor_name: str | None = None,
     donor_note: str | None = None,
@@ -457,7 +512,11 @@ async def record_unclaimed_credits_payment(
     raw_meta: dict[str, Any] | None = None,
     session: AsyncSession | None = None,
 ) -> tuple[PaymentRecord, bool]:
-    """Store a verified credits purchase whose Telegram recipient is not yet bound."""
+    """Store a verified credits purchase without granting credits yet.
+
+    `status` is `unclaimed` (no recipient bound) or `credits_review` (recipient or
+    amount needs Owner confirmation; a suggested target may be attached).
+    """
     assert session is not None
     existing = await session.scalar(
         sqlalchemy.select(PaymentRecord).where(
@@ -473,10 +532,13 @@ async def record_unclaimed_credits_payment(
         external_tx_id=_clip(external_tx_id, 160) or external_tx_id,
         chain=chain,
         purpose=PURPOSE_CREDITS,
-        status=RECORD_STATUS_UNCLAIMED,
+        status=status,
         currency=currency,
         amount=_clip(amount, 32) or "0.00",
         credits_granted=credits,
+        target_scope=target_scope,
+        target_id=target_id,
+        payer_user_id=payer_user_id,
         source_id=_clip(source_id, 128),
         donor_name=_clip(donor_name, 128),
         donor_note=_clip(donor_note, 256),
@@ -506,9 +568,11 @@ async def claim_unclaimed_credits_record(
     target_scope: str,
     target_id: int,
     payer_user_id: int,
+    from_statuses: tuple[str, ...] = (RECORD_STATUS_UNCLAIMED,),
+    order_no: str | None = None,
     session: AsyncSession | None = None,
 ) -> tuple[PaymentRecord | None, bool, int]:
-    """Atomically claim an `unclaimed` credits record and grant its credits.
+    """Atomically move a credits record in `from_statuses` to fulfilled and grant credits.
 
     Returns `(record, claimed_now, new_balance)`.
     """
@@ -521,14 +585,14 @@ async def claim_unclaimed_credits_record(
     )
     if record is None:
         return None, False, 0
-    if record.purpose != PURPOSE_CREDITS or record.status != RECORD_STATUS_UNCLAIMED:
+    if record.purpose != PURPOSE_CREDITS or record.status not in from_statuses:
         return record, False, 0
 
     result = await session.execute(
         sqlalchemy.update(PaymentRecord)
         .where(
             PaymentRecord.id == record.id,
-            PaymentRecord.status == RECORD_STATUS_UNCLAIMED,
+            PaymentRecord.status.in_(from_statuses),
         )
         .values(
             status=RECORD_STATUS_FULFILLED,
@@ -550,8 +614,75 @@ async def claim_unclaimed_credits_record(
         ref=f"{provider}:{external_tx_id}",
         session=session,
     )
+    if order_no:
+        await session.execute(
+            sqlalchemy.update(PaymentOrder)
+            .where(PaymentOrder.order_no == order_no)
+            .values(status=ORDER_STATUS_FULFILLED, payment_record_id=record.id)
+            .execution_options(synchronize_session=False)
+        )
     await session.refresh(record)
     return record, True, new_balance
+
+
+@with_tx
+async def set_credits_record_claim(
+    *,
+    record_id: int,
+    target_scope: str,
+    target_id: int,
+    payer_user_id: int,
+    session: AsyncSession | None = None,
+) -> PaymentRecord | None:
+    """Attach a requested recipient to an unclaimed/reviewing record and move it to review.
+
+    Does NOT grant credits: an Owner must approve via `claim_unclaimed_credits_record`.
+    Only records without a recipient yet can be claimed, so a later request can
+    never overwrite an earlier one. Returns the updated record, or None.
+    """
+    assert session is not None
+    result = await session.execute(
+        sqlalchemy.update(PaymentRecord)
+        .where(
+            PaymentRecord.id == record_id,
+            PaymentRecord.purpose == PURPOSE_CREDITS,
+            PaymentRecord.status.in_(
+                (RECORD_STATUS_UNCLAIMED, RECORD_STATUS_CREDITS_REVIEW)
+            ),
+            PaymentRecord.target_id.is_(None),
+        )
+        .values(
+            status=RECORD_STATUS_CREDITS_REVIEW,
+            target_scope=target_scope,
+            target_id=target_id,
+            payer_user_id=payer_user_id,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if int(result.rowcount or 0) != 1:  # type: ignore[attr-defined]
+        return None
+    return await session.get(PaymentRecord, record_id, populate_existing=True)
+
+
+@with_tx
+async def ignore_credits_review(
+    record_id: int, session: AsyncSession | None = None
+) -> bool:
+    """Owner rejects a reviewing credits record (no credits granted)."""
+    assert session is not None
+    result = await session.execute(
+        sqlalchemy.update(PaymentRecord)
+        .where(
+            PaymentRecord.id == record_id,
+            PaymentRecord.purpose == PURPOSE_CREDITS,
+            PaymentRecord.status.in_(
+                (RECORD_STATUS_UNCLAIMED, RECORD_STATUS_CREDITS_REVIEW)
+            ),
+        )
+        .values(status=RECORD_STATUS_IGNORED)
+        .execution_options(synchronize_session=False)
+    )
+    return int(result.rowcount or 0) == 1  # type: ignore[attr-defined]
 
 
 @with_tx
@@ -802,6 +933,7 @@ __all__ = [
     "PROVIDER_TRC20_USDT",
     "PURPOSE_CREDITS",
     "PURPOSE_DONATION",
+    "RECORD_STATUS_CREDITS_REVIEW",
     "RECORD_STATUS_FULFILLED",
     "RECORD_STATUS_IGNORED",
     "RECORD_STATUS_PENDING_REVIEW",
@@ -815,11 +947,13 @@ __all__ = [
     "exact_decimal_str",
     "expire_stale_payment_orders",
     "find_matching_pending_crypto_order",
+    "find_recent_crypto_orders_near_amount",
     "fulfill_credits_payment",
     "get_payment_cursor",
     "get_payment_order_by_no",
     "get_payment_record_by_external",
     "get_payment_record_by_id",
+    "ignore_credits_review",
     "ignore_donation_review",
     "mark_payment_record_praise_sent",
     "mark_payment_record_thanks",
@@ -828,6 +962,7 @@ __all__ = [
     "record_unclaimed_credits_payment",
     "recover_stale_publishing_donations",
     "revert_donation_publish_to_review",
+    "set_credits_record_claim",
     "set_payment_cursor",
     "update_payment_record_status",
 ]

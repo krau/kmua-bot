@@ -34,6 +34,8 @@ _CLAIM_USER_COOLDOWN_SECONDS = 10
 _CLAIM_MISS_CACHE_SECONDS = 60
 _AFDIAN_MAX_POLL_PAGES = 20
 _AFDIAN_UNPAID_HOLD_SECONDS = 7200
+# Paid amount may fall short of the configured price by at most this before review.
+_AFDIAN_AMOUNT_TOLERANCE_CNY = Decimal("0.01")
 
 
 def _get_poll_lock() -> asyncio.Lock:
@@ -132,6 +134,7 @@ class ClaimResult:
     message: str
     credits_granted: int = 0
     new_balance: int = 0
+    pending_review: bool = False
 
 
 @dataclass(frozen=True)
@@ -663,6 +666,183 @@ async def owner_resolve_donation_review(record_id: int, action: str) -> ReviewRe
     return ReviewResult(True, True, f"已发布频道鸣谢（message_id={msg_id}）。")
 
 
+def _plan_summary_from_record(record: database.PaymentRecord) -> str:
+    plans_meta = (record.raw_meta or {}).get("plans") or []
+    return _format_plan_summary(
+        tuple(
+            (str(p["name"]), int(p.get("count", 1)))
+            for p in plans_meta
+            if isinstance(p, dict) and "name" in p
+        )
+    )
+
+
+def _amount_short(paid: str, expected: Decimal) -> bool:
+    """True when `paid` is below the configured price total (coupon, price change)."""
+    try:
+        paid_dec = Decimal(str(paid).strip())
+    except InvalidOperation:
+        return True
+    return expected > 0 and paid_dec + _AFDIAN_AMOUNT_TOLERANCE_CNY < expected
+
+
+async def _target_desc_html(scope: str | None, target_id: int | None) -> str:
+    if scope is None or target_id is None:
+        return "（未指定）"
+    if scope == database.SCOPE_CHAT:
+        chat = await database.get_chat_by_id(target_id)
+        title = chat.title if chat is not None and chat.title else str(target_id)
+        return f"群聊 {html.escape(title)} <code>{target_id}</code>"
+    return f"用户 <code>{target_id}</code>"
+
+
+async def _send_credits_review_notice(
+    record: database.PaymentRecord, *, reason: str
+) -> None:
+    """Ask Owners to approve/reject granting a reviewing credits purchase."""
+    pretty_amount = format_amount_display(record.amount)
+    amount_display = (
+        f"¥{pretty_amount}"
+        if record.currency.upper() == "CNY"
+        else f"{pretty_amount} {record.currency.upper()}"
+    )
+    lines = [
+        "🧾 <b>购额订单待审核（未发放额度）</b>",
+        f"• 记录 ID：<code>#{record.id}</code>",
+        f"• 触发原因：{html.escape(reason)}",
+        f"• 渠道：<code>{html.escape(record.provider)}</code>"
+        + (f" · {html.escape(record.chain)}" if record.chain else ""),
+        f"• 外部单号：<code>{html.escape(record.external_tx_id)}</code>",
+        f"• 实付：<code>{html.escape(amount_display)}</code>",
+        f"• 商品：{html.escape(_plan_summary_from_record(record))}"
+        f"（<code>+{record.credits_granted:,}</code> Credits）",
+        f"• 申请充值到：{await _target_desc_html(record.target_scope, record.target_id)}",
+    ]
+    if record.payer_user_id is not None:
+        lines.append(f"• 申请人：<code>{record.payer_user_id}</code>")
+    if record.tx_url:
+        lines.append(
+            f'• 链上记录：<a href="{html.escape(record.tx_url, quote=True)}">查看交易</a>'
+        )
+    rows: list[list[InlineKeyboardButton]] = []
+    if record.target_id is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    "✅ 确认发放", callback_data=f"pay_credit:approve:{record.id}"
+                )
+            ]
+        )
+    else:
+        lines.append(
+            "• 尚无领取人：买家可私聊发送 "
+            f"<code>/claim {html.escape(record.external_tx_id)}</code> 提交申请，之后再审核。"
+        )
+    rows.append(
+        [InlineKeyboardButton("🚫 驳回", callback_data=f"pay_credit:reject:{record.id}")]
+    )
+    await _notify_owners("\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def _notify_payer(user_id: int | None, text: str) -> None:
+    if user_id is None:
+        return
+    try:
+        await _get_tg_client().send_message(
+            user_id, text, parse_mode=ParseMode.HTML, disable_web_page_preview=True
+        )
+    except Exception as e:
+        logger.debug(
+            f"payments: failed to notify payer {user_id}: {e.__class__.__name__}: {e}"
+        )
+
+
+async def owner_resolve_credits_review(record_id: int, action: str) -> ReviewResult:
+    """Handle Owner review of a credits purchase (`approve` | `reject`)."""
+    record = await database.get_payment_record_by_id(record_id)
+    if record is None or record.purpose != database.PURPOSE_CREDITS:
+        return ReviewResult(False, True, "未找到该购额记录。")
+    if record.status == database.RECORD_STATUS_FULFILLED:
+        return ReviewResult(False, True, "该订单已发放过额度。")
+    if record.status == database.RECORD_STATUS_IGNORED:
+        return ReviewResult(False, True, "该订单已被驳回。")
+
+    if action == "reject":
+        if await database.ignore_credits_review(record_id):
+            await _notify_payer(
+                record.payer_user_id,
+                f"你提交的购额订单 <code>{html.escape(record.external_tx_id)}</code> "
+                "未通过审核，如有疑问请联系管理员。",
+            )
+            return ReviewResult(True, True, f"已驳回购额记录 #{record_id}。")
+        return ReviewResult(False, True, "该记录状态已变更。")
+
+    if record.target_scope is None or record.target_id is None:
+        return ReviewResult(
+            False, False, "该订单还没有领取人，请等买家 /claim 提交后再确认。"
+        )
+    claimed_record, claimed, new_balance = await database.claim_unclaimed_credits_record(
+        provider=record.provider,
+        external_tx_id=record.external_tx_id,
+        target_scope=record.target_scope,
+        target_id=record.target_id,
+        payer_user_id=record.payer_user_id or record.target_id,
+        from_statuses=(database.RECORD_STATUS_CREDITS_REVIEW,),
+        order_no=(record.raw_meta or {}).get("order_no"),
+    )
+    if not claimed or claimed_record is None:
+        return ReviewResult(False, True, "该记录状态已变更，未重复发放。")
+    await _send_credits_receipt_and_praise(
+        record=claimed_record,
+        new_balance=new_balance,
+        plan_summary=_plan_summary_from_record(claimed_record),
+    )
+    return ReviewResult(
+        True, True, f"已发放 +{claimed_record.credits_granted:,} Credits。"
+    )
+
+
+async def _queue_credits_review(
+    *,
+    provider: str,
+    external_tx_id: str,
+    currency: str,
+    amount: str,
+    credits: int,
+    reason: str,
+    chain: str | None = None,
+    target_scope: str | None = None,
+    target_id: int | None = None,
+    payer_user_id: int | None = None,
+    source_id: str | None = None,
+    donor_note: str | None = None,
+    tx_url: str | None = None,
+    raw_meta: dict[str, Any] | None = None,
+) -> database.PaymentRecord:
+    record, created = await database.record_unclaimed_credits_payment(
+        provider=provider,
+        external_tx_id=external_tx_id,
+        currency=currency,
+        amount=amount,
+        credits=credits,
+        chain=chain,
+        status=database.RECORD_STATUS_CREDITS_REVIEW,
+        target_scope=target_scope,
+        target_id=target_id,
+        payer_user_id=payer_user_id,
+        source_id=source_id,
+        donor_note=donor_note,
+        tx_url=tx_url,
+        raw_meta=raw_meta,
+    )
+    if created:
+        logger.info(
+            f"payments: queued credits record {provider}:{external_tx_id} for review ({reason})"
+        )
+        await _send_credits_review_notice(record, reason=reason)
+    return record
+
+
 async def process_afdian_order(order: dict[str, Any]) -> str:
     """Process one verified Afdian order dict into credits fulfillment or sponsor thanks."""
     out_trade_no = str(order.get("out_trade_no") or "").strip()
@@ -700,9 +880,10 @@ async def process_afdian_order(order: dict[str, Any]) -> str:
             target_id = local_order.target_id
             payer_user_id = local_order.payer_user_id
         elif remark_chat_id is not None:
-            target_scope = database.SCOPE_CHAT
-            target_id = remark_chat_id
-            payer_user_id = remark_uid
+            if await database.get_chat_by_id(remark_chat_id) is not None:
+                target_scope = database.SCOPE_CHAT
+                target_id = remark_chat_id
+                payer_user_id = remark_uid
         elif remark_uid is not None:
             target_scope = database.SCOPE_USER
             target_id = remark_uid
@@ -715,7 +896,27 @@ async def process_afdian_order(order: dict[str, Any]) -> str:
             ],
             "remark": remark,
             "custom_order_id": order.get("custom_order_id"),
+            "order_no": local_order.order_no if local_order is not None else None,
         }
+        if _amount_short(amount, classification.expected_cny):
+            await _queue_credits_review(
+                provider=database.PROVIDER_AFDIAN,
+                external_tx_id=out_trade_no,
+                currency="CNY",
+                amount=amount,
+                credits=classification.total_credits,
+                reason=(
+                    f"实付低于档位价格（应付 ¥{classification.expected_cny}），"
+                    "可能使用了优惠或价格已调整"
+                ),
+                target_scope=target_scope,
+                target_id=target_id,
+                payer_user_id=payer_user_id,
+                source_id=afdian_uid,
+                donor_note=remark,
+                raw_meta=raw_meta,
+            )
+            return "credits_review"
         if target_scope is not None and target_id is not None:
             record, created, new_balance = await database.fulfill_credits_payment(
                 provider=database.PROVIDER_AFDIAN,
@@ -761,7 +962,8 @@ async def process_afdian_order(order: dict[str, Any]) -> str:
                 f"• 订单号：<code>{html.escape(out_trade_no)}</code>\n"
                 f"• 商品：{html.escape(plan_summary)}（<code>+{classification.total_credits:,}</code> Credits）\n"
                 f"• 实付：<code>¥{html.escape(format_amount_display(amount))}</code>\n"
-                f"• 买家可直接在私聊发送 <code>/claim {html.escape(out_trade_no)}</code> 自助领额度。"
+                f"• 买家可私聊发送 <code>/claim {html.escape(out_trade_no)}</code> 提交认领，"
+                "提交后需 Owner 审核确认才会发放。"
             )
         return "unclaimed_credits"
 
@@ -796,6 +998,37 @@ async def handle_afdian_webhook(out_trade_no: str) -> str:
     return "not_found"
 
 
+async def _submit_claim_for_review(
+    record: database.PaymentRecord,
+    *,
+    payer_user_id: int,
+    target_scope: str,
+    target_id: int,
+) -> ClaimResult:
+    """Attach a /claim request to a non-granted record and ask Owners to confirm."""
+    if record.target_id is not None:
+        if record.payer_user_id == payer_user_id:
+            return ClaimResult(False, "你已提交过认领申请，请等待管理员审核。")
+        return ClaimResult(False, "这笔订单已有人提交认领申请，如有疑问请联系管理员。")
+    updated = await database.set_credits_record_claim(
+        record_id=record.id,
+        target_scope=target_scope,
+        target_id=target_id,
+        payer_user_id=payer_user_id,
+    )
+    if updated is None:
+        return ClaimResult(False, "订单已被领取或状态已变更。")
+    await _send_credits_review_notice(updated, reason="买家通过 /claim 申请认领")
+    return _CLAIM_PENDING_RESULT
+
+
+_CLAIM_PENDING_RESULT = ClaimResult(
+    True,
+    "已提交认领申请，管理员确认后会自动发放额度并私聊通知你。",
+    pending_review=True,
+)
+
+
 async def claim_afdian_order_by_user(
     *,
     out_trade_no: str,
@@ -816,29 +1049,18 @@ async def claim_afdian_order_by_user(
             return ClaimResult(False, "这笔订单属于无偿赞助而非额度商品，无需认领。")
         if existing.status == database.RECORD_STATUS_FULFILLED:
             return ClaimResult(False, "这笔订单已经领取过额度啦。")
-        if existing.status == database.RECORD_STATUS_UNCLAIMED:
-            record, claimed, new_balance = await database.claim_unclaimed_credits_record(
-                provider=database.PROVIDER_AFDIAN,
-                external_tx_id=trade_no,
+        if existing.status == database.RECORD_STATUS_IGNORED:
+            return ClaimResult(False, "这笔订单未通过审核，如有疑问请联系管理员。")
+        if existing.status in (
+            database.RECORD_STATUS_UNCLAIMED,
+            database.RECORD_STATUS_CREDITS_REVIEW,
+        ):
+            return await _submit_claim_for_review(
+                existing,
+                payer_user_id=payer_user_id,
                 target_scope=target_scope,
                 target_id=target_id,
-                payer_user_id=payer_user_id,
             )
-            if claimed and record is not None:
-                plans_meta = (record.raw_meta or {}).get("plans") or []
-                summary = _format_plan_summary(
-                    tuple((p["name"], int(p.get("count", 1))) for p in plans_meta if "name" in p)
-                )
-                await _send_credits_receipt_and_praise(
-                    record=record, new_balance=new_balance, plan_summary=summary
-                )
-                return ClaimResult(
-                    True,
-                    f"认领成功！已发放 +{record.credits_granted:,} Credits。",
-                    credits_granted=record.credits_granted,
-                    new_balance=new_balance,
-                )
-            return ClaimResult(False, "订单已被领取或状态已变更。")
 
     if not is_afdian_ready():
         return ClaimResult(False, "爱发电自动核销暂未开启。")
@@ -893,6 +1115,9 @@ async def claim_afdian_order_by_user(
     eff_target_id = target_id
     eff_payer_id = payer_user_id
     eff_order_no: str | None = None
+    # Only a local order or explicit remark binding proves who paid; otherwise the
+    # order number alone is not proof of ownership, so the claim goes to review.
+    bound = False
 
     if local_order is not None:
         if local_order.payer_user_id != payer_user_id and not is_owner:
@@ -903,6 +1128,7 @@ async def claim_afdian_order_by_user(
         eff_target_id = local_order.target_id
         eff_payer_id = local_order.payer_user_id
         eff_order_no = local_order.order_no
+        bound = True
     elif remark_chat_id is not None or remark_uid is not None:
         if remark_uid is not None and remark_uid != payer_user_id and not is_owner:
             return ClaimResult(
@@ -920,12 +1146,52 @@ async def claim_afdian_order_by_user(
             eff_scope = database.SCOPE_USER
             eff_target_id = remark_uid
             eff_payer_id = remark_uid
+        # A remark naming only a chat does not identify the payer.
+        bound = remark_uid is not None
 
     amount = str(
         matched_order.get("total_amount") or matched_order.get("show_amount") or "0.00"
     ).strip()
     afdian_uid = str(matched_order.get("user_id") or "").strip() or None
     plan_summary = _format_plan_summary(classification.matched_plans)
+    plans_meta = [
+        {"name": name, "count": cnt} for name, cnt in classification.matched_plans
+    ]
+
+    amount_short = _amount_short(amount, classification.expected_cny)
+    if not bound or amount_short:
+        reason = (
+            f"实付低于档位价格（应付 ¥{classification.expected_cny}）"
+            if amount_short
+            else "订单未绑定 TG 账号，凭订单号认领需人工确认"
+        )
+        record = await _queue_credits_review(
+            provider=database.PROVIDER_AFDIAN,
+            external_tx_id=trade_no,
+            currency="CNY",
+            amount=amount,
+            credits=classification.total_credits,
+            reason=reason,
+            target_scope=eff_scope,
+            target_id=eff_target_id,
+            payer_user_id=eff_payer_id,
+            source_id=afdian_uid,
+            donor_note=str(matched_order.get("remark") or "").strip() or None,
+            raw_meta={
+                "plans": plans_meta,
+                "claimed_via": "slash_claim",
+                "order_no": eff_order_no,
+            },
+        )
+        if record.payer_user_id == eff_payer_id and record.target_id == eff_target_id:
+            return _CLAIM_PENDING_RESULT
+        # The record already existed (webhook raced us): attach this claim to it.
+        return await _submit_claim_for_review(
+            record,
+            payer_user_id=eff_payer_id,
+            target_scope=eff_scope,
+            target_id=eff_target_id,
+        )
 
     record, created, new_balance = await database.fulfill_credits_payment(
         provider=database.PROVIDER_AFDIAN,
@@ -938,13 +1204,7 @@ async def claim_afdian_order_by_user(
         payer_user_id=eff_payer_id,
         source_id=afdian_uid,
         order_no=eff_order_no,
-        raw_meta={
-            "plans": [
-                {"name": name, "count": cnt}
-                for name, cnt in classification.matched_plans
-            ],
-            "claimed_via": "slash_claim",
-        },
+        raw_meta={"plans": plans_meta, "claimed_via": "slash_claim"},
     )
     if not created:
         return ClaimResult(False, "这笔订单已经领取过额度啦。")
@@ -1007,6 +1267,43 @@ async def process_crypto_transfer(transfer: crypto.CryptoTransfer) -> str:
                 record=record, new_balance=new_balance, plan_summary=plan_summary
             )
         return "fulfilled_credits"
+
+    near_orders = await database.find_recent_crypto_orders_near_amount(
+        provider=transfer.provider,
+        chain=transfer.chain,
+        amount_str=amount_str,
+    )
+    if near_orders:
+        candidate = near_orders[0]
+        plan = get_credit_plan(candidate.plan_id or "")
+        await _queue_credits_review(
+            provider=transfer.provider,
+            external_tx_id=transfer.external_tx_id,
+            currency=transfer.currency,
+            amount=amount_str,
+            credits=candidate.credits,
+            chain=transfer.chain,
+            reason=(
+                f"金额与订单 {candidate.order_no}（应付 {candidate.expected_amount}，"
+                f"状态 {candidate.status}）接近但未精确匹配"
+                + (f"，附近共 {len(near_orders)} 笔订单" if len(near_orders) > 1 else "")
+            ),
+            target_scope=candidate.target_scope,
+            target_id=candidate.target_id,
+            payer_user_id=candidate.payer_user_id,
+            source_id=transfer.from_address,
+            tx_url=transfer.tx_url,
+            raw_meta={
+                "tx_hash": transfer.tx_hash,
+                "from": transfer.from_address,
+                "block_or_ts": transfer.block_or_ts,
+                "plan_id": candidate.plan_id,
+                "plans": [{"name": plan.name if plan else "AI 额度", "count": 1}],
+                "order_no": candidate.order_no,
+                "candidate_orders": [o.order_no for o in near_orders[:10]],
+            },
+        )
+        return "credits_review"
 
     await _handle_donation(
         provider=transfer.provider,
@@ -1201,6 +1498,7 @@ __all__ = [
     "is_crypto_ready",
     "is_plan_afdian_ready",
     "is_plan_crypto_ready",
+    "owner_resolve_credits_review",
     "owner_resolve_donation_review",
     "poll_afdian_orders",
     "poll_payments_tick",
