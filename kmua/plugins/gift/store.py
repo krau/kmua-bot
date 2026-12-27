@@ -388,7 +388,7 @@ async def _render_earn(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
             f"\n🏆 有 <b>{ov.claimable_milestone_count}</b> 项成就可领取（<code>+{ov.claimable_milestone_coins}</code> 币）"
         )
     lines.append(
-        "\n<i>也可以发 /qquiz 猜群友语录，或在背包里整理不需要的礼物。</i>"
+        "\n<i>也可以玩 /garden 温室寻花，或在群里玩 /qquiz 语录猜猜看、/votegame 少数派。</i>"
     )
 
     buttons: list[list[types.InlineKeyboardButton]] = []
@@ -418,6 +418,14 @@ async def _render_earn(user_id: int) -> tuple[str, types.InlineKeyboardMarkup]:
                 )
             ]
         )
+    buttons.append(
+        [
+            types.InlineKeyboardButton(
+                "🌿 温室寻花",
+                callback_data=f"gh:{user_id}:garden:0",
+            )
+        ]
+    )
     buttons.extend(_nav_rows(user_id, "earn"))
     return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
 
@@ -541,80 +549,38 @@ async def _render_transfer_panel(
     return "\n".join(lines), types.InlineKeyboardMarkup(buttons)
 
 
-@Client.on_message(filters.command(["checkin", "tasks"]), group=1)
+@Client.on_message(filters.command(["checkin", "tasks"]) & filters.private, group=1)
 async def checkin_command(client: Client, message: types.Message) -> None:
+    del client
     user = message.from_user
-    if not _is_human_tg_user(user) or message.chat is None:
+    if (
+        not _is_human_tg_user(user)
+        or message.chat is None
+        or message.chat.type != enums.ChatType.PRIVATE
+    ):
         return
     assert user is not None and user.id is not None
     if not await database.get_user_by_id(user.id):
         await database.upsert_user(user)
 
-    cmd = (message.command[0].lower() if message.command else "checkin")
-    if message.chat.type == enums.ChatType.PRIVATE:
-        notice = ""
-        if cmd == "checkin":
-            res = await economy_service.daily_checkin(user.id)
-            if not res.already_checked_in:
-                gift_line = ""
-                if res.bonus_gift is not None:
-                    label = gift_service.format_gift_label(
-                        res.bonus_gift.gift_id, res.bonus_gift.rarity
-                    )
-                    gift_line = f"\n🎁 连签满 7 天附赠：{label}（已放入背包）"
-                notice = (
-                    f"🎉 <b>签到成功</b> · 连签 <b>{res.streak}/7</b> 天，"
-                    f"获得 <code>+{res.coins_granted}</code> 币{gift_line}\n\n"
-                )
-        text, markup = await _render_earn(user.id)
-        await message.reply_text(
-            f"{notice}{text}",
-            parse_mode=enums.ParseMode.HTML,
-            reply_markup=markup,
-        )
-        return
-
-    # Group chat: keep reply concise and link to DM for full daily panel.
-    if cmd == "tasks":
-        ov = await economy_service.get_earn_overview(user.id)
-        reply_text = (
-            f"📋 今日委托已完成 <b>{ov.completed_quest_count}/{len(ov.quests)}</b>"
-            f"（余额 <code>{ov.coins}</code> 币），去私聊查看详情或领奖吧~"
-        )
-    else:
+    cmd = message.command[0].lower() if message.command else "checkin"
+    notice = ""
+    if cmd == "checkin":
         res = await economy_service.daily_checkin(user.id)
-        if res.already_checked_in:
-            reply_text = (
-                f"📅 今天已经签过到啦（连签 <b>{res.streak}/7</b> 天，余额 <code>{res.new_balance}</code> 币）"
-            )
-        else:
+        if not res.already_checked_in:
             gift_line = ""
             if res.bonus_gift is not None:
                 label = gift_service.format_gift_label(
                     res.bonus_gift.gift_id, res.bonus_gift.rarity
                 )
-                gift_line = f"\n🎁 连签满 7 天附赠：<b>{label}</b>（已放入背包）"
-            reply_text = (
-                f"🎉 签到成功！连签 <b>{res.streak}/7</b> 天，获得 <code>+{res.coins_granted}</code> 币"
-                f"（余额 <code>{res.new_balance}</code> 币）{gift_line}"
+                gift_line = f"\n🎁 连签满 7 天附赠：{label}（已放入背包）"
+            notice = (
+                f"🎉 <b>签到成功</b> · 连签 <b>{res.streak}/7</b> 天，"
+                f"获得 <code>+{res.coins_granted}</code> 币{gift_line}\n\n"
             )
-    bot_username = client.me.username if client.me else None
-    markup = (
-        types.InlineKeyboardMarkup(
-            [
-                [
-                    types.InlineKeyboardButton(
-                        "📋 查看今日日常",
-                        url=f"https://t.me/{bot_username}?start=earn",
-                    )
-                ]
-            ]
-        )
-        if bot_username
-        else None
-    )
+    text, markup = await _render_earn(user.id)
     await message.reply_text(
-        reply_text,
+        f"{notice}{text}",
         parse_mode=enums.ParseMode.HTML,
         reply_markup=markup,
     )
@@ -764,6 +730,21 @@ async def handle_greenhouse_callback(
                 await callback_query.answer()
             case "earn":
                 text, markup = await _render_earn(owner_id)
+                await _safe_edit(callback_query, text, markup)
+                await callback_query.answer()
+            case "garden":
+                cb_chat = getattr(
+                    getattr(callback_query, "message", None), "chat", None
+                )
+                if cb_chat is None or cb_chat.type != enums.ChatType.PRIVATE:
+                    await callback_query.answer(
+                        "温室寻花只能在私聊里玩哦", show_alert=True
+                    )
+                    return
+                from kmua.plugins.gift import garden as gift_garden
+
+                board = await gift_garden.create_or_resume_board(owner_id)
+                text, markup = await gift_garden.render_board(owner_id, board)
                 await _safe_edit(callback_query, text, markup)
                 await callback_query.answer()
             case "miles":

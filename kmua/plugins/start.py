@@ -86,6 +86,18 @@ async def start(client: Client, message: Message):
             text, parse_mode=ParseMode.HTML, reply_markup=markup
         )
         return
+    if cmd == "garden":
+        from kmua.plugins.gift import garden as gift_garden
+
+        if not gift_garden._is_human_tg_user(message.from_user):
+            return
+        assert message.from_user is not None and message.from_user.id is not None
+        board = await gift_garden.create_or_resume_board(message.from_user.id)
+        text, markup = await gift_garden.render_board(message.from_user.id, board)
+        await message.reply_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=markup
+        )
+        return
     if cmd.startswith("inline_query"):
         if not client.me or not client.me.username:
             return
