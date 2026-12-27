@@ -14,6 +14,7 @@ import re
 import secrets
 import time
 import weakref
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import sqlalchemy as sa
@@ -32,14 +33,16 @@ from kmua.logger import logger
 
 _ROUND_KEY_PREFIX = "vote:round:"
 _ACTIVE_POLLS_PREFIX = "vote:active_polls:"
+_LEGACY_ACTIVE_CHAT_PREFIX = "vote:active_chat:"
 _MSG_TOKEN_PREFIX = "vote:msg_token:"
 _START_CD_PREFIX = "vote:start_cd:"
 _RECENT_TOPICS_PREFIX = "vote:recent_topics:"
 _DAILY_COIN_FMT = "user:{user_id}:vote_coins:{day}"
+_DAILY_USER_START_FMT = "user:{user_id}:vote_starts:{day}"
+_DAILY_CHAT_REWARD_FMT = "chat:{chat_id}:vote_reward_rounds:{day}"
 
 _AI_GEN_TIMEOUT = 15.0
 _CHAT_START_COOLDOWN = 15
-_MAX_ACTIVE_POLLS_PER_CHAT = 3
 _RECENT_TOPICS_MAX = 12
 _RECENT_TOPICS_TTL = 86400 * 7
 _LIVE_EDIT_MIN_INTERVAL = 3.0
@@ -48,6 +51,8 @@ _MIN_CUSTOM_DURATION = 30
 _MAX_CUSTOM_DURATION = 86400
 _MAX_TARGET_VOTERS = 200
 _CANCEL_WORDS = frozenset({"cancel", "取消"})
+_CANCEL_ALL_WORDS = frozenset({"all", "全部"})
+_MV_CB_TOKEN_RE = re.compile(r"^mv:([0-9a-f]+):")
 
 _DURATION_TOKEN_RE = re.compile(
     r"^(?:(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|小时|时)|"
@@ -555,8 +560,9 @@ def _render_open_poll(
     group_eligible = bool(round_data.get("group_eligible"))
     reward = int(round_data.get("reward") or 0)
     daily_limit = app_config.coin_vote_daily_limit
+    chat_daily_limit = app_config.coin_vote_chat_reward_daily_limit
 
-    if group_eligible and reward > 0 and daily_limit > 0:
+    if group_eligible and reward > 0 and daily_limit > 0 and chat_daily_limit > 0:
         reward_note = f"满 {min_voters} 人且双方有票时，胜方各 +{reward} 币"
     else:
         reward_note = f"满 {min_voters} 人开票 · 纯娱乐模式"
@@ -621,21 +627,42 @@ async def _prune_active_polls(
     return kept
 
 
+async def _load_active_polls_locked(chat_id: int, now: float) -> dict[str, float]:
+    """Load and prune active polls for `chat_id` (caller must hold `_chat_vote_lock`).
+
+    Also migrates any still-open legacy single-slot `vote:active_chat:{chat_id}`
+    entry so an upgrade mid-poll cannot exceed the concurrent poll cap.
+    """
+    key = f"{_ACTIVE_POLLS_PREFIX}{chat_id}"
+    raw = await common.memttlcache.get(key)
+    active: dict[str, float] = (
+        {str(k): float(v) for k, v in raw.items()}
+        if isinstance(raw, dict)
+        else {}
+    )
+    legacy_key = f"{_LEGACY_ACTIVE_CHAT_PREFIX}{chat_id}"
+    legacy_tok = await common.memttlcache.get(legacy_key)
+    if isinstance(legacy_tok, str) and legacy_tok and legacy_tok not in active:
+        rd = await common.memttlcache.get(f"{_ROUND_KEY_PREFIX}{legacy_tok}")
+        if isinstance(rd, dict) and not rd.get("settled"):
+            ends_at = float(rd.get("ends_at") or (now + 3600))
+            if ends_at > now:
+                active[legacy_tok] = ends_at
+        await common.memttlcache.delete(legacy_key)
+
+    return await _prune_active_polls(active, now)
+
+
 async def _reserve_chat_poll_slot(
     chat_id: int, token: str, ends_at: float
 ) -> bool:
-    """Reserve one of the chat's concurrent poll slots (up to _MAX_ACTIVE_POLLS_PER_CHAT)."""
+    """Reserve one of the chat's concurrent poll slots."""
     key = f"{_ACTIVE_POLLS_PREFIX}{chat_id}"
+    max_active = max(1, int(app_config.coin_vote_max_active_per_chat))
     async with _chat_vote_lock(chat_id):
         now = time.time()
-        raw = await common.memttlcache.get(key)
-        active: dict[str, float] = (
-            {str(k): float(v) for k, v in raw.items()}
-            if isinstance(raw, dict)
-            else {}
-        )
-        active = await _prune_active_polls(active, now)
-        if len(active) >= _MAX_ACTIVE_POLLS_PER_CHAT:
+        active = await _load_active_polls_locked(chat_id, now)
+        if len(active) >= max_active:
             if active:
                 ttl = max(120, int(max(active.values()) - now) + 300)
                 await common.memttlcache.set(key, active, ttl=ttl)
@@ -654,12 +681,10 @@ async def _refresh_chat_poll_slot(
     key = f"{_ACTIVE_POLLS_PREFIX}{chat_id}"
     async with _chat_vote_lock(chat_id):
         now = time.time()
-        raw = await common.memttlcache.get(key)
-        active: dict[str, float] = (
-            {str(k): float(v) for k, v in raw.items()}
-            if isinstance(raw, dict)
-            else {}
-        )
+        active = await _load_active_polls_locked(chat_id, now)
+        if token not in active:
+            # Never resurrect a slot that was already released/cancelled.
+            return
         active[token] = ends_at
         ttl = max(120, int(max(active.values()) - now) + 300)
         await common.memttlcache.set(key, active, ttl=ttl)
@@ -684,32 +709,139 @@ async def _release_chat_poll_slot(chat_id: int, token: str) -> None:
             await common.memttlcache.delete(key)
 
 
-async def _can_cancel_poll(
-    client: Client, chat_id: int, user_id: int, initiator_id: int | None
-) -> bool:
-    if initiator_id is not None and user_id == initiator_id:
+async def _list_active_poll_tokens(chat_id: int) -> list[str]:
+    async with _chat_vote_lock(chat_id):
+        now = time.time()
+        active = await _load_active_polls_locked(chat_id, now)
+        return list(active.keys())
+
+
+def _extract_token_from_markup(message: types.Message | None) -> str | None:
+    markup = getattr(message, "reply_markup", None)
+    keyboard = getattr(markup, "inline_keyboard", None)
+    if not keyboard:
+        return None
+    for row in keyboard:
+        for btn in row:
+            cb = getattr(btn, "callback_data", None)
+            if isinstance(cb, str):
+                m = _MV_CB_TOKEN_RE.match(cb)
+                if m:
+                    return m.group(1)
+    return None
+
+
+def _is_anonymous_group_admin(message: types.Message, chat_id: int) -> bool:
+    sender_chat = getattr(message, "sender_chat", None)
+    if sender_chat is not None and getattr(sender_chat, "id", None) == chat_id:
         return True
+    user = getattr(message, "from_user", None)
+    return bool(
+        user is not None and getattr(user, "id", None) == kmua_enums.ChatID.ANONYMOUS_ADMIN
+    )
+
+
+async def _is_group_admin_or_manager(
+    client: Client,
+    chat_id: int,
+    user_id: int | None,
+    *,
+    is_anonymous_admin: bool = False,
+) -> bool:
+    """Return True if the actor is an anonymous admin, owner, bot admin, or TG chat admin."""
+    if is_anonymous_admin or user_id == kmua_enums.ChatID.ANONYMOUS_ADMIN:
+        return True
+    if user_id is None or user_id <= 0:
+        return False
     if user_id in app_config.owners:
         return True
+
+    try:
+        db_user = await database.get_user_by_id(user_id)
+        if db_user is not None and db_user.is_bot_global_admin:
+            return True
+        assoc = await database.get_association(user_id, chat_id)
+        if assoc is not None and assoc.is_bot_admin:
+            return True
+    except Exception as e:
+        logger.debug(f"vote: db admin check failed for {user_id} in {chat_id}: {e}")
+
     try:
         member = await client.get_chat_member(chat_id, user_id)
-        return member.status in (
+        if member.status in (
             enums.ChatMemberStatus.ADMINISTRATOR,
             enums.ChatMemberStatus.OWNER,
+        ):
+            return True
+    except Exception as e:
+        logger.warning(
+            f"vote: get_chat_member failed for {user_id} in {chat_id}: "
+            f"{e.__class__.__name__}: {e}"
         )
-    except Exception:
+    return False
+
+
+async def _can_cancel_poll(
+    client: Client,
+    chat_id: int,
+    user_id: int | None,
+    initiator_id: int | None,
+    *,
+    is_anonymous_admin: bool = False,
+) -> bool:
+    if initiator_id is not None and user_id is not None and user_id == initiator_id:
+        return True
+    return await _is_group_admin_or_manager(
+        client, chat_id, user_id, is_anonymous_admin=is_anonymous_admin
+    )
+
+
+async def _is_voter_coin_eligible(user_id: int, chat_id: int) -> bool:
+    """Anti-alt check: require voter to be a real member who joined/spoke in this group."""
+    if user_id <= 0:
         return False
+    min_age_hours = app_config.coin_vote_min_member_age_hours
+    if min_age_hours <= 0:
+        return True
+    try:
+        assoc = await database.get_association(user_id, chat_id)
+        if assoc is None:
+            return False
+        created_at = assoc.created_at
+        if created_at is None:
+            return False
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=UTC)
+        return (datetime.now(UTC) - created_at) >= timedelta(hours=min_age_hours)
+    except Exception as e:
+        logger.debug(
+            f"vote: voter eligibility check failed for {user_id} in {chat_id}: {e}"
+        )
+        return False
+
+
+async def _chat_has_reward_quota_left(chat_id: int) -> bool:
+    limit = app_config.coin_vote_chat_reward_daily_limit
+    if limit <= 0:
+        return False
+    key = _DAILY_CHAT_REWARD_FMT.format(
+        chat_id=chat_id, day=coin_guard.utc_day_str()
+    )
+    used = await common.memttlcache.get(key, 0)
+    used_int = int(used) if isinstance(used, int) else 0
+    return used_int < limit
 
 
 async def cancel_vote_round(
     client: Client,
     token: str,
     *,
-    canceller_id: int,
+    canceller_id: int | None,
     canceller_name: str,
     chat_id: int,
+    is_anonymous_admin: bool = False,
 ) -> tuple[bool, str]:
-    """Cancel an open poll if `canceller_id` is the initiator, group admin, or owner."""
+    """Cancel an open poll if the actor is the initiator, group admin, bot admin, or owner."""
     round_key = f"{_ROUND_KEY_PREFIX}{token}"
     initial = await common.memttlcache.get(round_key)
     if not isinstance(initial, dict):
@@ -725,6 +857,7 @@ async def cancel_vote_round(
         chat_id,
         canceller_id,
         int(initiator_id) if isinstance(initiator_id, int) else None,
+        is_anonymous_admin=is_anonymous_admin,
     )
     if not allowed:
         return False, "只有发起者或群管理员才能取消本局投票哦"
@@ -851,24 +984,57 @@ async def settle_vote_round(client: Client, token: str) -> dict[str, Any] | None
         winners = voters_a if winner_side == "A" else voters_b
         win_label = f"🅰️ {opt_a}" if winner_side == "A" else f"🅱️ {opt_b}"
 
-        if group_eligible and reward > 0 and daily_limit > 0:
-            day = coin_guard.utc_day_str()
-            for uid in winners:
-                if uid <= 0:
-                    continue
-                try:
-                    daily_key = _DAILY_COIN_FMT.format(user_id=uid, day=day)
-                    if await coin_guard.reserve_daily_quota(
-                        daily_key=daily_key, daily_limit=daily_limit
-                    ):
-                        granted = await coin_guard.grant_activity_coins(uid, reward)
-                        if granted > 0:
-                            paid_count += 1
-                            granted_amounts.append(granted)
-                except Exception as e:
-                    logger.warning(
-                        f"vote: payout skipped for user {uid} in chat {chat_id}: {e}"
-                    )
+        chat_reward_limit = app_config.coin_vote_chat_reward_daily_limit
+        payout_enabled = (
+            group_eligible
+            and reward > 0
+            and daily_limit > 0
+            and chat_reward_limit > 0
+        )
+        alt_filtered = False
+        chat_capped = False
+
+        if payout_enabled:
+            # Anti-alt check: require enough established group members across both sides
+            # before unlocking coin payouts (fresh drive-by alts can still play for fun).
+            elig_a = [
+                uid for uid in voters_a if await _is_voter_coin_eligible(uid, chat_id)
+            ]
+            elig_b = [
+                uid for uid in voters_b if await _is_voter_coin_eligible(uid, chat_id)
+            ]
+            elig_winners = elig_a if winner_side == "A" else elig_b
+            if (
+                len(elig_a) + len(elig_b) < min_voters
+                or not elig_a
+                or not elig_b
+                or not elig_winners
+            ):
+                alt_filtered = True
+            else:
+                day = coin_guard.utc_day_str()
+                chat_day_key = _DAILY_CHAT_REWARD_FMT.format(chat_id=chat_id, day=day)
+                if not await coin_guard.reserve_daily_quota(
+                    daily_key=chat_day_key, daily_limit=chat_reward_limit
+                ):
+                    chat_capped = True
+                else:
+                    for uid in elig_winners:
+                        try:
+                            daily_key = _DAILY_COIN_FMT.format(user_id=uid, day=day)
+                            if await coin_guard.reserve_daily_quota(
+                                daily_key=daily_key, daily_limit=daily_limit
+                            ):
+                                granted = await coin_guard.grant_activity_coins(
+                                    uid, reward
+                                )
+                                if granted > 0:
+                                    paid_count += 1
+                                    granted_amounts.append(granted)
+                        except Exception as e:
+                            logger.warning(
+                                f"vote: payout skipped for user {uid} in chat {chat_id}: {e}"
+                            )
 
         shown_names = [
             html.escape(voter_names.get(uid, str(uid))) for uid in winners[:10]
@@ -885,7 +1051,11 @@ async def settle_vote_round(client: Client, token: str) -> dict[str, Any] | None
                 coin_tail = (
                     f"（{paid_count}/{len(winners)} 位胜者获币，最高 <code>+{max_g}</code> 币）"
                 )
-        elif group_eligible and reward > 0 and daily_limit > 0:
+        elif chat_capped:
+            coin_tail = "（本群今日开奖次数已满，本次纯娱乐）"
+        elif alt_filtered:
+            coin_tail = "（活跃群成员人数不足，本次纯娱乐）"
+        elif payout_enabled:
             coin_tail = "（胜方今日领奖或活跃币上限已满）"
         else:
             coin_tail = "（纯娱乐）"
@@ -931,48 +1101,99 @@ async def _settle_after_delay(client: Client, token: str, delay: int) -> None:
 
 @Client.on_message(filters.command("votegame") & filters.group, group=0)
 async def start_minority_vote(client: Client, message: types.Message) -> None:
-    user = message.from_user
     chat = message.chat
-    if (
-        not _is_human_tg_user(user)
-        or chat is None
-        or chat.id is None
-        or chat.type == enums.ChatType.PRIVATE
-    ):
+    if chat is None or chat.id is None or chat.type == enums.ChatType.PRIVATE:
         return
-    assert user is not None and user.id is not None
-
     chat_id = chat.id
+    user = message.from_user
+    is_anon_admin = _is_anonymous_group_admin(message, chat_id)
+
     raw_args = (
         list(message.command[1:])
         if message.command and len(message.command) > 1
         else []
     )
 
-    # Support replying to a poll message with `/votegame cancel` / `/votegame 取消`.
-    if len(raw_args) == 1 and raw_args[0].strip().lower() in _CANCEL_WORDS:
-        replied = message.reply_to_message
-        if replied is None or not replied.id:
-            await message.reply_text(
-                "请直接点击对应投票下方的「✖️ 取消本局」按钮，或回复该投票消息发送 /votegame cancel。"
-            )
+    # Support `/votegame cancel` (reply to poll, or single active poll) and
+    # `/votegame cancel all` (group admins / owners) — works for anonymous admins too.
+    if raw_args and raw_args[0].strip().lower() in _CANCEL_WORDS:
+        if not is_anon_admin and not _is_human_tg_user(user):
             return
-        reply_tok = await common.memttlcache.get(
-            f"{_MSG_TOKEN_PREFIX}{chat_id}:{replied.id}"
+        canceller_id = None if is_anon_admin else (user.id if user else None)
+        canceller_name = (
+            (chat.title or "群管理员")
+            if is_anon_admin
+            else ((user.first_name or str(user.id)) if user else "管理员")
         )
-        if not isinstance(reply_tok, str) or not reply_tok:
-            await message.reply_text("这条消息不是进行中的少数派投票哦~")
+
+        # `/votegame cancel all` — admins clear all open polls in the group.
+        if len(raw_args) >= 2 and raw_args[1].strip().lower() in _CANCEL_ALL_WORDS:
+            if not await _is_group_admin_or_manager(
+                client, chat_id, canceller_id, is_anonymous_admin=is_anon_admin
+            ):
+                await message.reply_text("只有群管理员才能批量取消全部进行中的投票哦")
+                return
+            tokens = await _list_active_poll_tokens(chat_id)
+            if not tokens:
+                await message.reply_text("本群当前没有进行中的少数派投票~")
+                return
+            cancelled_n = 0
+            for tok in tokens:
+                ok, _ = await cancel_vote_round(
+                    client,
+                    tok,
+                    canceller_id=canceller_id,
+                    canceller_name=canceller_name,
+                    chat_id=chat_id,
+                    is_anonymous_admin=is_anon_admin,
+                )
+                if ok:
+                    cancelled_n += 1
+            await message.reply_text(f"已取消本群 {cancelled_n} 局进行中的少数派投票。")
             return
+
+        replied = message.reply_to_message
+        reply_tok: str | None = None
+        if replied is not None and replied.id:
+            cached_tok = await common.memttlcache.get(
+                f"{_MSG_TOKEN_PREFIX}{chat_id}:{replied.id}"
+            )
+            if isinstance(cached_tok, str) and cached_tok:
+                reply_tok = cached_tok
+            else:
+                reply_tok = _extract_token_from_markup(replied)
+            if not reply_tok:
+                await message.reply_text("这条消息不是进行中的少数派投票哦~")
+                return
+        else:
+            tokens = await _list_active_poll_tokens(chat_id)
+            if len(tokens) == 1:
+                reply_tok = tokens[0]
+            elif len(tokens) > 1:
+                await message.reply_text(
+                    f"本群当前有 {len(tokens)} 局进行中的投票，请点击对应投票下方的「✖️ 取消本局」按钮，"
+                    "或回复该消息发送 /votegame cancel（管理员可发 /votegame cancel all）。"
+                )
+                return
+            else:
+                await message.reply_text("本群当前没有进行中的少数派投票~")
+                return
+
         ok, msg = await cancel_vote_round(
             client,
             reply_tok,
-            canceller_id=user.id,
-            canceller_name=user.first_name or str(user.id),
+            canceller_id=canceller_id,
+            canceller_name=canceller_name,
             chat_id=chat_id,
+            is_anonymous_admin=is_anon_admin,
         )
         if not ok:
             await message.reply_text(msg)
         return
+
+    if not _is_human_tg_user(user):
+        return
+    assert user is not None and user.id is not None
 
     cd_key = f"{_START_CD_PREFIX}{chat_id}"
     if not await coin_guard.reserve_once_key(cd_key, _CHAT_START_COOLDOWN):
@@ -985,13 +1206,28 @@ async def start_minority_vote(client: Client, message: types.Message) -> None:
         min_voters=app_config.coin_vote_min_voters,
     )
 
+    max_active = max(1, int(app_config.coin_vote_max_active_per_chat))
     token = secrets.token_hex(5)
     provisional_ends = time.time() + duration + 60
     if not await _reserve_chat_poll_slot(chat_id, token, provisional_ends):
         await common.memttlcache.delete(cd_key)
         await message.reply_text(
-            f"本群同时进行的少数派投票已达上限（{_MAX_ACTIVE_POLLS_PER_CHAT} 局），"
+            f"本群同时进行的少数派投票已达上限（{max_active} 局），"
             "等其中一局开票或点「✖️ 取消本局」后再开新题吧~"
+        )
+        return
+
+    user_start_limit = app_config.coin_vote_user_start_daily_limit
+    user_start_key = _DAILY_USER_START_FMT.format(
+        user_id=user.id, day=coin_guard.utc_day_str()
+    )
+    if user_start_limit > 0 and not await coin_guard.reserve_daily_quota(
+        daily_key=user_start_key, daily_limit=user_start_limit
+    ):
+        await _release_chat_poll_slot(chat_id, token)
+        await common.memttlcache.delete(cd_key)
+        await message.reply_text(
+            f"你今天已经发起过 {user_start_limit} 局少数派投票啦，明天再来开新题吧~"
         )
         return
 
@@ -1017,7 +1253,10 @@ async def start_minority_vote(client: Client, message: types.Message) -> None:
             initiator_user_id=user.id,
             is_forum=is_forum,
         )
-        group_eligible = await coin_guard.is_group_eligible_for_coins(chat_id)
+        group_eligible = (
+            await coin_guard.is_group_eligible_for_coins(chat_id)
+            and await _chat_has_reward_quota_left(chat_id)
+        )
         ends_at = time.time() + duration
         round_data: dict[str, Any] = {
             "token": token,
