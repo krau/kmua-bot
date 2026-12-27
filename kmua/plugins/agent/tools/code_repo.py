@@ -246,6 +246,28 @@ async def close_code_repository() -> None:
         logger.info("Code repository closed")
 
 
+def _normalize_repo_path(path: str) -> str:
+    cleaned = (path or "/").strip().replace("\\", "/")
+    cleaned = "/" + cleaned.strip("/")
+    return cleaned if cleaned != "/" else "/"
+
+
+def _is_missing_path_error(exc: BaseException) -> bool:
+    if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        return True
+    msg = str(exc)
+    return "ENOENT" in msg or "ENOTDIR" in msg
+
+
+def _candidate_repo_paths(path: str) -> list[str]:
+    norm = _normalize_repo_path(path)
+    if norm == "/" or norm == "/kmua" or norm.startswith("/kmua/"):
+        return [norm]
+    # Codebase files live under /kmua/...; models often pass kmua://plugins/...
+    # assuming kmua:// is already rooted at /kmua.
+    return [norm, f"/kmua{norm}"]
+
+
 async def list_files(
     path: str = "/", include_dirs: bool = True
 ) -> list[dict[str, Any]]:
@@ -254,44 +276,58 @@ async def list_files(
     if agent is None:
         raise RuntimeError("Code repository not initialized")
 
-    try:
-        entries = await agent.fs.readdir(path)
-        result = []
+    entries: list[str] | None = None
+    resolved_path = _normalize_repo_path(path)
+    last_error: Exception | None = None
+    for candidate in _candidate_repo_paths(path):
+        try:
+            entries = await agent.fs.readdir(candidate)
+            resolved_path = candidate
+            last_error = None
+            break
+        except Exception as e:
+            last_error = e
+            if not _is_missing_path_error(e):
+                break
 
-        for name in entries:
-            entry_path = f"{path}/{name}" if path != "/" else f"/{name}"
+    if entries is None:
+        if last_error is not None and _is_missing_path_error(last_error):
+            logger.debug(f"Code repo path not found for list_files({path!r}): {last_error}")
+        elif last_error is not None:
+            logger.error(f"Error listing files in {path}: {last_error}")
+        return []
 
-            try:
-                stats = await agent.fs.stat(entry_path)
-                is_dir = stats.is_directory()
+    result = []
+    for name in entries:
+        entry_path = f"{resolved_path}/{name}" if resolved_path != "/" else f"/{name}"
 
-                if not include_dirs and is_dir:
-                    continue
+        try:
+            stats = await agent.fs.stat(entry_path)
+            is_dir = stats.is_directory()
 
-                entry_info = {
-                    "name": name,
-                    "path": entry_path,
-                    "is_dir": is_dir,
-                    "size": stats.size if not is_dir else None,
-                }
-
-                if not is_dir:
-                    try:
-                        content = await agent.fs.read_file(entry_path)
-                        entry_info["line_count"] = len(content.splitlines())
-                    except Exception:
-                        entry_info["line_count"] = None
-
-                result.append(entry_info)
-
-            except Exception:
+            if not include_dirs and is_dir:
                 continue
 
-        return result
+            entry_info = {
+                "name": name,
+                "path": entry_path,
+                "is_dir": is_dir,
+                "size": stats.size if not is_dir else None,
+            }
 
-    except Exception as e:
-        logger.error(f"Error listing files in {path}: {e}")
-        return []
+            if not is_dir:
+                try:
+                    content = await agent.fs.read_file(entry_path)
+                    entry_info["line_count"] = len(content.splitlines())
+                except Exception:
+                    entry_info["line_count"] = None
+
+            result.append(entry_info)
+
+        except Exception:
+            continue
+
+    return result
 
 
 async def read_file(path: str, start_line: int = 1, max_lines: int = 200) -> str | None:
@@ -303,33 +339,46 @@ async def read_file(path: str, start_line: int = 1, max_lines: int = 200) -> str
     if agent is None:
         raise RuntimeError("Code repository not initialized")
 
-    try:
-        content: str = await agent.fs.read_file(path)  # type: ignore
-        lines: list[str] = content.splitlines()
+    content: str | None = None
+    resolved_path = _normalize_repo_path(path)
+    last_error: Exception | None = None
+    for candidate in _candidate_repo_paths(path):
+        try:
+            content = await agent.fs.read_file(candidate)  # type: ignore
+            resolved_path = candidate
+            last_error = None
+            break
+        except Exception as e:
+            last_error = e
+            if not _is_missing_path_error(e):
+                break
 
-        start_idx = start_line - 1
-        if start_idx >= len(lines):
-            return None
-
-        end_idx = min(start_idx + max_lines, len(lines))
-        selected_lines = lines[start_idx:end_idx]
-
-        result_lines = []
-        if start_idx > 0:
-            result_lines.append(f"... ({start_idx} lines above)")
-
-        for i, line in enumerate(selected_lines, start=start_line):
-            result_lines.append(f"{i:4d}: {line}")
-
-        if end_idx < len(lines):
-            result_lines.append(f"... ({len(lines) - end_idx} lines below)")
-
-        header = f"File: {path} (lines {start_line}-{end_idx} of {len(lines)})"
-        return f"{header}\n{'=' * len(header)}\n" + "\n".join(result_lines)
-
-    except Exception as e:
-        logger.debug(f"Error reading file {path}: {e}")
+    if content is None:
+        if last_error is not None:
+            logger.debug(f"Error reading file {path}: {last_error}")
         return None
+
+    lines: list[str] = content.splitlines()
+
+    start_idx = start_line - 1
+    if start_idx >= len(lines):
+        return None
+
+    end_idx = min(start_idx + max_lines, len(lines))
+    selected_lines = lines[start_idx:end_idx]
+
+    result_lines = []
+    if start_idx > 0:
+        result_lines.append(f"... ({start_idx} lines above)")
+
+    for i, line in enumerate(selected_lines, start=start_line):
+        result_lines.append(f"{i:4d}: {line}")
+
+    if end_idx < len(lines):
+        result_lines.append(f"... ({len(lines) - end_idx} lines below)")
+
+    header = f"File: {resolved_path} (lines {start_line}-{end_idx} of {len(lines)})"
+    return f"{header}\n{'=' * len(header)}\n" + "\n".join(result_lines)
 
 
 async def search_in_files(
