@@ -235,9 +235,12 @@ async def test_qquiz_group_flow_concurrency_daily_cap_and_small_group_guard(
     correct_idx = int(round_data["correct_idx"])
     wrong_idx = (correct_idx + 1) % 4
 
-    def _make_cq(uid: int, idx: int):
+    def _make_cq(uid: int, idx: int, chat_id: int = -100500):
         return SimpleNamespace(
             from_user=SimpleNamespace(id=uid, is_bot=False, first_name=f"U{uid}"),
+            message=SimpleNamespace(
+                chat=SimpleNamespace(id=chat_id, type=ChatType.SUPERGROUP)
+            ),
             data=f"qquiz:{token}:{idx}",
             answer=AsyncMock(),
             edit_message_text=AsyncMock(),
@@ -283,6 +286,9 @@ async def test_qquiz_group_flow_concurrency_daily_cap_and_small_group_guard(
     rd2 = await common.memttlcache.get(f"{qquiz_plugin._QUIZ_ROUND_PREFIX}{token2}")
     cq_cap = SimpleNamespace(
         from_user=SimpleNamespace(id=winner_id, is_bot=False, first_name="Winner"),
+        message=SimpleNamespace(
+            chat=SimpleNamespace(id=-100500, type=ChatType.SUPERGROUP)
+        ),
         data=f"qquiz:{token2}:{rd2['correct_idx']}",
         answer=AsyncMock(),
         edit_message_text=AsyncMock(),
@@ -302,6 +308,9 @@ async def test_qquiz_group_flow_concurrency_daily_cap_and_small_group_guard(
     rd3 = await common.memttlcache.get(f"{qquiz_plugin._QUIZ_ROUND_PREFIX}{token3}")
     cq_tiny = SimpleNamespace(
         from_user=SimpleNamespace(id=1004, is_bot=False, first_name="User 3"),
+        message=SimpleNamespace(
+            chat=SimpleNamespace(id=-100501, type=ChatType.SUPERGROUP)
+        ),
         data=f"qquiz:{token3}:{rd3['correct_idx']}",
         answer=AsyncMock(),
         edit_message_text=AsyncMock(),
@@ -464,6 +473,9 @@ async def test_quest_throttle_qquiz_zero_limit_small_group_and_dm_flow(
     rd = await common.memttlcache.get(f"{qquiz_plugin._QUIZ_ROUND_PREFIX}{tok}")
     cq = SimpleNamespace(
         from_user=SimpleNamespace(id=1005, is_bot=False, first_name="U5"),
+        message=SimpleNamespace(
+            chat=SimpleNamespace(id=-100501, type=ChatType.SUPERGROUP)
+        ),
         data=f"qquiz:{tok}:{rd['correct_idx']}",
         answer=AsyncMock(),
         edit_message_text=AsyncMock(),
@@ -475,43 +487,42 @@ async def test_quest_throttle_qquiz_zero_limit_small_group_and_dm_flow(
     )
     assert ms.unlocked is False
 
-    # 4. DM /qquiz prefers eligible group (-100500) over small group (-100501), and wrong guess reveals answer.
+    # 4. DM /qquiz is ignored (group-only).
     dm_msg = SimpleNamespace(
         from_user=SimpleNamespace(id=1001, is_bot=False, first_name="U1"),
         chat=SimpleNamespace(id=1001, type=ChatType.PRIVATE),
         reply_text=AsyncMock(),
     )
     await qquiz_plugin.start_quote_quiz(None, dm_msg)  # type: ignore[arg-type]
-    dm_tok = dm_msg.reply_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data.split(":")[1]
-    dm_rd = await common.memttlcache.get(f"{qquiz_plugin._QUIZ_ROUND_PREFIX}{dm_tok}")
-    assert dm_rd["chat_id"] == -100500
-    wrong_idx = (int(dm_rd["correct_idx"]) + 1) % 4
-    cq_dm_wrong = SimpleNamespace(
-        from_user=SimpleNamespace(id=1001, is_bot=False, first_name="U1"),
-        data=f"qquiz:{dm_tok}:{wrong_idx}",
-        answer=AsyncMock(),
-        edit_message_text=AsyncMock(),
-    )
-    await qquiz_plugin.handle_quote_quiz_answer(None, cq_dm_wrong)  # type: ignore[arg-type]
-    assert "正确答案" in cq_dm_wrong.edit_message_text.await_args.args[0]
+    dm_msg.reply_text.assert_not_awaited()
 
-    # 5. Bot caller on /checkin is silently ignored (no ValueError); group /tasks does not auto-checkin.
+    # 5. Bot caller and group /checkin or /tasks are ignored (DM-only); DM /tasks does not auto-checkin.
     bot_msg = SimpleNamespace(
         from_user=SimpleNamespace(id=9999, is_bot=True, first_name="Bot"),
-        chat=SimpleNamespace(id=-100500, type=ChatType.SUPERGROUP),
+        chat=SimpleNamespace(id=9999, type=ChatType.PRIVATE),
         command=["checkin"],
         reply_text=AsyncMock(),
     )
     await gift_store.checkin_command(SimpleNamespace(me=SimpleNamespace(username="kmua")), bot_msg)  # type: ignore[arg-type]
     bot_msg.reply_text.assert_not_awaited()
 
-    grp_tasks_msg = SimpleNamespace(
+    grp_checkin_msg = SimpleNamespace(
         from_user=SimpleNamespace(id=1006, is_bot=False, first_name="U6"),
         chat=SimpleNamespace(id=-100500, type=ChatType.SUPERGROUP),
+        command=["checkin"],
+        reply_text=AsyncMock(),
+    )
+    await gift_store.checkin_command(SimpleNamespace(me=SimpleNamespace(username="kmua")), grp_checkin_msg)  # type: ignore[arg-type]
+    grp_checkin_msg.reply_text.assert_not_awaited()
+    assert (await database.get_user_config(1006)).checkin_last_day is None
+
+    dm_tasks_msg = SimpleNamespace(
+        from_user=SimpleNamespace(id=1006, is_bot=False, first_name="U6"),
+        chat=SimpleNamespace(id=1006, type=ChatType.PRIVATE),
         command=["tasks"],
         reply_text=AsyncMock(),
     )
-    await gift_store.checkin_command(SimpleNamespace(me=SimpleNamespace(username="kmua")), grp_tasks_msg)  # type: ignore[arg-type]
-    assert "今日委托已完成" in grp_tasks_msg.reply_text.await_args.args[0]
+    await gift_store.checkin_command(SimpleNamespace(me=SimpleNamespace(username="kmua")), dm_tasks_msg)  # type: ignore[arg-type]
+    assert "每日日常" in dm_tasks_msg.reply_text.await_args.args[0]
     assert (await database.get_user_config(1006)).checkin_last_day is None
 
