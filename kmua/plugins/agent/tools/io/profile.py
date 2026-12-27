@@ -1,8 +1,9 @@
 """Telegram user profiles for ``user://`` read targets.
 
 Reads are scoped to the current chat: in a group only its members, in a
-private chat only the current user. ``?include=`` optionally adds affection,
-memory, coins, marriage, activity stats and account data.
+private chat only the current user. Group reads also include the member's
+current role and Telegram-visible custom title/tag. ``?include=`` optionally adds
+affection, memory, coins, marriage, activity stats and account data.
 """
 
 from __future__ import annotations
@@ -19,7 +20,6 @@ from pyrogram.enums import ChatMemberStatus, ChatType
 from kmua import affection, common, database
 from kmua.config import app_config
 
-from ... import state
 from ...user_memory import (
     delete_user_memory_fact,
     get_user_memory,
@@ -50,17 +50,136 @@ def _profile_photo(chat: Any) -> Any | None:
     )
 
 
-def _profile_data(chat: Any) -> dict[str, Any]:
-    photo = _profile_photo(chat)
-    data: dict[str, Any] = {
-        "id": chat.id,
-        "is_bot": chat.type == ChatType.BOT,
-        "has_photo": photo is not None,
-    }
-    for key in ("first_name", "last_name", "full_name", "username", "bio"):
-        value = getattr(chat, key, None)
+def _isoformat(value: Any) -> str | None:
+    if value is None:
+        return None
+    isoformat = getattr(value, "isoformat", None)
+    return str(isoformat()) if callable(isoformat) else str(value)
+
+
+def _active_usernames(chat: Any) -> list[str]:
+    entries = getattr(chat, "usernames", None)
+    names: list[str] = []
+    for entry in entries or []:
+        name = getattr(entry, "username", None)
+        if not name and isinstance(entry, str):
+            name = entry
+        if not name or getattr(entry, "active", True) is False:
+            continue
+        name = str(name).strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _channel_data(channel: Any | None) -> dict[str, Any] | None:
+    if channel is None:
+        return None
+    data: dict[str, Any] = {}
+    for key in ("id", "title", "username"):
+        value = getattr(channel, key, None)
+        if value is not None and value != "":
+            data[key] = value
+    return data or None
+
+
+def _birthday_data(birthday: Any | None) -> dict[str, int] | None:
+    if birthday is None:
+        return None
+    data: dict[str, int] = {}
+    for key in ("day", "month", "year"):
+        value = getattr(birthday, key, None)
         if value is not None:
             data[key] = value
+    return data or None
+
+
+def _group_member_data(member: Any | None) -> dict[str, Any] | None:
+    """Current-chat membership details, including Telegram title and tag."""
+    if member is None:
+        return None
+    status = getattr(member, "status", None)
+    role = getattr(status, "value", status)
+    data: dict[str, Any] = {}
+    if role is not None:
+        data["role"] = str(role)
+        role_name = str(role)
+        if role_name in {"owner", "administrator", "creator"}:
+            # Supergroup admins expose custom_title; legacy basic groups only
+            # populate tag with the admin rank.
+            value = getattr(member, "custom_title", None) or getattr(
+                member, "tag", None
+            )
+            key = "custom_title"
+        elif role_name in {"member", "restricted"}:
+            value = getattr(member, "tag", None)
+            key = "tag"
+        else:
+            value = None
+            key = ""
+        if isinstance(value, str):
+            value = value.strip()
+        if key and value:
+            data[key] = value
+    privileges = getattr(member, "privileges", None)
+    is_anonymous = getattr(privileges, "is_anonymous", None)
+    if str(role) in {"owner", "administrator", "creator"} and is_anonymous is not None:
+        data["is_anonymous"] = is_anonymous
+    if str(role) in {"member", "restricted", "banned", "kicked"}:
+        raw_until = getattr(member, "until_date", None)
+        if raw_until is None and str(role) == "member":
+            # Pyrogram maps Bot API ChatMemberMember.until_date here.
+            raw_until = getattr(member, "subscription_until_date", None)
+        until_date = _isoformat(raw_until)
+        if until_date is not None:
+            data["until_date"] = until_date
+    return data
+
+
+def _profile_data(chat: Any, *, group_member: Any | None = None) -> dict[str, Any]:
+    photo = _profile_photo(chat)
+    user = getattr(group_member, "user", None)
+    is_bot = getattr(user, "is_bot", None) if user is not None else None
+    if is_bot is None:
+        is_bot = chat.type == ChatType.BOT
+    data: dict[str, Any] = {
+        "id": chat.id,
+        "is_bot": is_bot,
+        "has_photo": photo is not None,
+    }
+    for key in ("first_name", "last_name", "full_name", "username"):
+        value = getattr(chat, key, None)
+        if value is None and user is not None:
+            value = getattr(user, key, None)
+        if value is not None:
+            data[key] = value
+    bio = getattr(chat, "bio", None)
+    if bio is not None:
+        data["bio"] = bio
+    usernames = _active_usernames(chat)
+    if usernames:
+        data["active_usernames"] = usernames
+
+    is_premium = getattr(user, "is_premium", None) if user is not None else None
+    if is_premium:
+        data["is_premium"] = True
+    language_code = getattr(user, "language_code", None) if user is not None else None
+    if language_code:
+        data["language_code"] = language_code
+
+    birthday = getattr(chat, "birthday", None)
+    birthday_data = _birthday_data(birthday)
+    if birthday_data is not None:
+        data["birthday"] = birthday_data
+
+    personal_channel = getattr(chat, "personal_channel", None)
+    channel_data = _channel_data(personal_channel)
+    if channel_data is not None:
+        data["personal_channel"] = channel_data
+
+    member_data = _group_member_data(group_member)
+    if member_data is not None:
+        data["group_member"] = member_data
     if photo is not None:
         data["avatar"] = f"user://{chat.id}/avatar"
     return data
@@ -307,20 +426,29 @@ async def _load_user(ctx: RunContext[datatype.ContextDeps], target: int | str) -
 
 async def _ensure_target_scope(
     ctx: RunContext[datatype.ContextDeps], target: int | str
-) -> None:
+) -> Any | None:
     """Reject targets outside the current chat before loading their profile."""
     if ctx.deps.is_private:
         if isinstance(target, int) and target != ctx.deps.user_id:
             raise ValueError(
                 "In a private chat only the current user's profile is readable."
             )
-        return
+        return None
     try:
-        member = await common.get_chat_member(ctx.deps.client, ctx.deps.chat_id, target)
+        member = await common.get_chat_member(
+            ctx.deps.client,
+            ctx.deps.chat_id,
+            target,
+            use_cache=False,
+        )
     except Exception as e:
         raise ValueError(f"User {target} is not a member of this group.") from e
-    if member.status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED):
+    if (
+        member.status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
+        or getattr(member, "is_member", True) is False
+    ):
         raise ValueError(f"User {target} is not a member of this group.")
+    return member
 
 
 def _ensure_resolved_scope(ctx: RunContext[datatype.ContextDeps], chat: Any) -> None:
@@ -378,9 +506,7 @@ async def _write_user_memory(
     return f"Stored in user memory [{canonical}]"
 
 
-async def _delete_user_memory(
-    ctx: RunContext[datatype.ContextDeps], rest: str
-) -> str:
+async def _delete_user_memory(ctx: RunContext[datatype.ContextDeps], rest: str) -> str:
     """Delete part or all of the current user's persistent persona portrait."""
     target, field, match = _user_memory_target(rest, ctx.deps.user_id, allow_match=True)
     target_id = await _resolve_current_memory_user_id(ctx, target)
@@ -402,11 +528,11 @@ async def _read_user(
             "include is only available for profile metadata; call the target "
             "without /avatar for extras, or read /avatar separately."
         )
-    await _ensure_target_scope(ctx, target)
+    group_member = await _ensure_target_scope(ctx, target)
     chat = await _load_user(ctx, target)
     _ensure_resolved_scope(ctx, chat)
     if not want_avatar:
-        data = _profile_data(chat)
+        data = _profile_data(chat, group_member=group_member)
         if include:
             data.update(
                 await _extended_profile(

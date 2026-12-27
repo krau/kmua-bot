@@ -46,8 +46,11 @@ async def read(
       default 50), ?from_id=<a>&to_id=<b> for an inclusive id range, or
       ?reply_chain_of=<id> for the full reply chain of message <id> (oldest
       ancestor first, <id> last)
-    - user://current | user://<id|@username>[/avatar]
-      ?include=affection,memory,coins,marriage,gifts,stats,account|all
+    - user://current | user://<id|@username>[/avatar] — Telegram profile
+      metadata (bio, active usernames, birthday, personal channel, and optional
+      Premium/language data when Telegram supplies it); group reads also include
+      role, admin custom title or member tag.
+      Optional ?include=affection,memory,coins,marriage,gifts,stats,account|all
     - session://<session_id> | session://latest — past conversation transcript with the current user across DMs and groups (private chat only)
     - https://example.com — a web page or binary resource
 

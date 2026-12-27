@@ -5,9 +5,12 @@ Protocols:
 - work://      sandboxed workspace: files the agent writes
 - chat://      the current group: info, message history, sending quotes
 - user://      Telegram user profiles: current-chat members (or yourself in
-               private chats); optional affection/memory/coins/marriage/stats/
-               account and photos. user://current/memory[/<field>] writes one
-               fact into the current user's memory.
+               private chats), including active usernames, bio, birthday and
+               personal channel when Telegram exposes them; group reads add
+               current role, admin custom title or member tag. Optional
+               affection/memory/coins/marriage/gifts/stats/account and photos.
+               user://current/memory[/<field>] writes one fact into the current
+               user's memory.
 - memory://    the group's long-term memory
 - web://       web search
 - http(s)://   web page fetching
