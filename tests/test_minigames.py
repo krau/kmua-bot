@@ -678,3 +678,10 @@ async def test_votegame_custom_duration_target_voters_early_settle_and_group_poo
         if idx == 3:
             assert "人数已满，正在开票" in cq.answer.await_args.args[0]
     assert f"vote-lazy-settle-{tok}" in spawned
+
+    # 4. WebApp agent_runs router stays in sync with agent_trace.RUN_KINDS (prevents startup crash)
+    from kmua.database import agent_trace
+    from kmua.webapp.routers import agent_runs
+
+    assert "vote" in agent_trace.RUN_KINDS
+    assert agent_runs.router is not None
