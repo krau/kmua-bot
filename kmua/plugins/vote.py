@@ -31,13 +31,15 @@ from kmua.database.models import GroupMemory, Quote
 from kmua.logger import logger
 
 _ROUND_KEY_PREFIX = "vote:round:"
-_ACTIVE_CHAT_PREFIX = "vote:active_chat:"
-_CHAT_CD_PREFIX = "vote:chat_cd:"
+_ACTIVE_POLLS_PREFIX = "vote:active_polls:"
+_MSG_TOKEN_PREFIX = "vote:msg_token:"
+_START_CD_PREFIX = "vote:start_cd:"
 _RECENT_TOPICS_PREFIX = "vote:recent_topics:"
 _DAILY_COIN_FMT = "user:{user_id}:vote_coins:{day}"
 
 _AI_GEN_TIMEOUT = 15.0
-_CHAT_COOLDOWN_AFTER_SETTLE = 30
+_CHAT_START_COOLDOWN = 15
+_MAX_ACTIVE_POLLS_PER_CHAT = 3
 _RECENT_TOPICS_MAX = 12
 _RECENT_TOPICS_TTL = 86400 * 7
 _LIVE_EDIT_MIN_INTERVAL = 3.0
@@ -45,6 +47,7 @@ _MAX_HINT_CHARS = 40
 _MIN_CUSTOM_DURATION = 30
 _MAX_CUSTOM_DURATION = 86400
 _MAX_TARGET_VOTERS = 200
+_CANCEL_WORDS = frozenset({"cancel", "取消"})
 
 _DURATION_TOKEN_RE = re.compile(
     r"^(?:(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|小时|时)|"
@@ -124,6 +127,9 @@ FALLBACK_TOPICS: tuple[VoteTopic, ...] = (
 _VOTE_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, weakref.WeakValueDictionary[str, asyncio.Lock]
 ] = weakref.WeakKeyDictionary()
+_CHAT_VOTE_LOCKS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, weakref.WeakValueDictionary[int, asyncio.Lock]
+] = weakref.WeakKeyDictionary()
 
 
 def _vote_lock(token: str) -> asyncio.Lock:
@@ -136,6 +142,19 @@ def _vote_lock(token: str) -> asyncio.Lock:
     if lock is None:
         lock = asyncio.Lock()
         per_loop[token] = lock
+    return lock
+
+
+def _chat_vote_lock(chat_id: int) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    per_loop = _CHAT_VOTE_LOCKS.get(loop)
+    if per_loop is None:
+        per_loop = weakref.WeakValueDictionary()
+        _CHAT_VOTE_LOCKS[loop] = per_loop
+    lock = per_loop.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        per_loop[chat_id] = lock
     return lock
 
 
@@ -454,7 +473,7 @@ async def _generate_topic_with_ai(
             timeout=_AI_GEN_TIMEOUT,
         )
         try:
-            await quota.settle(subject, result.usage())
+            await quota.settle(subject, result.usage)
         except Exception as e:
             logger.debug(f"vote: quota settle failed for chat {chat_id}: {e}")
         return _normalize_topic(result.output)
@@ -568,7 +587,13 @@ def _render_open_poll(
                     f"🅱️ {round_data['option_b']}",
                     callback_data=f"mv:{token}:B",
                 ),
-            ]
+            ],
+            [
+                types.InlineKeyboardButton(
+                    "✖️ 取消本局",
+                    callback_data=f"mv:{token}:cancel",
+                ),
+            ],
         ]
     )
     return text, markup
@@ -582,11 +607,159 @@ def _format_bar(count: int, total: int, width: int = 8) -> str:
     return "▰" * filled + "▱" * (width - filled)
 
 
-async def _release_active_slot(chat_id: int, token: str) -> None:
-    active_key = f"{_ACTIVE_CHAT_PREFIX}{chat_id}"
-    cur = await common.memttlcache.get(active_key)
-    if cur == token or cur is True:
-        await common.memttlcache.delete(active_key)
+async def _prune_active_polls(
+    active: dict[str, float], now: float
+) -> dict[str, float]:
+    kept: dict[str, float] = {}
+    for tok, exp in active.items():
+        if exp <= now:
+            continue
+        rd = await common.memttlcache.get(f"{_ROUND_KEY_PREFIX}{tok}")
+        if isinstance(rd, dict) and rd.get("settled"):
+            continue
+        kept[tok] = exp
+    return kept
+
+
+async def _reserve_chat_poll_slot(
+    chat_id: int, token: str, ends_at: float
+) -> bool:
+    """Reserve one of the chat's concurrent poll slots (up to _MAX_ACTIVE_POLLS_PER_CHAT)."""
+    key = f"{_ACTIVE_POLLS_PREFIX}{chat_id}"
+    async with _chat_vote_lock(chat_id):
+        now = time.time()
+        raw = await common.memttlcache.get(key)
+        active: dict[str, float] = (
+            {str(k): float(v) for k, v in raw.items()}
+            if isinstance(raw, dict)
+            else {}
+        )
+        active = await _prune_active_polls(active, now)
+        if len(active) >= _MAX_ACTIVE_POLLS_PER_CHAT:
+            if active:
+                ttl = max(120, int(max(active.values()) - now) + 300)
+                await common.memttlcache.set(key, active, ttl=ttl)
+            else:
+                await common.memttlcache.delete(key)
+            return False
+        active[token] = ends_at
+        ttl = max(120, int(max(active.values()) - now) + 300)
+        await common.memttlcache.set(key, active, ttl=ttl)
+        return True
+
+
+async def _refresh_chat_poll_slot(
+    chat_id: int, token: str, ends_at: float
+) -> None:
+    key = f"{_ACTIVE_POLLS_PREFIX}{chat_id}"
+    async with _chat_vote_lock(chat_id):
+        now = time.time()
+        raw = await common.memttlcache.get(key)
+        active: dict[str, float] = (
+            {str(k): float(v) for k, v in raw.items()}
+            if isinstance(raw, dict)
+            else {}
+        )
+        active[token] = ends_at
+        ttl = max(120, int(max(active.values()) - now) + 300)
+        await common.memttlcache.set(key, active, ttl=ttl)
+
+
+async def _release_chat_poll_slot(chat_id: int, token: str) -> None:
+    key = f"{_ACTIVE_POLLS_PREFIX}{chat_id}"
+    async with _chat_vote_lock(chat_id):
+        now = time.time()
+        raw = await common.memttlcache.get(key)
+        if not isinstance(raw, dict):
+            return
+        active = {
+            str(k): float(v)
+            for k, v in raw.items()
+            if str(k) != token and float(v) > now
+        }
+        if active:
+            ttl = max(120, int(max(active.values()) - now) + 300)
+            await common.memttlcache.set(key, active, ttl=ttl)
+        else:
+            await common.memttlcache.delete(key)
+
+
+async def _can_cancel_poll(
+    client: Client, chat_id: int, user_id: int, initiator_id: int | None
+) -> bool:
+    if initiator_id is not None and user_id == initiator_id:
+        return True
+    if user_id in app_config.owners:
+        return True
+    try:
+        member = await client.get_chat_member(chat_id, user_id)
+        return member.status in (
+            enums.ChatMemberStatus.ADMINISTRATOR,
+            enums.ChatMemberStatus.OWNER,
+        )
+    except Exception:
+        return False
+
+
+async def cancel_vote_round(
+    client: Client,
+    token: str,
+    *,
+    canceller_id: int,
+    canceller_name: str,
+    chat_id: int,
+) -> tuple[bool, str]:
+    """Cancel an open poll if `canceller_id` is the initiator, group admin, or owner."""
+    round_key = f"{_ROUND_KEY_PREFIX}{token}"
+    initial = await common.memttlcache.get(round_key)
+    if not isinstance(initial, dict):
+        return False, "这局投票已经过期啦~"
+    if initial.get("settled"):
+        return False, "这局已经结束了哦"
+    if int(initial.get("chat_id") or 0) != chat_id:
+        return False, "请在原群聊中操作哦"
+
+    initiator_id = initial.get("initiator_id")
+    allowed = await _can_cancel_poll(
+        client,
+        chat_id,
+        canceller_id,
+        int(initiator_id) if isinstance(initiator_id, int) else None,
+    )
+    if not allowed:
+        return False, "只有发起者或群管理员才能取消本局投票哦"
+
+    async with _vote_lock(token):
+        round_data = await common.memttlcache.get(round_key)
+        if not isinstance(round_data, dict):
+            return False, "这局投票已经过期啦~"
+        if round_data.get("settled"):
+            return False, "这局已经结束了哦"
+        if int(round_data.get("chat_id") or 0) != chat_id:
+            return False, "请在原群聊中操作哦"
+        round_data["settled"] = True
+        round_data["cancelled"] = True
+        await common.memttlcache.set(round_key, round_data, ttl=120)
+        snapshot = dict(round_data)
+
+    message_id = int(snapshot.get("message_id") or 0)
+    pending_task = _pending_settle_tasks.pop(token, None)
+    if pending_task is not None and pending_task is not asyncio.current_task():
+        pending_task.cancel()
+    await _release_chat_poll_slot(chat_id, token)
+    if message_id > 0:
+        await common.memttlcache.delete(f"{_MSG_TOKEN_PREFIX}{chat_id}:{message_id}")
+
+    question = html.escape(str(snapshot.get("question") or ""))
+    safe_name = html.escape(canceller_name or str(canceller_id))
+    cancel_text = (
+        "⚖️ <b>少数派二选一 · 已取消</b>\n"
+        f"<blockquote>{question}</blockquote>\n"
+        f"<i>已由 {safe_name} 取消本局投票。</i>"
+    )
+    if message_id > 0:
+        await _edit_settled_message(client, chat_id, message_id, cancel_text)
+    return True, "已取消本局投票"
 
 
 async def _edit_settled_message(
@@ -636,10 +809,9 @@ async def settle_vote_round(client: Client, token: str) -> dict[str, Any] | None
     pending_task = _pending_settle_tasks.pop(token, None)
     if pending_task is not None and pending_task is not asyncio.current_task():
         pending_task.cancel()
-    await _release_active_slot(chat_id, token)
-    await common.memttlcache.set(
-        f"{_CHAT_CD_PREFIX}{chat_id}", True, ttl=_CHAT_COOLDOWN_AFTER_SETTLE
-    )
+    await _release_chat_poll_slot(chat_id, token)
+    if message_id > 0:
+        await common.memttlcache.delete(f"{_MSG_TOKEN_PREFIX}{chat_id}:{message_id}")
 
     votes: dict[int, str] = {
         int(uid): str(choice) for uid, choice in (snapshot.get("votes") or {}).items()
@@ -771,11 +943,42 @@ async def start_minority_vote(client: Client, message: types.Message) -> None:
     assert user is not None and user.id is not None
 
     chat_id = chat.id
-    if await common.memttlcache.get(f"{_CHAT_CD_PREFIX}{chat_id}"):
-        await message.reply_text("刚开完一局少数派投票，稍歇一下再来~")
+    raw_args = (
+        list(message.command[1:])
+        if message.command and len(message.command) > 1
+        else []
+    )
+
+    # Support replying to a poll message with `/votegame cancel` / `/votegame 取消`.
+    if len(raw_args) == 1 and raw_args[0].strip().lower() in _CANCEL_WORDS:
+        replied = message.reply_to_message
+        if replied is None or not replied.id:
+            await message.reply_text(
+                "请直接点击对应投票下方的「✖️ 取消本局」按钮，或回复该投票消息发送 /votegame cancel。"
+            )
+            return
+        reply_tok = await common.memttlcache.get(
+            f"{_MSG_TOKEN_PREFIX}{chat_id}:{replied.id}"
+        )
+        if not isinstance(reply_tok, str) or not reply_tok:
+            await message.reply_text("这条消息不是进行中的少数派投票哦~")
+            return
+        ok, msg = await cancel_vote_round(
+            client,
+            reply_tok,
+            canceller_id=user.id,
+            canceller_name=user.first_name or str(user.id),
+            chat_id=chat_id,
+        )
+        if not ok:
+            await message.reply_text(msg)
         return
 
-    raw_args = list(message.command[1:]) if message.command and len(message.command) > 1 else []
+    cd_key = f"{_START_CD_PREFIX}{chat_id}"
+    if not await coin_guard.reserve_once_key(cd_key, _CHAT_START_COOLDOWN):
+        await message.reply_text("开局太快啦，稍等几秒再开新题~")
+        return
+
     duration, target_voters, user_hint = _parse_vote_args(
         raw_args,
         default_duration=app_config.coin_vote_duration_seconds,
@@ -783,9 +986,13 @@ async def start_minority_vote(client: Client, message: types.Message) -> None:
     )
 
     token = secrets.token_hex(5)
-    active_key = f"{_ACTIVE_CHAT_PREFIX}{chat_id}"
-    if not await coin_guard.reserve_once_key(active_key, duration + 120, value=token):
-        await message.reply_text("本群正在进行一局少数派投票，等这局开票后再开新题吧~")
+    provisional_ends = time.time() + duration + 60
+    if not await _reserve_chat_poll_slot(chat_id, token, provisional_ends):
+        await common.memttlcache.delete(cd_key)
+        await message.reply_text(
+            f"本群同时进行的少数派投票已达上限（{_MAX_ACTIVE_POLLS_PER_CHAT} 局），"
+            "等其中一局开票或点「✖️ 取消本局」后再开新题吧~"
+        )
         return
 
     is_forum = bool(
@@ -816,6 +1023,7 @@ async def start_minority_vote(client: Client, message: types.Message) -> None:
             "token": token,
             "chat_id": chat_id,
             "message_id": sent_msg.id if sent_msg is not None else 0,
+            "initiator_id": user.id,
             "question": topic.question,
             "option_a": topic.option_a,
             "option_b": topic.option_b,
@@ -855,8 +1063,12 @@ async def start_minority_vote(client: Client, message: types.Message) -> None:
                     await common.memttlcache.set(
                         round_key, latest, ttl=duration + 300
                     )
-        # Refresh active slot TTL after AI generation & Telegram send finish.
-        await common.memttlcache.set(active_key, token, ttl=duration + 120)
+        await common.memttlcache.set(
+            f"{_MSG_TOKEN_PREFIX}{chat_id}:{sent_msg.id}",
+            token,
+            ttl=duration + 300,
+        )
+        await _refresh_chat_poll_slot(chat_id, token, ends_at)
         task = common.spawn(
             _settle_after_delay(client, token, duration),
             name=f"vote-settle-{token}",
@@ -864,14 +1076,50 @@ async def start_minority_vote(client: Client, message: types.Message) -> None:
         if isinstance(task, asyncio.Task):
             _pending_settle_tasks[token] = task
     except Exception as e:
-        await _release_active_slot(chat_id, token)
+        await _release_chat_poll_slot(chat_id, token)
         await common.memttlcache.delete(round_key)
+        await common.memttlcache.delete(cd_key)
         logger.debug(f"vote: failed to start round in chat {chat_id}: {e}")
         if sent_msg is not None:
             try:
                 await sent_msg.edit_text("发起少数派投票失败了，稍后再试试吧~")
             except Exception:
                 pass
+
+
+@Client.on_callback_query(filters.regex(r"^mv:([0-9a-f]+):cancel$"), group=0)
+async def handle_minority_vote_cancel(
+    client: Client, callback_query: types.CallbackQuery
+) -> None:
+    user = callback_query.from_user
+    if not _is_human_tg_user(user):
+        return
+    assert user is not None and user.id is not None
+
+    cb_chat = getattr(getattr(callback_query, "message", None), "chat", None)
+    if cb_chat is None or cb_chat.type == enums.ChatType.PRIVATE:
+        try:
+            await callback_query.answer("请在群聊中操作哦", show_alert=True)
+        except errors.BadRequest:
+            pass
+        return
+
+    parts = str(callback_query.data or "").split(":")
+    if len(parts) != 3:
+        return
+    token = parts[1]
+
+    ok, toast = await cancel_vote_round(
+        client,
+        token,
+        canceller_id=user.id,
+        canceller_name=user.first_name or str(user.id),
+        chat_id=cb_chat.id,
+    )
+    try:
+        await callback_query.answer(toast, show_alert=not ok)
+    except errors.BadRequest:
+        pass
 
 
 @Client.on_callback_query(filters.regex(r"^mv:([0-9a-f]+):([AB])$"), group=0)
@@ -912,6 +1160,8 @@ async def handle_minority_vote_click(
         now = time.time()
         if not isinstance(round_data, dict):
             toast = "这局投票已经过期啦~"
+        elif round_data.get("cancelled"):
+            toast = "这局投票已经取消啦~"
         elif round_data.get("settled"):
             toast = "这局已经开票啦~"
         elif cb_chat.id != round_data.get("chat_id"):
