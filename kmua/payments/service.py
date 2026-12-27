@@ -266,6 +266,29 @@ async def _send_credits_receipt_and_praise(
     new_balance: int,
     plan_summary: str,
 ) -> None:
+    """Deliver receipt + praise; never raises.
+
+    Credits are already committed when this runs, so a failure here must not
+    propagate into pollers (a retry would see `duplicate` and the receipt would
+    be lost anyway) or into the caller's success response.
+    """
+    try:
+        await _deliver_credits_receipt(
+            record=record, new_balance=new_balance, plan_summary=plan_summary
+        )
+    except Exception as e:
+        logger.warning(
+            f"payments: receipt delivery failed for record {record.id}: "
+            f"{e.__class__.__name__}: {e}"
+        )
+
+
+async def _deliver_credits_receipt(
+    *,
+    record: database.PaymentRecord,
+    new_balance: int,
+    plan_summary: str,
+) -> None:
     """Deliver deterministic receipt first, then proactively send kmua's praise."""
     client = _get_tg_client()
     target_scope = record.target_scope or database.SCOPE_USER
