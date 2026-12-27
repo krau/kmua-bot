@@ -261,8 +261,8 @@ async def claim_command(client: Client, message: Message) -> None:
         target_scope=target_scope,
         target_id=target_id,
     )
-    if not res.ok:
-        await message.reply_text(res.message)
+    # Success also replies here: the DM receipt may fail if the user blocked the bot.
+    await message.reply_text(res.message)
 
 
 async def _validate_buy_callback(
@@ -397,8 +397,16 @@ async def cb_pay_go(client: Client, cq: CallbackQuery) -> None:
             target_id=target_id,
             chain=chain,
         )
-    except Exception as e:
+    except ValueError as e:
+        # `create_credits_order` raises ValueError with user-facing copy only.
         await cq.answer(str(e)[:180], show_alert=True)
+        return
+    except Exception as e:
+        logger.warning(
+            f"payments: create_credits_order failed for user {cq.from_user.id}: "
+            f"{e.__class__.__name__}: {e}"
+        )
+        await cq.answer("创建订单失败，请稍后再试。", show_alert=True)
         return
 
     plan = payment_service.get_credit_plan(plan_id)
