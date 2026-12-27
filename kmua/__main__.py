@@ -305,12 +305,14 @@ async def init_bot(client: Client = client):
             seconds=30,
         )
 
-    if app_config.payment_enabled:
-        common.jobqueue.add_interval_job(
-            "payment_poll",
-            jobs.payment_poll_tick,
-            seconds=app_config.payment_poll_interval_seconds,
-        )
+    # Registered unconditionally: the tick no-ops while `payment_enabled` is off,
+    # so enabling payments via config reload takes effect without a restart.
+    # (`payment_poll_interval_seconds` itself is read once at startup.)
+    common.jobqueue.add_interval_job(
+        "payment_poll",
+        jobs.payment_poll_tick,
+        seconds=app_config.payment_poll_interval_seconds,
+    )
 
     # 新成员验证: 重启后恢复进行中的会话; 周期 sweep 处理超时/停用/聊天删除
     await verify_plugin.load_active_sessions()
