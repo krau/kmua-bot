@@ -490,3 +490,12 @@ async def agent_schedules_tick() -> None:
     from kmua.plugins.agent.scheduler import poll_scheduled_tasks
 
     await poll_scheduled_tasks()
+
+
+async def payment_poll_tick() -> None:
+    """Poll Afdian fallback orders and crypto transfers (TRC20 USDT / EVM USDC)."""
+    if not app_config.payment_enabled:
+        return
+    from kmua.payments.service import poll_payments_tick
+
+    await poll_payments_tick()
