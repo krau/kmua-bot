@@ -75,7 +75,9 @@ class SearchConfig(pydantic.BaseModel):
     )
 
 
-_PLAN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+# Kept short so `pay_go:chat:<chat_id>:<plan_id>:<provider>:<chain>` callback
+# data stays within Telegram's 64-byte limit.
+_PLAN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,12}$")
 
 
 def _validate_price_str(value: Any, *, field_name: str) -> str:
@@ -114,7 +116,7 @@ class PaymentCreditPlan(pydantic.BaseModel):
         cleaned = value.strip()
         if not _PLAN_ID_RE.fullmatch(cleaned):
             raise ValueError(
-                f"PaymentCreditPlan.id must match [A-Za-z0-9_-]{{1,32}}: {value!r}"
+                f"PaymentCreditPlan.id must match [A-Za-z0-9_-]{{1,12}}: {value!r}"
             )
         return cleaned
 
