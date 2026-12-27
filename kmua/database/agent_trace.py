@@ -42,6 +42,8 @@ RUN_KINDS: tuple[str, ...] = (
     "proactive",
     "scheduled_task",
     "channel_comment",
+    "sponsor_thanks",
+    "purchase_praise",
     "rss_digest",
     "rss_broadcast",
     "sticker_description",
