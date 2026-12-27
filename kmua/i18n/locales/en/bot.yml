@@ -484,9 +484,11 @@ bot:
     d: Delete a quote
     qrand: Random quote
     qquiz: Guess the quote author
+    votegame: Minority vote mini-game
     qp: Set quote probability
     checkin: Daily check-in
     tasks: Daily quests and achievements
+    garden: Greenhouse flower hunt
     t: Get a title|Bestow a title
     sett: Set title permissions
     id: Get chat ID

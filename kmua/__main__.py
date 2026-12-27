@@ -172,6 +172,7 @@ async def init_bot(client: Client = client):
         BotCommand("d", i18n.t("bot.cmd.d", locale=app_config.lang)),
         BotCommand("qrand", i18n.t("bot.cmd.qrand", locale=app_config.lang)),
         BotCommand("qquiz", i18n.t("bot.cmd.qquiz", locale=app_config.lang)),
+        BotCommand("votegame", i18n.t("bot.cmd.votegame", locale=app_config.lang)),
         BotCommand("qp", i18n.t("bot.cmd.qp", locale=app_config.lang)),
         BotCommand("t", i18n.t("bot.cmd.t", locale=app_config.lang)),
         BotCommand("td", i18n.t("bot.cmd.td", locale=app_config.lang)),
@@ -196,7 +197,7 @@ async def init_bot(client: Client = client):
     private_commands = [
         BotCommand("checkin", i18n.t("bot.cmd.checkin", locale=app_config.lang)),
         BotCommand("tasks", i18n.t("bot.cmd.tasks", locale=app_config.lang)),
-        BotCommand("qquiz", i18n.t("bot.cmd.qquiz", locale=app_config.lang)),
+        BotCommand("garden", i18n.t("bot.cmd.garden", locale=app_config.lang)),
         BotCommand("buygift", i18n.t("bot.cmd.buygift", locale=app_config.lang)),
         BotCommand("gift", i18n.t("bot.cmd.gift", locale=app_config.lang)),
     ]
