@@ -493,13 +493,18 @@ export type AgentRunKind =
   | "ask"
   | "followup"
   | "followup_relevance"
+  | "proactive"
+  | "scheduled_task"
   | "channel_comment"
+  | "sponsor_thanks"
+  | "purchase_praise"
   | "rss_digest"
   | "rss_broadcast"
   | "sticker_description"
   | "memory"
   | "transcription"
-  | "compaction";
+  | "compaction"
+  | "vote";
 
 /** How a run ended. Mirrors `RUN_STATUSES`. */
 export type AgentRunStatus = "ok" | "error" | "timeout" | "cancelled" | "rejected";
