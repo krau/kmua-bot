@@ -46,7 +46,9 @@ def _format_local_time(dt: datetime | None, tz_name: str) -> str:
         return ensure_utc(dt).isoformat()
 
 
-def _format_task_summary(task: AgentScheduledTask) -> str:
+def _format_task_summary(
+    task: AgentScheduledTask, *, include_prompt: bool = False
+) -> str:
     sched = (
         f"cron `{task.cron_expr}` ({task.timezone})"
         if task.schedule_type == SCHEDULE_TYPE_CRON
@@ -64,6 +66,9 @@ def _format_task_summary(task: AgentScheduledTask) -> str:
     )
     if task.last_error:
         line += f" | last_error: {task.last_error}"
+    if include_prompt and task.prompt:
+        indented = "\n".join(f"    {p_line}" for p_line in task.prompt.splitlines())
+        line += f"\n  prompt:\n{indented}"
     return line
 
 
@@ -160,9 +165,14 @@ async def manage_scheduled_tasks(
 
     Modes:
     - `message` (0 token): sends `prompt` verbatim; prefer when no live data or AI reasoning is needed.
-    - `agent` (default on create): runs AI with tools; write a self-contained `prompt` (no unresolved
-      pronouns). For conditional alerts, tell the future run to call `EndTurn` if nothing to report.
+    - `agent` (default on create): runs AI with tools in a cold-start context (group/cron runs have no
+      live chat history, only the task's own previous output). Write a self-contained `prompt` that
+      captures concrete facts, preferences, and formatting from this conversation, and notes any tools
+      or sources to check (e.g. `memory://`, `chat://`, `web://`). For conditional alerts, tell the
+      future run to call `EndTurn` if nothing to report.
 
+    Before updating a task's `prompt`, call `list` first to read its current `prompt` and merge
+    changes instead of blindly overwriting existing details.
     Resolve relative times against current time first (`time_info` if unsure).
     Refer to tasks by `title` in replies; keep `task_id` internal.
 
@@ -189,7 +199,9 @@ async def manage_scheduled_tasks(
         tasks = await database.list_scheduled_tasks(user_id, chat_id=chat_id)
         if not tasks:
             return "No scheduled tasks found in this chat."
-        return "Scheduled tasks:\n" + "\n".join(_format_task_summary(t) for t in tasks)
+        return "Scheduled tasks:\n" + "\n".join(
+            _format_task_summary(t, include_prompt=True) for t in tasks
+        )
 
     if operation == "create":
         if not title or not title.strip():
