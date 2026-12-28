@@ -1,10 +1,15 @@
+from collections.abc import Iterable
 from string import Template
 
 import pyrogram
 from pyrogram.client import Client
 
 from kmua import common, database, i18n
+from kmua.common.chat_member import joined_chat_member
+from kmua.common.coin_guard import reserve_once_key
 from kmua.logger import logger
+
+_JOIN_GREETING_DEDUP_TTL = 60
 
 
 @Client.on_message(pyrogram.filters.command("greet") & pyrogram.filters.group, group=0)
@@ -82,26 +87,76 @@ async def set_greeting_command(client: Client, message: pyrogram.types.Message):
             )
 
 
-@Client.on_message(pyrogram.filters.new_chat_members, group=1)
-async def greeting_new_member(client: Client, message: pyrogram.types.Message):
-    chat = message.chat
-    if not chat or chat.id is None:
+async def _greet_join_users(
+    client: Client,
+    chat: pyrogram.types.Chat,
+    users: Iterable[pyrogram.types.User | None],
+    *,
+    reply_to: pyrogram.types.Message | None = None,
+) -> None:
+    chat_id = getattr(chat, "id", None)
+    if chat_id is None:
         return
-    db_chat = await database.get_chat_by_id(chat.id)
+    db_chat = await database.get_chat_by_id(chat_id)
     if db_chat is None:
         return
-    chat_config = db_chat.chat_config
-    if not chat_config.greeting:
+    greeting = db_chat.chat_config.greeting
+    if not greeting:
         return
-    if not message.new_chat_members:
+
+    template = Template(greeting)
+    for member in users:
+        if member is None or member.id is None:
+            continue
+        if client.me is not None and member.id == client.me.id:
+            continue
+        dedup_key = f"join_greeting:{chat_id}:{member.id}"
+        if not await reserve_once_key(dedup_key, _JOIN_GREETING_DEDUP_TTL):
+            continue
+        try:
+            greet_text = template.safe_substitute(
+                user=member.mention(style="html"),
+                chat=chat.title,
+            )
+            if reply_to is not None:
+                await reply_to.reply(
+                    greet_text,
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
+                )
+            else:
+                await client.send_message(
+                    chat_id,
+                    greet_text,
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
+                )
+        except Exception as e:
+            await common.memttlcache.delete(dedup_key)
+            logger.error(
+                f"Error sending greeting to {member.id} in {chat_id}: "
+                f"{e.__class__.__name__}: {e}"
+            )
+
+
+@Client.on_message(pyrogram.filters.new_chat_members & pyrogram.filters.group, group=1)
+async def greeting_new_member(client: Client, message: pyrogram.types.Message) -> None:
+    """Fallback for chats that still deliver the join service message."""
+    chat = message.chat
+    if chat is None or not message.new_chat_members:
         return
-    new_member = message.new_chat_members[0]  # TODO: handle multiple new members
-    t = Template(chat_config.greeting)
-    greet_text = t.safe_substitute(
-        user=new_member.mention(style="html"),
-        chat=chat.title,
+    await _greet_join_users(
+        client,
+        chat,
+        message.new_chat_members,
+        reply_to=message,
     )
-    await message.reply(
-        greet_text,
-        parse_mode=pyrogram.enums.ParseMode.HTML,
-    )
+
+
+@Client.on_chat_member_updated(pyrogram.filters.group, group=1)
+async def greeting_chat_member_joined(
+    client: Client, update: pyrogram.types.ChatMemberUpdated
+) -> None:
+    """Reliable join trigger; large groups may stop sending new_chat_members."""
+    member = joined_chat_member(update)
+    if member is None or member.user is None:
+        return
+    await _greet_join_users(client, update.chat, [member.user])

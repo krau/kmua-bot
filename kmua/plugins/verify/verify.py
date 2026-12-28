@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 
 import pyrogram
@@ -10,6 +11,7 @@ from pyrogram.errors import RPCError
 from pyrogram.types import CallbackQuery
 
 from kmua import common, database, enums
+from kmua.common.chat_member import joined_chat_member
 from kmua.database.models import ChatConfig, VerificationSession
 from kmua.i18n import i18n
 from kmua.logger import logger
@@ -58,18 +60,12 @@ from kmua.plugins.verify.session import (
 # --------------------------------------------------------------------------- 处理器
 
 
-@Client.on_message(pyrogram.filters.new_chat_members & pyrogram.filters.group, group=2)
-async def on_new_members(client: Client, message: pyrogram.types.Message) -> None:
-    """新成员入群 -> 按策略/配置验证: 限制发言 + 发 challenge。"""
-    chat = message.chat
-    if chat is None:
-        return
-    chat_id = chat.id
-    if chat_id is None:
-        return
-    new_members = message.new_chat_members
-    if not new_members:
-        return
+async def _verify_join_users(
+    client: Client,
+    chat_id: int,
+    users: Iterable[pyrogram.types.User | None],
+) -> None:
+    """Run join-triggered verification for a batch of newly joined users."""
     config = await _chat_config(chat_id)
     if config is None or not config.verify_enabled:
         return
@@ -85,8 +81,8 @@ async def on_new_members(client: Client, message: pyrogram.types.Message) -> Non
         )
         return
 
-    for user in new_members:
-        if user is None:
+    for user in users:
+        if user is None or user.id is None:
             continue
         if client.me is not None and user.id == client.me.id:
             continue  # bot 自己被拉入群
@@ -94,6 +90,30 @@ async def on_new_members(client: Client, message: pyrogram.types.Message) -> Non
             client,
             VerifyContext(chat_id=chat_id, user=user, is_join=True),
         )
+
+
+@Client.on_message(pyrogram.filters.new_chat_members & pyrogram.filters.group, group=2)
+async def on_new_members(client: Client, message: pyrogram.types.Message) -> None:
+    """Fallback for chats that still deliver the join service message."""
+    chat = message.chat
+    if chat is None or chat.id is None:
+        return
+    new_members = message.new_chat_members
+    if not new_members:
+        return
+    await _verify_join_users(client, chat.id, new_members)
+
+
+@Client.on_chat_member_updated(pyrogram.filters.group, group=2)
+async def on_chat_member_joined(
+    client: Client, update: pyrogram.types.ChatMemberUpdated
+) -> None:
+    """Reliable join trigger; large groups may stop sending new_chat_members."""
+    chat_id = getattr(update.chat, "id", None)
+    member = joined_chat_member(update)
+    if chat_id is None or member is None or member.user is None:
+        return
+    await _verify_join_users(client, chat_id, [member.user])
 
 
 @Client.on_callback_query(pyrogram.filters.regex(r"^verify:"), group=0)
