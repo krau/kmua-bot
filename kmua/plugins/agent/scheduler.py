@@ -196,6 +196,27 @@ def build_scheduled_prompt(task: AgentScheduledTask, now: datetime) -> str:
         local_now = ensure_utc(now).astimezone(tz).strftime("%Y-%m-%d %H:%M:%S %Z")
     except ValueError:
         local_now = ensure_utc(now).isoformat()
+    prev_section = ""
+    prev_output = (getattr(task, "last_output", None) or "").strip()
+    if prev_output:
+        last_output_at = getattr(task, "last_output_at", None)
+        if last_output_at is not None:
+            try:
+                tz = validate_timezone(task.timezone)
+                prev_time = (
+                    ensure_utc(last_output_at)
+                    .astimezone(tz)
+                    .strftime("%Y-%m-%d %H:%M %Z")
+                )
+            except ValueError:
+                prev_time = ensure_utc(last_output_at).isoformat()
+            prev_header = f"上次执行输出 ({prev_time}，仅供延续上下文与避免重复参考):"
+        else:
+            prev_header = "上次执行输出 (仅供延续上下文与避免重复参考):"
+        prev_section = (
+            f"\n\n{prev_header}\n"
+            f"<previous_output>\n{prev_output}\n</previous_output>"
+        )
     return (
         f"[定时任务触发]\n"
         f"- 任务标题: {task.title}\n"
@@ -203,11 +224,13 @@ def build_scheduled_prompt(task: AgentScheduledTask, now: datetime) -> str:
         f"- 调度类型: {task.schedule_type}"
         + (f" ({task.cron_expr})" if task.cron_expr else "")
         + "\n\n"
-        f"任务指令:\n{task.prompt}\n\n"
-        f"要求:\n"
-        f"1. 直接完成任务并给出清晰、简洁的结果，不需要寒暄或复述任务元数据。\n"
-        f"2. 如果任务指令明确要求仅在满足某条件时通知且当前不满足条件，请直接调用 `EndTurn` 结束本轮，不要输出任何消息。\n"
-        f"3. 不要向用户追问，直接基于现有信息与可用工具给出本次执行结果。"
+        f"任务指令:\n{task.prompt}"
+        + prev_section
+        + "\n\n"
+        "要求:\n"
+        "1. 直接完成任务并给出清晰、简洁的结果，不需要寒暄或复述任务元数据。\n"
+        "2. 如果任务指令明确要求仅在满足某条件时通知且当前不满足条件，请直接调用 `EndTurn` 结束本轮，不要输出任何消息。\n"
+        "3. 本次为后台定时触发，没有实时对话上下文；需要背景事实、成员信息或历史记录时，先主动调用可用工具（如群记忆、聊天记录、工作区文件等）查询，不要凭空猜测或向用户追问。"
     )
 
 
@@ -663,7 +686,7 @@ async def execute_scheduled_task(
                         output_footer = (
                             f"_由 {creator_label} 设定_" if creator_label else None
                         )
-                        await run_registered(
+                        delivered_text = await run_registered(
                             task.chat_id,
                             task.user_id,
                             runner.run_agent(
@@ -701,6 +724,12 @@ async def execute_scheduled_task(
                             )
                             return
                         await database.clear_scheduled_task_error(task.id)
+                        if isinstance(delivered_text, str) and delivered_text.strip():
+                            await database.record_scheduled_task_output(
+                                task.id,
+                                output=delivered_text,
+                                output_at=ran_at,
+                            )
                         logger.info(
                             f"schedule: executed task #{task.id} ({task.title!r}) "
                             f"for user {task.user_id}"

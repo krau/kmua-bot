@@ -1,4 +1,6 @@
 import asyncio
+from collections import Counter
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -64,6 +66,104 @@ _COMMUNICATIVE_TOOLS = frozenset(
     {"tg", "send_sticker", "send_anime_photo", "image_ops"}
 )
 _NON_MESSAGING_TG_METHODS = frozenset({"blockUser", "giveGift"})
+_TG_CAPTION_METHODS = frozenset(
+    {"sendPhoto", "sendDocument", "sendAudio", "sendVideo", "sendVoice", "sendAnimation"}
+)
+
+
+def _tool_return_succeeded(content: Any) -> bool:
+    if isinstance(content, str):
+        stripped = content.strip()
+        if stripped.startswith("Error:") or '"success": false' in stripped.lower():
+            return False
+        if stripped.startswith("Failed"):
+            return False
+    return True
+
+
+def _tg_call_text(part: Any) -> str:
+    """Extract user-visible text from a `tg` tool-call part, or empty string."""
+    args_dict = (
+        part.args_as_dict()
+        if hasattr(part, "args_as_dict")
+        else (part.args if isinstance(getattr(part, "args", None), dict) else {})
+    )
+    if not isinstance(args_dict, dict):
+        return ""
+    method = args_dict.get("method")
+    params = args_dict.get("params")
+    if not isinstance(params, dict):
+        return ""
+    if method == "sendMessage":
+        text = params.get("text")
+        return str(text).strip() if text else ""
+    if method in _TG_CAPTION_METHODS:
+        caption = params.get("caption")
+        return str(caption).strip() if caption else ""
+    if method == "sendPoll":
+        question = params.get("question")
+        return f"[Poll] {str(question).strip()}" if question else ""
+    return ""
+
+
+def _collect_delivered_output(
+    full_output_parts: Sequence[str],
+    new_messages: Sequence[ModelMessage],
+) -> str:
+    """Collect all user-visible text delivered in this run in chronological order.
+
+    Covers both direct text outputs (delivered via `reply_output`) and text sent
+    through successful `tg` tool calls (`sendMessage`, media captions, polls).
+    """
+    tg_candidates: dict[str, str] = {}
+    for msg in new_messages:
+        for part in getattr(msg, "parts", ()):
+            if getattr(part, "part_kind", None) != "tool-call":
+                continue
+            if getattr(part, "tool_name", None) != "tg":
+                continue
+            call_id = getattr(part, "tool_call_id", None)
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            text = _tg_call_text(part)
+            if text:
+                tg_candidates[call_id] = text
+
+    succeeded_tg_texts: dict[str, str] = {}
+    if tg_candidates:
+        for msg in new_messages:
+            for part in getattr(msg, "parts", ()):
+                if getattr(part, "part_kind", None) != "tool-return":
+                    continue
+                call_id = getattr(part, "tool_call_id", None)
+                if call_id not in tg_candidates:
+                    continue
+                if _tool_return_succeeded(getattr(part, "content", None)):
+                    succeeded_tg_texts[call_id] = tg_candidates[call_id]
+
+    remaining_direct: Counter[str] = Counter(
+        p for p in full_output_parts if isinstance(p, str) and p.strip()
+    )
+    collected: list[str] = []
+    for msg in new_messages:
+        for part in getattr(msg, "parts", ()):
+            kind = getattr(part, "part_kind", None)
+            if kind == "text":
+                content = getattr(part, "content", None)
+                if isinstance(content, str) and remaining_direct.get(content, 0) > 0:
+                    collected.append(content.strip())
+                    remaining_direct[content] -= 1
+            elif kind == "tool-call":
+                call_id = getattr(part, "tool_call_id", None)
+                if isinstance(call_id, str) and call_id in succeeded_tg_texts:
+                    collected.append(succeeded_tg_texts.pop(call_id))
+
+    for part_text in full_output_parts:
+        if isinstance(part_text, str) and remaining_direct.get(part_text, 0) > 0:
+            collected.append(part_text.strip())
+            remaining_direct[part_text] -= 1
+
+    return "\n\n".join(p for p in collected if p)
 
 
 def _spoke_via_tool(new_messages: list[ModelMessage]) -> bool:
@@ -333,7 +433,7 @@ async def run_agent(
     timeout: float | None = None,
     raise_on_error: bool = False,
     output_footer_md: str | None = None,
-) -> None:
+) -> str | None:
     """Run the agent with an overall wall-clock timeout guard.
 
     ``typing_keepalive`` is normally started by the caller before context
@@ -395,10 +495,9 @@ async def run_agent(
             output_footer_md=output_footer_md,
         )
         if not effective_timeout or effective_timeout <= 0:
-            await coro
-            return
+            return await coro
         try:
-            await asyncio.wait_for(coro, timeout=effective_timeout)
+            return await asyncio.wait_for(coro, timeout=effective_timeout)
         except TimeoutError as e:
             trace.mark_trace(session, status="timeout", error=e)
             await _stop_typing_keepalive(typing_keepalive)
@@ -447,7 +546,7 @@ async def _run_agent_impl(
     show_typing: bool = True,
     raise_on_error: bool = False,
     output_footer_md: str | None = None,
-) -> None:
+) -> str | None:
     """Run the agent; single execution path shared by the wake and follow-up flows.
 
     Only a run that produced output is metered: the two success branches call
@@ -621,9 +720,11 @@ async def _run_agent_impl(
                             ttl=300,
                         )
                         state.mark_bot_replied(chat_id, ttl=300.0)
-                spoke = bool(full_output_parts) or _spoke_via_tool(
-                    list(agent_run.new_messages())
+                new_messages = list(agent_run.new_messages())
+                delivered_output = _collect_delivered_output(
+                    full_output_parts, new_messages
                 )
+                spoke = bool(full_output_parts) or _spoke_via_tool(new_messages)
                 saved_messages: list[ModelMessage] | None = None
                 if persist_history and (persist_history_if_silent or spoke):
                     saved_messages = list(agent_run.all_messages())
@@ -712,6 +813,7 @@ async def _run_agent_impl(
                     except Exception as e:
                         logger.debug(f"record_dialogue_turn skipped: {e}")
                 log_run_cache_stats(use_model.model_name, agent_run.usage)
+                return delivered_output or None
         finally:
             if ctx is not None and ctx_owned:
                 await ctx.__aexit__(None, None, None)

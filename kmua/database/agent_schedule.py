@@ -68,6 +68,10 @@ class AgentScheduledTask(Base):
         Integer, nullable=False, default=0, server_default=sa.text("0")
     )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_output: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_output_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -100,6 +104,9 @@ VALID_MODES = frozenset((MODE_AGENT, MODE_MESSAGE))
 
 MAX_PROMPT_LEN_MESSAGE = 1000
 MAX_PROMPT_LEN_AGENT = 2000
+MAX_LAST_OUTPUT_CHARS = 3000
+_LAST_OUTPUT_HEAD_CHARS = 2000
+_LAST_OUTPUT_TAIL_CHARS = 900
 
 SCHEDULE_TYPE_ONCE = "once"
 SCHEDULE_TYPE_CRON = "cron"
@@ -504,6 +511,40 @@ async def claim_scheduled_task(
     return await session.get(AgentScheduledTask, task_id, populate_existing=True)
 
 
+def _truncate_last_output(text: str) -> str:
+    """Bound persisted task output while keeping both head and tail context."""
+    cleaned = (text or "").strip()
+    if len(cleaned) <= MAX_LAST_OUTPUT_CHARS:
+        return cleaned
+    return (
+        f"{cleaned[:_LAST_OUTPUT_HEAD_CHARS].rstrip()}\n"
+        f"...(truncated)...\n"
+        f"{cleaned[-_LAST_OUTPUT_TAIL_CHARS:].lstrip()}"
+    )
+
+
+@with_tx
+async def record_scheduled_task_output(
+    task_id: int,
+    *,
+    output: str,
+    output_at: datetime,
+    session: AsyncSession | None = None,
+) -> AgentScheduledTask | None:
+    """Persist the latest non-empty delivered output for cross-run continuity."""
+    assert session is not None
+    truncated = _truncate_last_output(output)
+    if not truncated:
+        return None
+    task = await session.get(AgentScheduledTask, task_id)
+    if task is None:
+        return None
+    task.last_output = truncated
+    task.last_output_at = ensure_utc(output_at)
+    await session.flush()
+    return task
+
+
 @with_tx
 async def clear_scheduled_task_error(
     task_id: int,
@@ -618,6 +659,7 @@ async def advance_misfired_task(
 
 __all__ = [
     "AgentScheduledTask",
+    "MAX_LAST_OUTPUT_CHARS",
     "MAX_PROMPT_LEN_AGENT",
     "MAX_PROMPT_LEN_MESSAGE",
     "MODE_AGENT",
@@ -646,6 +688,7 @@ __all__ = [
     "list_scheduled_tasks",
     "parse_run_at",
     "record_scheduled_task_failure",
+    "record_scheduled_task_output",
     "record_scheduled_task_success",
     "set_scheduled_task_status",
     "update_scheduled_task",
