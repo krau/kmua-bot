@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
 
 import pyrogram
 from pydantic_ai.exceptions import (
@@ -62,6 +64,48 @@ _dialogue_turns_buf: OrderedDict[int, list["DialogueTurn"]] = OrderedDict()
 _dialogue_last_subject: dict[int, quota.Subject] = {}
 _dialogue_idle_timers: dict[int, asyncio.TimerHandle] = {}
 _group_messages_buf: OrderedDict[int, list["GroupMessage"]] = OrderedDict()
+_group_idle_timers: dict[int, asyncio.TimerHandle] = {}
+_group_hourly_runs: OrderedDict[int, list[float]] = OrderedDict()
+_group_quota_backoff_until: dict[int, float] = {}
+
+_GROUP_MEMORY_BATCH_TRIGGER = 100
+_GROUP_MEMORY_MAX_BUFFERED = 150
+_GROUP_MEMORY_HOURLY_WINDOW_SECONDS = 3600.0
+_GROUP_MEMORY_QUOTA_BACKOFF_SECONDS = 60.0
+
+
+def _cancel_group_idle_timer(chat_id: int) -> None:
+    handle = _group_idle_timers.pop(chat_id, None)
+    if handle is not None:
+        handle.cancel()
+
+
+def _within_group_hourly_limit(chat_id: int, *, now: float | None = None) -> bool:
+    limit = int(app_config.agent_group_memory_max_updates_per_hour)
+    if limit <= 0:
+        return True
+    ts_list = _group_hourly_runs.get(chat_id)
+    if not ts_list:
+        return True
+    cur = time.monotonic() if now is None else now
+    cutoff = cur - _GROUP_MEMORY_HOURLY_WINDOW_SECONDS
+    recent = [t for t in ts_list if t >= cutoff]
+    if recent:
+        _group_hourly_runs[chat_id] = recent
+    else:
+        _group_hourly_runs.pop(chat_id, None)
+    return len(recent) < limit
+
+
+def _record_group_memory_run(chat_id: int, *, now: float | None = None) -> None:
+    cur = time.monotonic() if now is None else now
+    cutoff = cur - _GROUP_MEMORY_HOURLY_WINDOW_SECONDS
+    recent = [t for t in _group_hourly_runs.get(chat_id, ()) if t >= cutoff]
+    recent.append(cur)
+    if len(_group_hourly_runs) >= _MAX_MEMORY_BUCKETS and chat_id not in _group_hourly_runs:
+        _group_hourly_runs.popitem(last=False)
+    _group_hourly_runs[chat_id] = recent
+    _group_hourly_runs.move_to_end(chat_id)
 
 
 def _get_buffer[T](buf: OrderedDict[int, list[T]], key: int) -> list[T]:
@@ -72,6 +116,8 @@ def _get_buffer[T](buf: OrderedDict[int, list[T]], key: int) -> list[T]:
             if buf is _dialogue_turns_buf:
                 _cancel_idle_timer(evicted_key)
                 _dialogue_last_subject.pop(evicted_key, None)
+            elif buf is _group_messages_buf:
+                _cancel_group_idle_timer(evicted_key)
         items = []
         buf[key] = items
     else:
@@ -512,56 +558,81 @@ async def _run_group_memory_update(
     batch_messages: list[GroupMessage],
     subject: quota.Subject,
     last_update_key: str,
+    *,
+    is_cooldown_bypass: bool = False,
 ) -> None:
     powermemory = _get_powermemory()
     assert powermemory is not None
     total_usage = RunUsage()
     try:
-        gate_preview = _GROUP_MEMORY_PREFIX + "\n".join(
-            f"{m.sender_name}({m.sender_id})说: {m.text}" for m in batch_messages
-        )
-        if not await decision.passes_memory_decision_gate(
-            content=gate_preview,
-            kind="group",
-            chat_id=chat_id,
-            user_id=None,
-            subject=subject,
-        ):
-            return
-        chunks = _group_memory_chunks(batch_messages)
-        logger.debug(
-            f"Updating group memory for chat {chat_id} with "
-            f"{len(batch_messages)} messages in {len(chunks)} chunks"
-        )
-        for index, batch_text in enumerate(chunks, start=1):
-            try:
-                coro = powermemory.add(batch_text, infer=True, chat_id=chat_id)
-                if app_config.agent_model_timeout > 0:
-                    result = await asyncio.wait_for(
-                        coro, timeout=app_config.agent_model_timeout
-                    )
-                else:
-                    result = await coro
-            except Exception as chunk_err:
-                if _is_unrecoverable_content_rejection(chunk_err):
-                    logger.warning(
-                        f"group memory chunk {index}/{len(chunks)} rejected by model "
-                        f"for chat {chat_id}, dropping chunk: "
-                        f"{chunk_err.__class__.__name__}: {chunk_err}"
-                    )
-                    continue
-                raise
-            if result.usage is not None:
-                total_usage.incr(result.usage)
-            logger.debug(
-                f"Updated group memory chunk {index}/{len(chunks)} for chat "
-                f"{chat_id}, result: {result.results}"
+        with trace.detached_trace():
+            gate_preview = _GROUP_MEMORY_PREFIX + "\n".join(
+                f"{m.sender_name}({m.sender_id})说: {m.text}" for m in batch_messages
             )
+            if is_cooldown_bypass:
+                bypass_threshold = max(
+                    float(app_config.agent_decision_memory_threshold),
+                    float(app_config.agent_decision_memory_cooldown_bypass_threshold),
+                )
+                passed = await decision.passes_memory_decision_gate(
+                    content=gate_preview,
+                    kind="group",
+                    chat_id=chat_id,
+                    user_id=None,
+                    subject=subject,
+                    threshold=bypass_threshold,
+                    fail_open=False,
+                    gate_label="memory:group_bypass",
+                )
+                if not passed:
+                    return
+                logger.info(
+                    f"Group memory cooldown bypassed for chat {chat_id} "
+                    f"({len(batch_messages)} messages, threshold={bypass_threshold:.2f})"
+                )
+            else:
+                if not await decision.passes_memory_decision_gate(
+                    content=gate_preview,
+                    kind="group",
+                    chat_id=chat_id,
+                    user_id=None,
+                    subject=subject,
+                ):
+                    return
+            chunks = _group_memory_chunks(batch_messages)
+            logger.debug(
+                f"Updating group memory for chat {chat_id} with "
+                f"{len(batch_messages)} messages in {len(chunks)} chunks"
+            )
+            for index, batch_text in enumerate(chunks, start=1):
+                try:
+                    coro = powermemory.add(batch_text, infer=True, chat_id=chat_id)
+                    if app_config.agent_model_timeout > 0:
+                        result = await asyncio.wait_for(
+                            coro, timeout=app_config.agent_model_timeout
+                        )
+                    else:
+                        result = await coro
+                except Exception as chunk_err:
+                    if _is_unrecoverable_content_rejection(chunk_err):
+                        logger.warning(
+                            f"group memory chunk {index}/{len(chunks)} rejected by model "
+                            f"for chat {chat_id}, dropping chunk: "
+                            f"{chunk_err.__class__.__name__}: {chunk_err}"
+                        )
+                        continue
+                    raise
+                if result.usage is not None:
+                    total_usage.incr(result.usage)
+                logger.debug(
+                    f"Updated group memory chunk {index}/{len(chunks)} for chat "
+                    f"{chat_id}, result: {result.results}"
+                )
     except TimeoutError:
         logger.warning(f"group memory update timed out for chat {chat_id}")
         buf = _get_buffer(_group_messages_buf, chat_id)
-        if len(buf) < 100:
-            buf[:] = (batch_messages + buf)[-100:]
+        if len(buf) < _GROUP_MEMORY_MAX_BUFFERED:
+            buf[:] = (batch_messages + buf)[-_GROUP_MEMORY_MAX_BUFFERED:]
         await memttlcache.set(
             last_update_key, True, ttl=_GROUP_MEMORY_FAILURE_BACKOFF_SECONDS
         )
@@ -571,17 +642,126 @@ async def _run_group_memory_update(
             f"{e.__class__.__name__}: {e}"
         )
         buf = _get_buffer(_group_messages_buf, chat_id)
-        if len(buf) < 100:
-            buf[:] = (batch_messages + buf)[-100:]
+        if len(buf) < _GROUP_MEMORY_MAX_BUFFERED:
+            buf[:] = (batch_messages + buf)[-_GROUP_MEMORY_MAX_BUFFERED:]
         await memttlcache.set(
             last_update_key, True, ttl=_GROUP_MEMORY_FAILURE_BACKOFF_SECONDS
         )
     else:
-        await memttlcache.set(last_update_key, True, ttl=3600)
+        _record_group_memory_run(chat_id)
+        cooldown_s = int(app_config.agent_group_memory_cooldown_seconds)
+        if cooldown_s > 0:
+            await memttlcache.set(last_update_key, True, ttl=cooldown_s)
     finally:
         _group_memory_inflight_chats.discard(chat_id)
     if total_usage.requests > 0:
         await quota.settle(subject, total_usage)
+
+
+async def _dispatch_group_memory_batch(
+    chat_id: int,
+    *,
+    trigger: Literal["batch", "idle"],
+) -> bool:
+    """Evaluate cooldown, hourly cap, and quota, then dispatch a group memory batch.
+
+    When inside cooldown:
+    - For full batches with a configured decision model and bypass enabled,
+      dispatches a fail-closed high-threshold bypass check so important events
+      during cooldown are not dropped.
+    - Otherwise retains the most recent sliding window in memory instead of
+      discarding buffered messages outright.
+    """
+    _cancel_group_idle_timer(chat_id)
+    if not app_config.agent or not app_config.agent_group_memory:
+        return False
+    if _get_powermemory() is None:
+        return False
+    if chat_id in _group_memory_inflight_chats:
+        return False
+
+    group_messages = _group_messages_buf.get(chat_id)
+    if not group_messages:
+        return False
+    if trigger == "idle":
+        min_idle = int(app_config.agent_group_memory_idle_min_messages)
+        if min_idle <= 0 or len(group_messages) < min_idle:
+            return False
+
+    if not _within_group_hourly_limit(chat_id):
+        group_messages[:] = group_messages[-_GROUP_MEMORY_BATCH_TRIGGER:]
+        logger.debug(
+            f"Skip group memory update for chat {chat_id}: hourly limit "
+            f"({app_config.agent_group_memory_max_updates_per_hour}/h) reached"
+        )
+        return False
+
+    now_mono = time.monotonic()
+    if _group_quota_backoff_until.get(chat_id, 0.0) > now_mono:
+        group_messages[:] = group_messages[-_GROUP_MEMORY_BATCH_TRIGGER:]
+        return False
+
+    subject = quota.Subject(user_id=None, chat_id=chat_id, in_group=True)
+    if not await quota.can_start(subject):
+        _group_quota_backoff_until[chat_id] = (
+            now_mono + _GROUP_MEMORY_QUOTA_BACKOFF_SECONDS
+        )
+        logger.debug(f"Skip group memory update for chat {chat_id}: no quota")
+        group_messages[:] = group_messages[-_GROUP_MEMORY_BATCH_TRIGGER:]
+        return False
+    _group_quota_backoff_until.pop(chat_id, None)
+
+    last_update_key = state.group_memory_update_key(chat_id)
+    in_cooldown = bool(await memttlcache.get(last_update_key))
+    is_cooldown_bypass = False
+    if in_cooldown:
+        bypass_allowed = (
+            trigger == "batch"
+            and app_config.agent_decision_memory_gate
+            and app_config.agent_decision_memory_cooldown_bypass_threshold > 0
+            and bool(await decision.resolve_chat_decision_spec(chat_id))
+        )
+        if not bypass_allowed:
+            # Keep a sliding window instead of clearing so recent messages are
+            # still captured once cooldown expires.
+            group_messages[:] = group_messages[-_GROUP_MEMORY_BATCH_TRIGGER:]
+            return False
+        is_cooldown_bypass = True
+
+    batch_messages = list(group_messages[-_GROUP_MEMORY_BATCH_TRIGGER:])
+    group_messages.clear()
+    _group_memory_inflight_chats.add(chat_id)
+    common.spawn(
+        _run_group_memory_update(
+            chat_id,
+            batch_messages,
+            subject,
+            last_update_key,
+            is_cooldown_bypass=is_cooldown_bypass,
+        ),
+        name=f"group-memory-{chat_id}",
+    )
+    return True
+
+
+def _schedule_group_idle_flush(chat_id: int) -> None:
+    _cancel_group_idle_timer(chat_id)
+    idle_s = int(app_config.agent_group_memory_idle_seconds)
+    if idle_s <= 0:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    def _on_idle() -> None:
+        _group_idle_timers.pop(chat_id, None)
+        common.spawn(
+            _dispatch_group_memory_batch(chat_id, trigger="idle"),
+            name=f"group-memory-idle-{chat_id}",
+        )
+
+    _group_idle_timers[chat_id] = loop.call_later(idle_s, _on_idle)
 
 
 @Client.on_message(base_memory_filter, group=_MEMORY_HANDLER_GROUP)
@@ -675,25 +855,12 @@ async def record_group_memory(client: Client, message: pyrogram.types.Message):
             date=message.date or datetime.now(UTC),
         )
     )
-    if len(group_messages) > 100:
-        batch_messages = group_messages[-100:]
-        last_update_key = state.group_memory_update_key(chat.id)
-        last_updated = await memttlcache.get(last_update_key)
-        subject = quota.Subject(user_id=None, chat_id=chat.id, in_group=True)
-        if last_updated or chat.id in _group_memory_inflight_chats:
-            group_messages.clear()
-        elif not await quota.can_start(subject):
-            logger.debug(f"Skip group memory update for chat {chat.id}: no quota")
-            group_messages[:] = batch_messages
-        else:
-            _group_memory_inflight_chats.add(chat.id)
-            group_messages.clear()
-            common.spawn(
-                _run_group_memory_update(
-                    chat.id,
-                    batch_messages,
-                    subject,
-                    last_update_key,
-                ),
-                name=f"group-memory-{chat.id}",
-            )
+    if len(group_messages) > _GROUP_MEMORY_MAX_BUFFERED:
+        group_messages[:] = group_messages[-_GROUP_MEMORY_MAX_BUFFERED:]
+
+    if len(group_messages) >= _GROUP_MEMORY_BATCH_TRIGGER:
+        await _dispatch_group_memory_batch(chat.id, trigger="batch")
+    else:
+        min_idle = int(app_config.agent_group_memory_idle_min_messages)
+        if min_idle > 0 and len(group_messages) >= min_idle:
+            _schedule_group_idle_flush(chat.id)

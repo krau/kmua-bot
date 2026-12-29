@@ -147,19 +147,30 @@ async def passes_memory_decision_gate(
     chat_id: int | None,
     user_id: int | None,
     subject: quota.Subject,
+    threshold: float | None = None,
+    fail_open: bool = True,
+    gate_label: str | None = None,
 ) -> bool:
     """Gate LLM memory extraction using the configured decision model.
 
     Returns True to run normal LLM extraction, False to skip low-signal batches.
+    Set ``fail_open=False`` for strict checks such as cooldown bypass where an
+    unconfigured or failing decision model must not grant an early bypass.
     """
     if not app_config.agent_decision_memory_gate:
-        return True
+        return fail_open
     if not content.strip():
         return False
     decision_spec = await resolve_chat_decision_spec(chat_id)
     if not decision_spec:
-        return True
+        return fail_open
 
+    effective_threshold = (
+        float(app_config.agent_decision_memory_threshold)
+        if threshold is None
+        else float(threshold)
+    )
+    label = gate_label or f"memory:{kind}"
     timeout = effective_decision_timeout()
     session = await trace.start_trace(
         "decision_gate",
@@ -172,7 +183,7 @@ async def passes_memory_decision_gate(
             content=content,
             kind=kind,
             spec=decision_spec,
-            threshold=app_config.agent_decision_memory_threshold,
+            threshold=effective_threshold,
             timeout=timeout if timeout > 0 else None,
         )
         if timeout > 0:
@@ -192,31 +203,33 @@ async def passes_memory_decision_gate(
             session,
             model_name=res.model,
             usage=res.usage,
-            output=f"gate=memory:{kind} worthy={res.worthy} reason={res.reason}",
+            output=f"gate={label} worthy={res.worthy} reason={res.reason}",
         )
         if not res.worthy:
             logger.info(
-                f"Skipped {kind} memory extraction (chat={chat_id}, user={user_id}): "
+                f"Skipped {label} extraction (chat={chat_id}, user={user_id}): "
                 f"{res.reason}"
             )
         return res.worthy
     except TimeoutError as e:
         trace.mark_trace(session, status="timeout", error=e)
+        action = "falling back to LLM extraction" if fail_open else "skipping"
         logger.warning(
-            f"Memory gate timed out after {timeout}s (kind={kind}, chat={chat_id}, "
-            f"user={user_id}); falling back to LLM extraction"
+            f"Memory gate timed out after {timeout}s (gate={label}, chat={chat_id}, "
+            f"user={user_id}); {action}"
         )
-        return True
+        return fail_open
     except Exception as e:
         if isinstance(e, DecisionTransportError) and e.timed_out:
             trace.mark_trace(session, status="timeout", error=e)
         else:
             trace.mark_trace(session, status="error", error=e)
+        action = "falling back to LLM extraction" if fail_open else "skipping"
         logger.warning(
-            f"Memory gate failed (kind={kind}, chat={chat_id}, user={user_id}, "
-            f"{e.__class__.__name__}: {e}); falling back to LLM extraction"
+            f"Memory gate failed (gate={label}, chat={chat_id}, user={user_id}, "
+            f"{e.__class__.__name__}: {e}); {action}"
         )
-        return True
+        return fail_open
     finally:
         trace.finish_trace(session)
 

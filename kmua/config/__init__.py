@@ -258,6 +258,10 @@ class _AppConfig(pydantic.BaseModel):
     # 群记忆与用户画像提取前置门控: 过滤纯水群/无长期价值批次; 未配置决策模型或失败时直接放行。
     agent_decision_memory_gate: bool = True
     agent_decision_memory_threshold: float = pydantic.Field(default=0.5, ge=0.0, le=1.0)
+    # 群记忆冷却期内由决策模型高置信度破冰放行的概率阈值; 0 表示关闭冷却期破冰。
+    agent_decision_memory_cooldown_bypass_threshold: float = pydantic.Field(
+        default=0.8, ge=0.0, le=1.0
+    )
     # 双向对话好感度决策模型结算: 启用且配置了决策模型时，单次并行评估态度分、实质互动、
     # 操纵刷好感与画像价值，将好感度与 memory_agent 解耦; 未配置或失败时回退到 memory_agent。
     agent_decision_affection: bool = True
@@ -288,6 +292,15 @@ class _AppConfig(pydantic.BaseModel):
     )
     agent_group_memory_reinforcement_factor: float = 0.3
     agent_group_memory_custom_fact_extraction_prompt: str | None = None
+    # 群记忆常规冷却时长 (秒); 冷却期内若配置了决策模型且超过破冰阈值仍可提前提取。
+    agent_group_memory_cooldown_seconds: int = pydantic.Field(default=1800, ge=0)
+    # 单个群每小时最多执行主模型群记忆提取的次数上限 (含冷却期破冰), 防止大群刷爆成本。
+    agent_group_memory_max_updates_per_hour: int = pydantic.Field(
+        default=3, ge=1, le=20
+    )
+    # 低活跃群静默兜底: 缓冲消息达到该数量且静默指定秒数后触发一次提取检查; 0 关闭。
+    agent_group_memory_idle_min_messages: int = pydantic.Field(default=25, ge=0)
+    agent_group_memory_idle_seconds: int = pydantic.Field(default=1800, ge=60)
     # Named providers: keys are provider names, values are {url, api_key}.
     # The "default" provider is used when a model spec has no explicit provider prefix.
     # Example:
