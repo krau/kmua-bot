@@ -54,6 +54,7 @@ AgentRunKind = Literal[
     "transcription",
     "compaction",
     "vote",
+    "decision_gate",
 ]
 
 AgentRunStatus = Literal["ok", "error", "timeout", "cancelled", "rejected"]

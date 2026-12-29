@@ -49,6 +49,7 @@ RUN_KINDS: tuple[str, ...] = (
     "transcription",
     "compaction",
     "vote",
+    "decision_gate",
 )
 
 CONVERSATION_RUN_KINDS: tuple[str, ...] = ("chat", "ask", "followup")

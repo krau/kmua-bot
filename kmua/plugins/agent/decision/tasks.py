@@ -1,0 +1,540 @@
+"""Domain-level decision tasks built on top of the pluggable DecisionModel API."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from pydantic_ai import BinaryContent
+from pydantic_ai.usage import RunUsage
+
+from kmua.config import app_config
+
+from .base import DecisionModel
+from .registry import make_decision_model
+from .types import (
+    ChoiceQuestion,
+    DecisionBinaryPart,
+    DecisionInput,
+    DecisionInputPart,
+    DecisionTextPart,
+    NoulCriteria,
+    NoulQuestion,
+)
+
+DEFAULT_RELEVANCE_THRESHOLD = 0.5
+DEFAULT_WAKE_THRESHOLD = 0.5
+DEFAULT_MEMORY_THRESHOLD = 0.5
+DEFAULT_CHANNEL_COMMENT_THRESHOLD = 0.5
+DEFAULT_CHANNEL_POLL_THRESHOLD = 0.65
+
+DISABLE_DECISION_SENTINELS = frozenset({"off", "none", "disabled", "-"})
+
+_MEMORY_GATE_MAX_CHARS = 16_000
+
+
+def effective_decision_timeout() -> float:
+    """Return the configured wall-clock timeout for decision model calls (0 = none)."""
+    if app_config.agent_decision_timeout is not None:
+        return float(app_config.agent_decision_timeout)
+    return float(app_config.agent_small_model_timeout)
+
+
+async def resolve_chat_decision_spec(
+    chat_id: int | None,
+    *,
+    task_override: str | None = None,
+) -> str | None:
+    """Resolve the active decision model spec for *chat_id* and an optional task.
+
+    Precedence:
+    1. Per-chat ``decision`` override (``"off"``/``"none"`` disables for that chat)
+    2. Task-specific global setting (*task_override*)
+    3. Global ``agent_decision_model``
+    """
+    if chat_id is not None:
+        from kmua.plugins.agent.runner import get_chat_model_override
+
+        override = await get_chat_model_override(chat_id, "decision")
+        if override is not None:
+            cleaned = override.strip()
+            if not cleaned or cleaned.lower() in DISABLE_DECISION_SENTINELS:
+                return None
+            return cleaned
+    return task_override or app_config.agent_decision_model
+
+
+def _resolve_model(
+    model: DecisionModel | None, spec: str | None
+) -> DecisionModel:
+    if model is not None:
+        return model
+    if not spec:
+        raise ValueError("Either 'model' or 'spec' must be provided")
+    return make_decision_model(spec)
+
+
+# ---------------------------------------------------------- Follow-up relevance
+
+
+FOLLOWUP_RELEVANCE_QUESTION = NoulQuestion(
+    instructions="判断群聊中收到的新消息是否是对 Bot 回复的评论、疑问、补充、反驳或相关讨论。",
+    criteria=NoulCriteria(
+        true="新消息与 Bot 回复的话题存在明显关联，即使发送者是不同用户",
+        false="新消息与 Bot 回复的话题无关，或是全新话题，或无法确定是否相关",
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RelevanceDecision:
+    """Normalized outcome of a follow-up relevance evaluation."""
+
+    relevance: bool
+    reason: str
+    probability: float
+    confidence: float
+    model: str
+    protocol: str
+    usage: RunUsage
+    latency_ms: int
+
+
+def format_followup_state(
+    *,
+    original_user_message: str,
+    bot_reply_text: str,
+    new_message_text: str,
+) -> str:
+    """Format group chat context cleanly for a decision model."""
+    return (
+        "群聊对话上下文:\n"
+        f"原始用户消息: {original_user_message}\n"
+        f"Bot回复: {bot_reply_text}\n\n"
+        f"群聊新消息: {new_message_text}"
+    )
+
+
+async def check_followup_relevance(
+    *,
+    original_user_message: str,
+    bot_reply_text: str,
+    new_message_text: str,
+    model: DecisionModel | None = None,
+    spec: str | None = None,
+    threshold: float = DEFAULT_RELEVANCE_THRESHOLD,
+    timeout: float | None = None,
+) -> RelevanceDecision:
+    """Evaluate whether *new_message_text* continues the bot's previous reply."""
+    decision_model = _resolve_model(model, spec)
+    state_text = format_followup_state(
+        original_user_message=original_user_message,
+        bot_reply_text=bot_reply_text,
+        new_message_text=new_message_text,
+    )
+    result = await decision_model.decide(
+        state_text,
+        {"relevance": FOLLOWUP_RELEVANCE_QUESTION},
+        timeout=timeout,
+    )
+    answer = result.noul("relevance")
+    is_relevant = answer.as_bool(threshold)
+    conf = answer.effective_confidence
+    reason = (
+        f"{result.protocol}({result.model}) "
+        f"probability={answer.probability:.3f} "
+        f"threshold={threshold:.2f} confidence={conf:.3f}"
+    )
+    return RelevanceDecision(
+        relevance=is_relevant,
+        reason=reason,
+        probability=answer.probability,
+        confidence=conf,
+        model=result.model,
+        protocol=result.protocol,
+        usage=result.usage,
+        latency_ms=result.latency_ms,
+    )
+
+
+# ---------------------------------------------- Nickname mention disambiguation
+
+
+NICKNAME_WAKE_QUESTION = NoulQuestion(
+    instructions="判断群聊中这条提到 Bot 昵称的消息，是否是在直接对 Bot 说话、提问、求助、互动或呼唤 Bot 回复。",
+    criteria=NoulCriteria(
+        true="用户在直接向 Bot 说话、提问、下指令、打招呼、互动或期待 Bot 回复",
+        false="用户只是在和其他群友以第三人称谈论、提及、评价或转述 Bot，并非在呼唤 Bot 回复",
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class WakeDecision:
+    """Outcome of a bare-nickname wake disambiguation check."""
+
+    should_wake: bool
+    reason: str
+    probability: float
+    confidence: float
+    model: str
+    protocol: str
+    usage: RunUsage
+    latency_ms: int
+
+
+def format_nickname_wake_state(
+    *,
+    bot_nickname: str,
+    message_text: str,
+    sender_name: str | None = None,
+    replied_to_sender: str | None = None,
+    replied_to_text: str | None = None,
+) -> str:
+    """Format a group message mentioning the bot's nickname for disambiguation."""
+    lines = [f"Bot 昵称: {bot_nickname}"]
+    if replied_to_text:
+        who = replied_to_sender or "另一位群友"
+        lines.append(f"该消息正在回复的群友[{who}]消息: {replied_to_text[:400]}")
+    sender_label = sender_name or "群友"
+    lines.append(f"当前群消息 (发送者 {sender_label}): {message_text}")
+    return "\n".join(lines)
+
+
+async def check_nickname_wake(
+    *,
+    bot_nickname: str,
+    message_text: str,
+    sender_name: str | None = None,
+    replied_to_sender: str | None = None,
+    replied_to_text: str | None = None,
+    model: DecisionModel | None = None,
+    spec: str | None = None,
+    threshold: float = DEFAULT_WAKE_THRESHOLD,
+    timeout: float | None = None,
+) -> WakeDecision:
+    """Decide whether a bare-nickname group mention is actually addressing the bot."""
+    decision_model = _resolve_model(model, spec)
+    state_text = format_nickname_wake_state(
+        bot_nickname=bot_nickname,
+        message_text=message_text,
+        sender_name=sender_name,
+        replied_to_sender=replied_to_sender,
+        replied_to_text=replied_to_text,
+    )
+    result = await decision_model.decide(
+        state_text,
+        {"should_wake": NICKNAME_WAKE_QUESTION},
+        timeout=timeout,
+    )
+    answer = result.noul("should_wake")
+    should_wake = answer.as_bool(threshold)
+    conf = answer.effective_confidence
+    reason = (
+        f"{result.protocol}({result.model}) "
+        f"probability={answer.probability:.3f} "
+        f"threshold={threshold:.2f} confidence={conf:.3f}"
+    )
+    return WakeDecision(
+        should_wake=should_wake,
+        reason=reason,
+        probability=answer.probability,
+        confidence=conf,
+        model=result.model,
+        protocol=result.protocol,
+        usage=result.usage,
+        latency_ms=result.latency_ms,
+    )
+
+
+# --------------------------------------------------------- Memory worthiness gate
+
+
+GROUP_MEMORY_WORTHINESS_QUESTION = NoulQuestion(
+    instructions="判断这段群聊消息记录中是否包含值得长期记忆的群聊事实、事件、成员动态、偏好、约定或群内热梗。",
+    criteria=NoulCriteria(
+        true="包含有信息量的群内事件、成员动态、观点偏好、群梗、重要结论或长期背景信息",
+        false="仅为寒暄、复读、刷屏、单字感叹、无上下文水群闲聊或无长期保留价值的信息",
+    ),
+)
+
+USER_MEMORY_WORTHINESS_QUESTION = NoulQuestion(
+    instructions="判断这段用户对话或发言记录中是否包含值得更新到用户长期个人画像或好感度中的信息。",
+    criteria=NoulCriteria(
+        true="透露了用户的个人属性、喜好、习惯、经历、近期明确目标、人际关系，或包含明显的情感态度/好感度变化信号",
+        false="仅为普通寒暄、机械问答、一次性工具查询，不包含可沉淀的个人特征或情感变化",
+    ),
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryGateDecision:
+    """Outcome of a pre-extraction memory worthiness gate."""
+
+    worthy: bool
+    reason: str
+    probability: float
+    confidence: float
+    model: str
+    protocol: str
+    usage: RunUsage
+    latency_ms: int
+
+
+async def check_memory_worthiness(
+    *,
+    content: str,
+    kind: Literal["group", "user"],
+    model: DecisionModel | None = None,
+    spec: str | None = None,
+    threshold: float = DEFAULT_MEMORY_THRESHOLD,
+    timeout: float | None = None,
+) -> MemoryGateDecision:
+    """Evaluate whether a message/dialogue batch warrants LLM memory extraction."""
+    decision_model = _resolve_model(model, spec)
+    question = (
+        GROUP_MEMORY_WORTHINESS_QUESTION
+        if kind == "group"
+        else USER_MEMORY_WORTHINESS_QUESTION
+    )
+    trimmed = content.strip()
+    if len(trimmed) > _MEMORY_GATE_MAX_CHARS:
+        trimmed = trimmed[-_MEMORY_GATE_MAX_CHARS:]
+    result = await decision_model.decide(
+        trimmed,
+        {"worthy": question},
+        timeout=timeout,
+    )
+    answer = result.noul("worthy")
+    worthy = answer.as_bool(threshold)
+    conf = answer.effective_confidence
+    reason = (
+        f"{result.protocol}({result.model}) kind={kind} "
+        f"probability={answer.probability:.3f} "
+        f"threshold={threshold:.2f} confidence={conf:.3f}"
+    )
+    return MemoryGateDecision(
+        worthy=worthy,
+        reason=reason,
+        probability=answer.probability,
+        confidence=conf,
+        model=result.model,
+        protocol=result.protocol,
+        usage=result.usage,
+        latency_ms=result.latency_ms,
+    )
+
+
+# ------------------------------------------ Channel comment screening & strategy
+
+
+CHANNEL_COMMENT_STYLE_CRITERIA: dict[str, str] = {
+    "banter": "轻松调侃、幽默吐槽或玩梗接话",
+    "insight": "补充背景信息、延伸观点或给出有信息量的点评",
+    "empathy": "表达共鸣、赞赏、关心或情绪陪伴",
+    "question": "顺着帖子内容抛出一个引发群友讨论的轻问题",
+}
+
+CHANNEL_COMMENT_QUESTIONS = {
+    "worth_commenting": NoulQuestion(
+        instructions="判断这条频道帖子是否值得 AI 助手在讨论群里发表一条评论。",
+        criteria=NoulCriteria(
+            true="帖子包含实质内容、观点、资讯、作品、趣事、吐槽或讨论空间，值得自然互动评论",
+            false="纯广告推广、转发抽奖、无意义占位或测试、纯链接无上下文、纯搬运水印或明显无需评论的系统通知",
+        ),
+    ),
+    "should_create_poll": NoulQuestion(
+        instructions="判断这条频道帖子是否天然适合附带一个群投票（例如二选一争议、观点站队、作品评分或活动意向）。",
+        criteria=NoulCriteria(
+            true="帖子存在明确的观点分歧、选择比较或意见征集，附带投票能明显提升群内互动",
+            false="普通分享、资讯播报或单一事实陈述，不需要强行附带投票",
+        ),
+    ),
+    "comment_style": ChoiceQuestion(
+        instructions="如果要评论这条频道帖子，最自然的评论切入角度是什么？",
+        criteria=CHANNEL_COMMENT_STYLE_CRITERIA,
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelCommentDecision:
+    """Outcome of pre-screening a forwarded channel post."""
+
+    worth_commenting: bool
+    should_create_poll: bool
+    comment_style: str
+    worth_probability: float
+    poll_probability: float
+    style_confidence: float
+    reason: str
+    model: str
+    protocol: str
+    usage: RunUsage
+    latency_ms: int
+    skipped_uninspectable_media: bool = False
+
+    def steering_hint(self) -> str:
+        """Compact strategy guidance to append to ``comment_agent`` instructions."""
+        style_desc = CHANNEL_COMMENT_STYLE_CRITERIA.get(
+            self.comment_style, self.comment_style
+        )
+        poll_hint = (
+            "该帖适合顺带发起一个简洁有趣的群投票。"
+            if self.should_create_poll
+            else "该帖不需要附带投票，请将 poll_question 与 poll_options 留空。"
+        )
+        return (
+            f"评论策略建议: 推荐切入角度为「{self.comment_style}」({style_desc}); "
+            f"{poll_hint}"
+        )
+
+
+def _prepare_channel_post_input(
+    *,
+    prompts: str | Sequence[Any],
+    channel_title: str | None,
+    channel_desc: str | None,
+    supports_multimodal: bool,
+    has_text: bool | None = None,
+) -> tuple[DecisionInput | None, bool]:
+    """Convert ``get_input_prompt`` output into a ``DecisionInput``.
+
+    Returns ``(decision_input, uninspectable_media_only)``. When a post carries
+    only binary media with no meaningful text and the target decision model does
+    not support multimodal input, returns ``(None, True)`` so the caller can
+    skip the gate safely instead of blindly dropping media-only posts.
+
+    Callers that have the raw Telegram message should pass *has_text* explicitly
+    because ``get_input_prompt`` wraps group-forwarded posts in metadata strings
+    even when the post itself has no caption.
+    """
+    header_lines = ["任务上下文: 频道自动转发到讨论群的帖子"]
+    if channel_title:
+        header_lines.append(f"频道名称: {channel_title}")
+    if channel_desc:
+        header_lines.append(f"频道简介: {channel_desc[:300]}")
+    header = "\n".join(header_lines)
+
+    raw_items: list[Any] = [prompts] if isinstance(prompts, str) else list(prompts)
+    text_chunks: list[str] = []
+    media_parts: list[DecisionBinaryPart] = []
+
+    for item in raw_items:
+        if isinstance(item, str):
+            stripped = item.strip()
+            if stripped:
+                text_chunks.append(stripped)
+        elif isinstance(item, BinaryContent):
+            media_parts.append(
+                DecisionBinaryPart(
+                    data=bytes(item.data),
+                    media_type=str(item.media_type),
+                )
+            )
+        elif isinstance(item, DecisionTextPart):
+            if item.text.strip():
+                text_chunks.append(item.text.strip())
+        elif isinstance(item, DecisionBinaryPart):
+            media_parts.append(item)
+
+    has_meaningful_text = bool(text_chunks) if has_text is None else bool(has_text)
+    if media_parts and not supports_multimodal and not has_meaningful_text:
+        return None, True
+
+    if supports_multimodal and media_parts:
+        parts: list[DecisionInputPart] = [
+            DecisionTextPart(
+                f"{header}\n\n帖子文本:\n" + ("\n".join(text_chunks) if text_chunks else "(无正文，见附带媒体)")
+            ),
+            *media_parts,
+        ]
+        return parts, False
+
+    body_lines = [header, ""]
+    if text_chunks:
+        body_lines.append("帖子文本:")
+        body_lines.extend(text_chunks)
+    if media_parts:
+        media_summary = ", ".join(part.media_type for part in media_parts)
+        body_lines.append(f"[附带媒体: {media_summary}]")
+    return "\n".join(body_lines), False
+
+
+async def evaluate_channel_post(
+    *,
+    prompts: str | Sequence[Any],
+    channel_title: str | None = None,
+    channel_desc: str | None = None,
+    has_text: bool | None = None,
+    model: DecisionModel | None = None,
+    spec: str | None = None,
+    comment_threshold: float = DEFAULT_CHANNEL_COMMENT_THRESHOLD,
+    poll_threshold: float = DEFAULT_CHANNEL_POLL_THRESHOLD,
+    timeout: float | None = None,
+) -> ChannelCommentDecision:
+    """Screen a channel post and choose comment/poll strategy in one pass.
+
+    If the post is media-only and the selected decision model does not support
+    multimodal input, returns a fail-open decision with
+    ``skipped_uninspectable_media=True`` without sending a network request.
+    """
+    decision_model = _resolve_model(model, spec)
+    prepared, uninspectable = _prepare_channel_post_input(
+        prompts=prompts,
+        channel_title=channel_title,
+        channel_desc=channel_desc,
+        supports_multimodal=decision_model.supports_multimodal,
+        has_text=has_text,
+    )
+    if uninspectable or prepared is None:
+        return ChannelCommentDecision(
+            worth_commenting=True,
+            should_create_poll=False,
+            comment_style="empathy",
+            worth_probability=1.0,
+            poll_probability=0.0,
+            style_confidence=0.0,
+            reason=(
+                f"{decision_model.protocol}({decision_model.model_name}) "
+                "skipped_uninspectable_media=True (pass-through)"
+            ),
+            model=decision_model.model_name,
+            protocol=decision_model.protocol,
+            usage=RunUsage(),
+            latency_ms=0,
+            skipped_uninspectable_media=True,
+        )
+
+    result = await decision_model.decide(
+        prepared,
+        CHANNEL_COMMENT_QUESTIONS,
+        timeout=timeout,
+    )
+    worth_ans = result.noul("worth_commenting")
+    poll_ans = result.noul("should_create_poll")
+    style_ans = result.choice("comment_style")
+
+    worth_ok = worth_ans.as_bool(comment_threshold)
+    poll_ok = worth_ok and poll_ans.as_bool(poll_threshold)
+    style_conf = style_ans.effective_confidence
+    reason = (
+        f"{result.protocol}({result.model}) "
+        f"worth={worth_ans.probability:.3f}(>={comment_threshold:.2f}) "
+        f"poll={poll_ans.probability:.3f}(>={poll_threshold:.2f}) "
+        f"style={style_ans.choice}({style_conf:.3f})"
+    )
+    return ChannelCommentDecision(
+        worth_commenting=worth_ok,
+        should_create_poll=poll_ok,
+        comment_style=style_ans.choice,
+        worth_probability=worth_ans.probability,
+        poll_probability=poll_ans.probability,
+        style_confidence=style_conf,
+        reason=reason,
+        model=result.model,
+        protocol=result.protocol,
+        usage=result.usage,
+        latency_ms=result.latency_ms,
+    )

@@ -481,7 +481,8 @@
       "sticker_description": "Sticker description",
       "memory": "User memory",
       "transcription": "Transcription",
-      "compaction": "History compaction"
+      "compaction": "History compaction",
+      "decision_gate": "Decision gate"
     },
     "status": {
       "ok": "OK",
@@ -508,7 +509,8 @@
       "multimodal": "Multimodal model",
       "small": "Small model",
       "struct": "Structured model",
-      "transcribe": "Transcription model"
+      "transcribe": "Transcription model",
+      "decision": "Decision model"
     },
     "detail": {
       "title": "Run {id}",

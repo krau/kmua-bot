@@ -27,7 +27,7 @@ import hashlib
 import json
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -585,6 +585,111 @@ class TraceSession:
 
     def note_steering(self, texts: Sequence[str]) -> None:
         self._append("steering", payload={"texts": list(texts)})
+
+    def note_decision_request(
+        self,
+        *,
+        model_name: str,
+        protocol: str,
+        input_data: Any,
+        questions: Mapping[str, Any] | dict[str, Any],
+    ) -> None:
+        """Record a single-shot decision model request without altering chat baselines."""
+        self._request_started = time.monotonic()
+        safe_input = safe_value(input_data)
+        safe_questions = safe_value(questions)
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "protocol": protocol,
+            "streaming": False,
+            "model_settings": {"protocol": protocol, "questions": safe_questions},
+            "messages_total": 1,
+            "messages_prefix_len": 0,
+            "messages": [
+                {
+                    "kind": "request",
+                    "parts": [
+                        {
+                            "part_kind": "user-prompt",
+                            "content": safe_input,
+                        }
+                    ],
+                }
+            ],
+            "questions": safe_questions,
+        }
+        self._append("model_request", name=model_name, payload=payload)
+
+    def note_decision_response(
+        self,
+        *,
+        model_name: str,
+        protocol: str,
+        answers: Mapping[str, Any] | dict[str, Any],
+        usage: Any = None,
+        duration_ms: int | None = None,
+    ) -> None:
+        """Record a decision model response with normalized answers and latency."""
+        elapsed = (
+            duration_ms
+            if duration_ms is not None
+            else _elapsed_ms(self._request_started)
+        )
+        self._request_started = None
+        safe_answers = safe_value(answers)
+        rendered = json.dumps(safe_answers, ensure_ascii=False)
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "protocol": protocol,
+            "answers": safe_answers,
+            "messages": [
+                {
+                    "kind": "response",
+                    "parts": [{"part_kind": "text", "content": rendered}],
+                }
+            ],
+        }
+        if usage is not None:
+            payload["usage"] = {
+                "requests": int(getattr(usage, "requests", 0) or 0),
+                "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
+                "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
+                "cache_read_tokens": int(getattr(usage, "cache_read_tokens", 0) or 0),
+            }
+        self._append(
+            "model_response",
+            name=model_name,
+            duration_ms=elapsed,
+            payload=payload,
+        )
+
+    def note_decision_error(
+        self,
+        *,
+        model_name: str,
+        protocol: str,
+        error: BaseException,
+        duration_ms: int | None = None,
+    ) -> None:
+        """Record a decision model error event."""
+        elapsed = (
+            duration_ms
+            if duration_ms is not None
+            else _elapsed_ms(self._request_started)
+        )
+        self._request_started = None
+        self._append(
+            "error",
+            name=error.__class__.__name__,
+            status="error",
+            duration_ms=elapsed,
+            payload={
+                "phase": "decision_request",
+                "protocol": protocol,
+                "model": model_name,
+                "message": _error_summary(error),
+            },
+        )
 
 
 # The run whose model requests the hooks are currently observing. Nested runs

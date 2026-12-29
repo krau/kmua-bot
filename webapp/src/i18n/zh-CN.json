@@ -481,7 +481,8 @@
       "sticker_description": "贴纸描述",
       "memory": "用户记忆",
       "transcription": "转写",
-      "compaction": "历史压缩"
+      "compaction": "历史压缩",
+      "decision_gate": "决策门控"
     },
     "status": {
       "ok": "成功",
@@ -508,7 +509,8 @@
       "multimodal": "多模态模型",
       "small": "小模型",
       "struct": "结构化模型",
-      "transcribe": "转写模型"
+      "transcribe": "转写模型",
+      "decision": "决策模型"
     },
     "detail": {
       "title": "运行 {id}",

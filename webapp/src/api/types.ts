@@ -499,7 +499,8 @@ export type AgentRunKind =
   | "sticker_description"
   | "memory"
   | "transcription"
-  | "compaction";
+  | "compaction"
+  | "decision_gate";
 
 /** How a run ended. Mirrors `RUN_STATUSES`. */
 export type AgentRunStatus = "ok" | "error" | "timeout" | "cancelled" | "rejected";

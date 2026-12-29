@@ -3,6 +3,7 @@ import asyncio
 import pyrogram
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelMessage
+from pydantic_ai.usage import RunUsage
 from pyrogram.client import Client as PyrogramClient
 
 from kmua import common, database, enums
@@ -10,7 +11,7 @@ from kmua.common.memory_store import memttlcache
 from kmua.common.utils import GROUP_CHAT_TYPES, is_explicit_reply
 from kmua.config import app_config
 from kmua.logger import logger
-from kmua.plugins.agent import datatype, jev, provider, quota, state, trace
+from kmua.plugins.agent import datatype, decision, provider, quota, state, trace
 from kmua.plugins.agent.history import load_conversation_history
 from kmua.plugins.agent.prompt import (
     build_ctx_info,
@@ -55,6 +56,23 @@ else:
     _default_relevance_check_agent = None
 
 
+def _configured_decision_spec() -> str | None:
+    """Return the global decision model spec for follow-up relevance checks."""
+    return app_config.agent_followup_decision_model or app_config.agent_decision_model
+
+
+def _decision_timeout() -> float:
+    return decision.effective_decision_timeout()
+
+
+async def _resolve_followup_decision_spec(chat_id: int) -> str | None:
+    """Resolve effective decision model spec for *chat_id*."""
+    return await decision.resolve_chat_decision_spec(
+        chat_id,
+        task_override=app_config.agent_followup_decision_model,
+    )
+
+
 def _make_relevance_check_agent(
     override_model_spec: str | None,
 ) -> Agent[None, RelevanceCheck] | None:
@@ -79,7 +97,7 @@ async def _follow_up_filter_func(
 ) -> bool:
     if not app_config.agent or not app_config.agent_follow_up:
         return False
-    if not _default_relevance_check_agent and not app_config.agent_followup_jev_model:
+    if not _default_relevance_check_agent and not _configured_decision_spec():
         return False
     if not message or not message.chat:
         return False
@@ -222,59 +240,127 @@ Bot回复: {bot_full_output}
 - 新消息与原先话题必须存在明显的关联性才算相关, 如果不能确定, 一律判定为不相关
 """
     session: trace.TraceSession | None = None
+    relevance_ok = False
+    relevance_reason = ""
     try:
-        # 使用小模型超时控制防止相关性检查阻塞事件循环
-        timeout = app_config.agent_small_model_timeout
-        jev_model_spec = app_config.agent_followup_jev_model
-        if jev_model_spec:
-            # 实验性: jev 只输出概率不生成文本, 因而不走 pydantic-ai。
-            coro = jev.check_relevance(
-                relevance_check_prompt,
-                spec=jev_model_spec,
-                threshold=app_config.agent_followup_jev_threshold,
-                timeout=timeout if timeout > 0 else None,
+        chat_id = chat.id
+        decision_spec = await _resolve_followup_decision_spec(chat_id)
+        small_timeout = float(app_config.agent_small_model_timeout)
+        decision_timeout = _decision_timeout()
+
+        async def _run_small_agent() -> tuple[bool, str, RunUsage]:
+            small_model_override = await get_chat_model_override(chat_id, "small")
+            relevance_check_agent = _make_relevance_check_agent(small_model_override)
+            if not relevance_check_agent:
+                raise RuntimeError("No small model configured for follow-up check")
+            coro = relevance_check_agent.run(user_prompt=relevance_check_prompt)
+            if small_timeout > 0:
+                res = await asyncio.wait_for(coro, timeout=small_timeout)
+            else:
+                res = await coro
+            return (
+                bool(res.output.relevance),  # type: ignore[union-attr]
+                str(res.output.reason),  # type: ignore[union-attr]
+                res.usage,
             )
+
+        if decision_spec:
+            session = await trace.start_trace(
+                "followup_relevance",
+                chat_id=chat.id,
+                user_id=user.id,
+                message_id=message.id,
+                model_role="decision",
+            )
+            try:
+                coro = decision.check_followup_relevance(
+                    original_user_message=bot_reply.original_user_message,
+                    bot_reply_text=bot_full_output,
+                    new_message_text=message_text or "",
+                    spec=decision_spec,
+                    threshold=app_config.agent_followup_decision_threshold,
+                    timeout=decision_timeout if decision_timeout > 0 else None,
+                )
+                if decision_timeout > 0:
+                    decision_result = await asyncio.wait_for(
+                        coro, timeout=decision_timeout + 0.5
+                    )
+                else:
+                    decision_result = await coro
+                relevance_ok = decision_result.relevance
+                relevance_reason = decision_result.reason
+                usage = decision_result.usage
+                trace.mark_trace(session, model_name=decision_result.model)
+            except (decision.DecisionError, TimeoutError) as decision_exc:
+                if (
+                    app_config.agent_decision_fallback_to_small
+                    and (
+                        _default_relevance_check_agent is not None
+                        or await get_chat_model_override(chat.id, "small")
+                    )
+                ):
+                    logger.warning(
+                        f"Follow-up decision model {decision_spec!r} failed "
+                        f"({decision_exc.__class__.__name__}: {decision_exc}); "
+                        "falling back to small model"
+                    )
+                    trace.mark_trace(session, model_role="small")
+                    try:
+                        relevance_ok, relevance_reason, usage = await _run_small_agent()
+                    except TimeoutError as e:
+                        trace.mark_trace(session, status="timeout", error=e)
+                        logger.warning(
+                            f"Follow-up fallback small model timed out after {small_timeout}s"
+                        )
+                        return
+                elif isinstance(decision_exc, TimeoutError) or (
+                    isinstance(decision_exc, decision.DecisionTransportError)
+                    and decision_exc.timed_out
+                ):
+                    trace.mark_trace(session, status="timeout", error=decision_exc)
+                    logger.warning(
+                        f"Follow-up decision check timed out after {decision_timeout}s"
+                    )
+                    return
+                else:
+                    raise
         else:
             small_model_override = await get_chat_model_override(chat.id, "small")
             relevance_check_agent = _make_relevance_check_agent(small_model_override)
             if not relevance_check_agent:
                 return
-            coro = relevance_check_agent.run(
-                user_prompt=relevance_check_prompt,
+            session = await trace.start_trace(
+                "followup_relevance",
+                chat_id=chat.id,
+                user_id=user.id,
+                message_id=message.id,
+                model_role="small",
             )
-
-        session = await trace.start_trace(
-            "followup_relevance",
-            chat_id=chat.id,
-            user_id=user.id,
-            message_id=message.id,
-            model_role="small",
-        )
-        if jev_model_spec:
-            trace.mark_trace(session, model_name=jev_model_spec)
-
-        if timeout > 0:
-            try:
-                relevance_result = await asyncio.wait_for(coro, timeout=timeout)
-            except TimeoutError as e:
-                trace.mark_trace(session, status="timeout", error=e)
-                logger.warning(f"Follow-up relevance check timed out after {timeout}s")
-                return
-        else:
-            relevance_result = await coro
+            coro = relevance_check_agent.run(user_prompt=relevance_check_prompt)
+            if small_timeout > 0:
+                try:
+                    small_res = await asyncio.wait_for(coro, timeout=small_timeout)
+                except TimeoutError as e:
+                    trace.mark_trace(session, status="timeout", error=e)
+                    logger.warning(
+                        f"Follow-up relevance check timed out after {small_timeout}s"
+                    )
+                    return
+            else:
+                small_res = await coro
+            relevance_ok = bool(small_res.output.relevance)  # type: ignore[union-attr]
+            relevance_reason = str(small_res.output.reason)  # type: ignore[union-attr]
+            usage = small_res.usage
 
         # 相关性判断本身就是一次模型调用, 跑完即刻按它的用量结算; 判为不相关也记 ——
         # token 已经花掉了, 不记的话这段开销在面板上就看不见。
-        await quota.settle(subject, relevance_result.usage)
+        await quota.settle(subject, usage)
         trace.mark_trace(
             session,
-            usage=relevance_result.usage,
-            output=(
-                f"relevance={relevance_result.output.relevance} "  # type: ignore[union-attr]
-                f"reason={relevance_result.output.reason}"  # type: ignore[union-attr]
-            ),
+            usage=usage,
+            output=f"relevance={relevance_ok} reason={relevance_reason}",
         )
-        if not relevance_result.output.relevance:  # type: ignore[union-attr]
+        if not relevance_ok:
             return
     except Exception as e:
         trace.mark_trace(session, status="error", error=e)
@@ -285,7 +371,7 @@ Bot回复: {bot_full_output}
     finally:
         trace.finish_trace(session)
     logger.info(
-        f"Detected follow-up message {message.id} (reason: {relevance_result.output.reason})"  # type: ignore[union-attr]
+        f"Detected follow-up message {message.id} (reason: {relevance_reason})"
     )
     from kmua.plugins.agent import proactive
 

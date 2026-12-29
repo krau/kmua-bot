@@ -41,6 +41,7 @@ const KINDS: AgentRunKind[] = [
   "memory",
   "transcription",
   "compaction",
+  "decision_gate",
 ];
 
 const STATUSES: AgentRunStatus[] = ["ok", "error", "timeout", "cancelled", "rejected"];

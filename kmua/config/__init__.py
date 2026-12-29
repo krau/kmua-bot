@@ -19,17 +19,29 @@ class ProviderConfig(pydantic.BaseModel):
     - "responses": OpenAI Responses API (newer OpenAI-native API)
     """
     api_type: str = "openai"
-    """Underlying API family used for embedding requests (and URL routing).
+    """Underlying API family used for embedding / decision requests (and URL routing).
 
     Supported values:
     - "openai": OpenAI-compatible API (default; embed via ``/embeddings``)
     - "ollama": Ollama native API (embeddings via ``/api/embed``; chat via
       the OpenAI-compatible ``/v1/chat/completions`` endpoint).
+    - "systemone": TypeSafe System One (``/v1/systemone``) decision protocol.
+    - "gemini_decision" (alias "gemini"): Google Gemini Decisions API
+      (``/v1beta/decisions``).
 
     For "ollama", ``url`` should be the Ollama server root (e.g.
     ``http://localhost:11434``); a trailing ``/v1`` is stripped and re-added
     where the OpenAI-compatible path is required. No API key is required
     (``key`` is optional and sent as a bearer token when set).
+    """
+    decision_protocol: str | None = None
+    """Optional explicit decision protocol override for this provider.
+
+    Use this when a single provider serves both OpenAI-compatible chat models
+    and a decision model endpoint (for example, Gemini with ``url`` ending in
+    ``/v1beta/openai`` or a gateway serving ``/v1/systemone``). Built-in values:
+    ``"systemone"``, ``"gemini_decision"`` (plus any custom protocol registered
+    via :func:`kmua.plugins.agent.decision.register_decision_protocol`).
     """
     proxy: str | None = None
     """Optional HTTP proxy for requests to this provider.
@@ -221,16 +233,40 @@ class _AppConfig(pydantic.BaseModel):
     agent: bool = False
     agent_group_context_nearby_message_count: int = 0
     agent_follow_up: bool = True
-    # 实验性: 接话判断改用 jev(System One 决策模型, 只输出概率不生成文本)。
-    # 值为 "provider/model" 形式的 spec, provider 的 url 指向 System One 基址:
-    #   agent_followup_jev_model = "typesafe/jev-latest"
-    #   [agent_providers.typesafe]
-    #   url = "https://api.typesafe.ai/v1"
-    #   key = "..."
-    # 留空则仍用 agent_model_small, per-chat 小模型覆盖只对该路径生效。
-    agent_followup_jev_model: str | None = None
-    # jev 相关性概率阈值(0-1): noul 达到该值才认为新消息在延续话题, 越接近 1 越保守。
-    agent_followup_jev_threshold: float = pydantic.Field(default=0.5, ge=0.0, le=1.0)
+    # 决策模型配置 (支持 /v1/systemone 协议、Gemini Decisions API 以及自定义注册协议)。
+    # 值为 "provider/model" 或 "<protocol>:<provider>/<model>" 形式的 spec:
+    #   agent_decision_model = "typesafe/jev-latest"
+    #   agent_decision_model = "gemini/gemini-decision-2"
+    # 留空则不使用全局决策模型; follow-up 接话判断会自动回退到 agent_model_small。
+    agent_decision_model: str | None = None
+    # follow-up 接话判断专用决策模型覆盖; 留空时继承 agent_decision_model。
+    agent_followup_decision_model: str | None = None
+    # follow-up 决策模型相关性概率阈值 (0-1): noul 概率达到该值才判定为延续话题。
+    agent_followup_decision_threshold: float = pydantic.Field(
+        default=0.5, ge=0.0, le=1.0
+    )
+    # 决策模型单次调用总超时 (秒, 含重试); None 时沿用 agent_small_model_timeout, 0 = 不限时。
+    agent_decision_timeout: float | None = pydantic.Field(default=None, ge=0.0)
+    # 决策模型遇到可重试错误 (网络异常/408/429/5xx) 时的最大重试次数。
+    agent_decision_max_retries: int = pydantic.Field(default=1, ge=0, le=5)
+    # 决策模型调用失败或超时时是否回退到 small_model 继续完成 follow-up 相关性判断。
+    agent_decision_fallback_to_small: bool = False
+    # 群聊昵称提及消歧: 仅在配置了决策模型且为纯昵称子串命中(非 @ / Reply / 私聊)时生效;
+    # 未配置决策模型或调用异常时自动回退为直接唤醒。
+    agent_decision_wake_disambiguation: bool = True
+    agent_decision_wake_threshold: float = pydantic.Field(default=0.5, ge=0.0, le=1.0)
+    # 群记忆与用户画像提取前置门控: 过滤纯水群/无长期价值批次; 未配置决策模型或失败时直接放行。
+    agent_decision_memory_gate: bool = True
+    agent_decision_memory_threshold: float = pydantic.Field(default=0.5, ge=0.0, le=1.0)
+    # 频道自动评论前置筛选与策略建议: 过滤广告/水贴并生成评论角度与投票建议;
+    # 未配置决策模型、调用失败或文本模型遇到纯媒体贴时自动放行给 comment_agent。
+    agent_decision_channel_comment_gate: bool = True
+    agent_decision_channel_comment_threshold: float = pydantic.Field(
+        default=0.5, ge=0.0, le=1.0
+    )
+    agent_decision_channel_poll_threshold: float = pydantic.Field(
+        default=0.65, ge=0.0, le=1.0
+    )
     agent_cross_group_memory: bool = False
     agent_group_memory: bool = True
     # Group long-term memory settings (stored in kmua's main DB `group_memories` table).
@@ -791,6 +827,14 @@ _LEGACY_QUOTA_ALIASES = {
 
 _legacy_quota_keys_used: list[str] = []
 
+_LEGACY_DECISION_ALIASES = {
+    "agent_followup_decision_model": "agent_followup_jev_model",
+    "agent_followup_decision_threshold": "agent_followup_jev_threshold",
+}
+"""Prototype `agent_followup_jev_*` keys accepted while installations migrate."""
+
+_legacy_decision_keys_used: list[str] = []
+
 
 def _apply_legacy_health_aliases(
     config: _AppConfig, settings_obj: Any = None
@@ -838,9 +882,48 @@ def _apply_legacy_quota_aliases(
     return applied
 
 
+def _apply_legacy_decision_aliases(
+    config: _AppConfig, settings_obj: Any = None
+) -> list[str]:
+    """Map legacy `agent_followup_jev_*` keys onto the new decision fields.
+
+    Explicit new settings always take precedence: `agent_followup_jev_model`
+    only applies when neither `agent_followup_decision_model` nor
+    `agent_decision_model` is configured.
+    """
+    if settings_obj is None:
+        settings_obj = _settings
+
+    applied: list[str] = []
+    if (
+        not settings_obj.exists("agent_followup_decision_model")
+        and not settings_obj.exists("agent_decision_model")
+        and settings_obj.exists("agent_followup_jev_model")
+    ):
+        legacy_model = getattr(settings_obj, "agent_followup_jev_model")
+        if legacy_model:
+            config.agent_followup_decision_model = str(legacy_model)
+            applied.append("agent_followup_jev_model")
+
+    if not settings_obj.exists(
+        "agent_followup_decision_threshold"
+    ) and settings_obj.exists("agent_followup_jev_threshold"):
+        legacy_threshold = float(getattr(settings_obj, "agent_followup_jev_threshold"))
+        if not (0.0 <= legacy_threshold <= 1.0):
+            raise ValueError(
+                f"agent_followup_jev_threshold must be between 0.0 and 1.0, "
+                f"got {legacy_threshold}"
+            )
+        config.agent_followup_decision_threshold = legacy_threshold
+        applied.append("agent_followup_jev_threshold")
+
+    return applied
+
+
 app_config = _get_typed_config(_AppConfig)
 _legacy_health_keys_used = _apply_legacy_health_aliases(app_config)
 _legacy_quota_keys_used = _apply_legacy_quota_aliases(app_config)
+_legacy_decision_keys_used = _apply_legacy_decision_aliases(app_config)
 
 
 def _get_runtime_config() -> _InternalConfig:
@@ -871,6 +954,7 @@ def reload_config() -> tuple[bool, str, list[str]]:
         new_config = _get_typed_config(_AppConfig)
         _apply_legacy_health_aliases(new_config)
         _apply_legacy_quota_aliases(new_config)
+        _apply_legacy_decision_aliases(new_config)
 
         # Validate critical fields haven't changed
         critical_fields = [

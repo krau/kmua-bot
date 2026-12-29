@@ -290,3 +290,27 @@ def make_openai_client_args(spec: str) -> dict:
         "base_url": _openai_base_url(cfg),
         "model": model_name,
     }
+
+
+def make_decision_model(
+    spec: str,
+    *,
+    protocol: str | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    max_retries: int | None = None,
+    default_timeout: float | None = None,
+):
+    """Build (or reuse cached) pluggable decision model from a spec.
+
+    Delegates to :func:`kmua.plugins.agent.decision.make_decision_model` so
+    callers can construct chat, embedding, and decision models from one hub.
+    """
+    from .decision import make_decision_model as _make_decision_model
+
+    return _make_decision_model(
+        spec,
+        protocol=protocol,
+        http_client=http_client,
+        max_retries=max_retries,
+        default_timeout=default_timeout,
+    )
