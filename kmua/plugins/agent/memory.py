@@ -20,7 +20,7 @@ from kmua.common.memory_store import memttlcache
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.logger import logger
-from kmua.plugins.agent import quota, state
+from kmua.plugins.agent import decision, quota, state
 from kmua.plugins.agent.user_memory import update_user_memory
 
 from .whitelist import is_chat_allowed
@@ -272,6 +272,14 @@ async def _run_dialogue_memory_update(
         mem_agent = _get_memory_agent()
         if mem_agent is not None:
             formatted = format_dialogue_turns(batch)
+            if not await decision.passes_memory_decision_gate(
+                content=formatted,
+                kind="user",
+                chat_id=subject.chat_id,
+                user_id=user_id,
+                subject=subject,
+            ):
+                return
             updated = await update_user_memory(
                 mem_agent,
                 formatted,
@@ -411,6 +419,14 @@ async def _run_user_memory_update(
         updated = False
         mem_agent = _get_memory_agent()
         if mem_agent is not None:
+            if not await decision.passes_memory_decision_gate(
+                content=texts,
+                kind="user",
+                chat_id=subject.chat_id,
+                user_id=user_id,
+                subject=subject,
+            ):
+                return
             updated = await update_user_memory(
                 mem_agent, texts, user_id, subject, turns_count=len(batch)
             )
@@ -447,13 +463,24 @@ async def _run_group_memory_update(
 ) -> None:
     powermemory = _get_powermemory()
     assert powermemory is not None
-    chunks = _group_memory_chunks(batch_messages)
-    logger.debug(
-        f"Updating group memory for chat {chat_id} with "
-        f"{len(batch_messages)} messages in {len(chunks)} chunks"
-    )
     total_usage = RunUsage()
     try:
+        gate_preview = _GROUP_MEMORY_PREFIX + "\n".join(
+            f"{m.sender_name}({m.sender_id})说: {m.text}" for m in batch_messages
+        )
+        if not await decision.passes_memory_decision_gate(
+            content=gate_preview,
+            kind="group",
+            chat_id=chat_id,
+            user_id=None,
+            subject=subject,
+        ):
+            return
+        chunks = _group_memory_chunks(batch_messages)
+        logger.debug(
+            f"Updating group memory for chat {chat_id} with "
+            f"{len(batch_messages)} messages in {len(chunks)} chunks"
+        )
         for index, batch_text in enumerate(chunks, start=1):
             try:
                 coro = powermemory.add(batch_text, infer=True, chat_id=chat_id)

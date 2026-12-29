@@ -22,6 +22,7 @@ from kmua.services import link_parse, manyacg
 
 from . import (
     datatype,
+    decision,
     myfilter,
     proactive,
     provider,
@@ -682,14 +683,15 @@ if app_config.agent and app_config.agent_model:
         chat_display = target_chat_label or str(target_chat_id)
         chat_desc = f"chat <code>{chat_display}</code>" if is_remote else "this chat"
 
-        # Subcommand dispatch: /model [@chat_id] [main|multimodal|small] [model_spec]
+        # Subcommand dispatch: /model [@chat_id] [main|multimodal|small|decision] [model_spec]
         # /model [@chat_id]                  → show current overrides
         # /model [@chat_id] <spec>           → set both main and multimodal to spec
         # /model [@chat_id] main [spec]      → set/reset main model only
         # /model [@chat_id] multimodal [spec]→ set/reset multimodal model only
         # /model [@chat_id] small [spec]     → set/reset small model only
+        # /model [@chat_id] decision [spec]  → set/reset decision model only (use "off" to disable)
 
-        SUBCOMMANDS = {"main", "multimodal", "small"}
+        SUBCOMMANDS = {"main", "multimodal", "small", "decision"}
 
         subcommand: str | None = None
         model_name: str | None = None
@@ -719,13 +721,22 @@ if app_config.agent and app_config.agent_model:
             cur_main = await get_chat_model_override(target_chat_id, "main")
             cur_mm = await get_chat_model_override(target_chat_id, "multimodal")
             cur_small = await get_chat_model_override(target_chat_id, "small")
+            cur_decision = await get_chat_model_override(target_chat_id, "decision")
+            global_decision = app_config.agent_decision_model or "disabled"
+            followup_decision = app_config.agent_followup_decision_model
+            decision_default = (
+                f"{global_decision}; followup={followup_decision}"
+                if followup_decision and followup_decision != app_config.agent_decision_model
+                else global_decision
+            )
             lines = [
                 f"<b>Current model overrides for {chat_desc}:</b>",
                 f"  main:       <code>{cur_main or '(global default: ' + app_config.agent_model + ')'}</code>",
                 f"  multimodal: <code>{cur_mm or '(global default: ' + (app_config.agent_model_multimodal or app_config.agent_model) + ')'}</code>",
                 f"  small:      <code>{cur_small or '(global default: ' + (app_config.agent_model_small or app_config.agent_model) + ')'}</code>",
+                f"  decision:   <code>{cur_decision or '(global default: ' + decision_default + ')'}</code>",
                 "",
-                "Usage: <code>/model [@chat_id] [main|multimodal|small] [model_spec]</code>",
+                "Usage: <code>/model [@chat_id] [main|multimodal|small|decision] [model_spec]</code>",
                 "Omit model_spec to reset to global default.",
                 "Omit @chat_id to target the current chat.",
             ]
@@ -838,6 +849,45 @@ if app_config.agent and app_config.agent_model:
                 )
                 logger.info(
                     f"Admin {user.id} reset small model override for chat {target_chat_id} "
+                    f"(was: {current!r})"
+                )
+
+        elif subcommand == "decision":
+            current = await get_chat_model_override(target_chat_id, "decision")
+            global_default = app_config.agent_decision_model or "disabled"
+            if model_name:
+                if model_name.strip().lower() not in decision.DISABLE_DECISION_SENTINELS:
+                    try:
+                        decision.make_decision_model(model_name)
+                    except decision.DecisionConfigError as exc:
+                        await message.reply_text(
+                            f"Invalid decision model spec <code>{html.escape(model_name)}</code>: "
+                            f"{html.escape(str(exc))}",
+                            parse_mode=pyrogram.enums.ParseMode.HTML,
+                        )
+                        return
+                await set_chat_model_override(target_chat_id, model_name, "decision")
+                prev = current or global_default
+                await message.reply_text(
+                    f"Decision model for {chat_desc} set to <code>{model_name}</code> "
+                    f"(was: <code>{prev}</code>).",
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
+                )
+                logger.info(
+                    f"Admin {user.id} set decision model override for chat {target_chat_id}: "
+                    f"{prev!r} → {model_name!r}"
+                )
+            else:
+                await set_chat_model_override(target_chat_id, None, "decision")
+                prev = current or global_default
+                await message.reply_text(
+                    f"Decision model for {chat_desc} reset to global default "
+                    f"<code>{global_default}</code> "
+                    f"(was: <code>{prev}</code>).",
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
+                )
+                logger.info(
+                    f"Admin {user.id} reset decision model override for chat {target_chat_id} "
                     f"(was: {current!r})"
                 )
 
@@ -1079,6 +1129,27 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
     ):
         return
 
+    conv_lock = state.get_conversation_lock(chat.id, user.id)
+    if conv_lock.locked() and not state.is_scheduled_running(chat.id, user.id):
+        if is_bot_user:
+            return
+        await _queue_interjection(message, chat.id, user.id)
+        return
+
+    subject = quota.subject_of(message)
+    if not await decision.should_wake_on_bare_nickname(
+        client,
+        message,
+        chat_id=chat.id,
+        user_id=user.id,
+        sender_name=getattr(user, "full_name", None)
+        or getattr(user, "title", None)
+        or getattr(user, "first_name", None),
+        subject=subject,
+        has_pending_ask=await tools.get_ask_state(chat.id, user.id) is not None,
+    ):
+        return
+
     bot_user_wake_lock: asyncio.Lock | None = None
     bot_user_wake_lock_acquired = False
     if is_bot_user:
@@ -1088,12 +1159,6 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
         await bot_user_wake_lock.acquire()
         bot_user_wake_lock_acquired = True
 
-    conv_lock = state.get_conversation_lock(chat.id, user.id)
-    if conv_lock.locked() and not state.is_scheduled_running(chat.id, user.id):
-        if is_bot_user:
-            return
-        await _queue_interjection(message, chat.id, user.id)
-        return
     typing_keepalive: TypingKeepAlive | None = None
     await conv_lock.acquire()
     try:
@@ -1112,7 +1177,6 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
             lang = (await database.get_chat_config(chat.id)).lang
 
         # 额度闸门排在 typing 之前: 用尽的回复只有一条文字, 不该先亮 typing。
-        subject = quota.subject_of(message)
         if not await quota.can_start(subject):
             await trace.note_rejection(
                 "chat",

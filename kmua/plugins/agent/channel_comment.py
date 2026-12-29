@@ -19,7 +19,7 @@ from kmua.plugins.agent.output import TypingKeepAlive, reply_output
 from kmua.plugins.agent.prompt import get_input_prompt
 from kmua.plugins.agent.runner import get_chat_prompt_override
 
-from . import datatype, provider, quota, tools, trace
+from . import datatype, decision, provider, quota, tools, trace
 from .agent import multimodal_model, powermemory, struct_model
 from .whitelist import is_chat_allowed
 
@@ -200,6 +200,23 @@ async def comment_channel_message(client: Client, message: pyrogram.types.Messag
     prompts, _, _ = await get_input_prompt(client, message, ctx=None)
     if not prompts:
         return
+    has_post_text = bool(
+        (message.text or message.caption or "").strip() or message.poll is not None
+    )
+    should_comment, steering_hint = await decision.screen_channel_post(
+        chat_id=chat.id,
+        channel_id=channel.id,
+        message_id=message.id,
+        prompts=prompts,
+        channel_title=channel.title,
+        channel_desc=channel.bio or channel.description,
+        subject=subject,
+        has_text=has_post_text,
+    )
+    if not should_comment:
+        return
+    if steering_hint:
+        instructions = f"{instructions}\n{steering_hint}"
     logger.debug(
         f"Channel comment post in chat {chat.id} from channel "
         f"{channel.id} ({channel.title or '?'}), msg {message.id}: "
