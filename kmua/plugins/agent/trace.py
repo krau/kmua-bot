@@ -27,8 +27,8 @@ import hashlib
 import json
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -698,9 +698,35 @@ class TraceSession:
 _current: ContextVar[TraceSession | None] = ContextVar("kmua_agent_trace", default=None)
 
 
+def _session_tree_closed(session: TraceSession | None) -> bool:
+    """True if *session* or any ancestor has already been finalized."""
+    cur = session
+    while cur is not None:
+        if cur.finished_at is not None:
+            return True
+        cur = cur.parent
+    return False
+
+
 def current_session() -> TraceSession | None:
-    """The run being observed in this task, if any."""
-    return _current.get()
+    """The active (unclosed) run being observed in this task, if any."""
+    session = _current.get()
+    if session is None or _session_tree_closed(session):
+        return None
+    return session
+
+
+@contextmanager
+def detached_trace() -> Iterator[None]:
+    """Run a detached background task without inheriting an enclosing trace."""
+    token = _current.set(None)
+    try:
+        yield
+    finally:
+        try:
+            _current.reset(token)
+        except ValueError:
+            pass
 
 
 async def start_trace(
@@ -726,7 +752,7 @@ async def start_trace(
     """
     if not app_config.agent_trace_enabled:
         return None
-    parent = _current.get()
+    parent = current_session()
     if parent is not None:
         session_id = parent.session_id
     elif chat_id is not None and user_id is not None:
@@ -837,7 +863,16 @@ def finish_trace(session: TraceSession | None, **markers: Any) -> asyncio.Task |
             pass
         session._token = None
     if session.parent is not None:
-        return None
+        if not _session_tree_closed(session.parent):
+            return None
+        # Parent already finalized and flushed while this task ran asynchronously
+        # (e.g. a spawned background task that inherited ContextVar before parent exit).
+        # Detach and flush independently so this run is not silently dropped.
+        try:
+            session.parent.children.remove(session)
+        except ValueError:
+            pass
+        session.parent = None
     return spawn(_write_root(session), name="agent-trace-flush")
 
 
@@ -881,7 +916,7 @@ async def trace_scope(
 
 def note_steering(texts: Sequence[str]) -> None:
     """Record queued user interjections delivered into the current run."""
-    session = _current.get()
+    session = current_session()
     if session is not None:
         session.note_steering(texts)
 
@@ -1154,7 +1189,7 @@ class AgentTraceCapability(AbstractCapability[Any]):
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        session = _current.get()
+        session = current_session()
         if session is not None:
             session.note_model_request(request_context)
         return request_context
@@ -1166,7 +1201,7 @@ class AgentTraceCapability(AbstractCapability[Any]):
         request_context: ModelRequestContext,
         response: ModelResponse,
     ) -> ModelResponse:
-        session = _current.get()
+        session = current_session()
         if session is not None:
             session.note_model_response(request_context, response)
         return response
@@ -1178,7 +1213,7 @@ class AgentTraceCapability(AbstractCapability[Any]):
         request_context: ModelRequestContext,
         error: Exception,
     ) -> ModelResponse:
-        session = _current.get()
+        session = current_session()
         if session is not None:
             session.note_model_error(request_context, error)
         raise error
@@ -1191,7 +1226,7 @@ class AgentTraceCapability(AbstractCapability[Any]):
         tool_def: ToolDefinition,
         args: dict[str, Any],
     ) -> dict[str, Any]:
-        session = _current.get()
+        session = current_session()
         if session is not None:
             session.note_tool_call(call, args)
         return args
@@ -1205,7 +1240,7 @@ class AgentTraceCapability(AbstractCapability[Any]):
         args: dict[str, Any],
         result: Any,
     ) -> Any:
-        session = _current.get()
+        session = current_session()
         if session is not None:
             session.note_tool_result(call, result)
         return result
@@ -1219,7 +1254,7 @@ class AgentTraceCapability(AbstractCapability[Any]):
         args: dict[str, Any],
         error: Exception,
     ) -> Any:
-        session = _current.get()
+        session = current_session()
         if session is not None:
             session.note_tool_error(call, error)
         raise error
@@ -1229,6 +1264,7 @@ __all__ = [
     "AgentTraceCapability",
     "TraceSession",
     "current_session",
+    "detached_trace",
     "finish_trace",
     "mark_trace",
     "note_rejection",

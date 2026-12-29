@@ -20,7 +20,7 @@ from kmua.common.memory_store import memttlcache
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.logger import logger
-from kmua.plugins.agent import decision, quota, state
+from kmua.plugins.agent import decision, quota, state, trace
 from kmua.plugins.agent.user_memory import get_user_memory, update_user_memory
 
 from .whitelist import is_chat_allowed
@@ -291,49 +291,50 @@ async def _run_dialogue_memory_update(
 ) -> None:
     affection_already_settled = False
     try:
-        updated = False
-        mem_agent = _get_memory_agent()
-        if mem_agent is not None:
-            formatted = format_dialogue_turns(batch)
-            base_aff, relationship, notes = await _load_dialogue_decision_context(
-                user_id
-            )
-            outcome = await decision.evaluate_dialogue_batch_gate(
-                content=formatted,
-                user_id=user_id,
-                chat_id=subject.chat_id,
-                turns_count=len(batch),
-                subject=subject,
-                base_affection=base_aff,
-                relationship=relationship,
-                notes=notes,
-            )
-            affection_already_settled = (
-                outcome.affection_settled and outcome.affection_delta != 0
-            )
-            if not outcome.should_update_memory:
-                if affection_already_settled:
+        with trace.detached_trace():
+            updated = False
+            mem_agent = _get_memory_agent()
+            if mem_agent is not None:
+                formatted = format_dialogue_turns(batch)
+                base_aff, relationship, notes = await _load_dialogue_decision_context(
+                    user_id
+                )
+                outcome = await decision.evaluate_dialogue_batch_gate(
+                    content=formatted,
+                    user_id=user_id,
+                    chat_id=subject.chat_id,
+                    turns_count=len(batch),
+                    subject=subject,
+                    base_affection=base_aff,
+                    relationship=relationship,
+                    notes=notes,
+                )
+                affection_already_settled = (
+                    outcome.affection_settled and outcome.affection_delta != 0
+                )
+                if not outcome.should_update_memory:
+                    if affection_already_settled:
+                        await memttlcache.set(
+                            cooldown_key, True, ttl=_USER_MEMORY_COOLDOWN_SECONDS
+                        )
+                    return
+                updated = await update_user_memory(
+                    mem_agent,
+                    formatted,
+                    user_id,
+                    subject,
+                    turns_count=len(batch),
+                    update_affection=not outcome.affection_settled,
+                )
+                if updated or affection_already_settled:
                     await memttlcache.set(
                         cooldown_key, True, ttl=_USER_MEMORY_COOLDOWN_SECONDS
                     )
+                else:
+                    _restore_dialogue_batch(user_id, batch)
                 return
-            updated = await update_user_memory(
-                mem_agent,
-                formatted,
-                user_id,
-                subject,
-                turns_count=len(batch),
-                update_affection=not outcome.affection_settled,
-            )
-            if updated or affection_already_settled:
-                await memttlcache.set(
-                    cooldown_key, True, ttl=_USER_MEMORY_COOLDOWN_SECONDS
-                )
-            else:
+            if not updated:
                 _restore_dialogue_batch(user_id, batch)
-            return
-        if not updated:
-            _restore_dialogue_batch(user_id, batch)
     except Exception as e:
         if _is_unrecoverable_content_rejection(e):
             logger.warning(

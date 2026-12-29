@@ -286,17 +286,18 @@ async def _warm_compact_after_exhaustion(
     """
     key = (chat_id, user_id)
     try:
-        compacted = await asyncio.wait_for(
-            compact_history(
-                messages,
-                model,
-                deps=deps,
-                agent=agi,
-                usage=RunUsage(),
-                force=True,
-            ),
-            timeout=_WARM_COMPACTION_TIMEOUT_SECONDS,
-        )
+        with trace.detached_trace():
+            compacted = await asyncio.wait_for(
+                compact_history(
+                    messages,
+                    model,
+                    deps=deps,
+                    agent=agi,
+                    usage=RunUsage(),
+                    force=True,
+                ),
+                timeout=_WARM_COMPACTION_TIMEOUT_SECONDS,
+            )
         if compacted == messages:
             return
         if state.is_running(chat_id, user_id):

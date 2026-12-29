@@ -37,7 +37,7 @@ from kmua.common.memory_store import memstore, memttlcache
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.logger import logger
-from kmua.plugins.agent import cache_ttl, datatype, quota, runner, state
+from kmua.plugins.agent import cache_ttl, datatype, quota, runner, state, trace
 from kmua.plugins.agent.prompt import check_needs_multimodal
 from kmua.plugins.agent.whitelist import is_chat_allowed
 
@@ -259,6 +259,20 @@ async def _check_channel_requirement(client: Any, user_id: int) -> bool:
     return bool(await checker(client, user_id, channel))
 
 
+async def _run_proactive_agent_detached(**kwargs: Any) -> str | None:
+    with trace.detached_trace():
+        return await runner.run_agent(
+            **kwargs,
+            trace_kind="proactive",
+            coverage_meta=None,
+            persist_history=True,
+            persist_history_if_silent=False,
+            show_typing=False,
+            timeout=app_config.agent_proactive_timeout,
+            raise_on_error=True,
+        )
+
+
 async def _run_proactive_check(
     *,
     chat_id: int,
@@ -458,7 +472,7 @@ async def _run_proactive_check(
                     await run_registered(
                         chat_id,
                         user_id,
-                        runner.run_agent(
+                        _run_proactive_agent_detached(
                             agi=main_agent,
                             client=client,
                             message=trigger_msg,
@@ -471,13 +485,6 @@ async def _run_proactive_check(
                             model=main_model,
                             lang=lang,
                             subject=subject,
-                            trace_kind="proactive",
-                            coverage_meta=None,
-                            persist_history=True,
-                            persist_history_if_silent=False,
-                            show_typing=False,
-                            timeout=app_config.agent_proactive_timeout,
-                            raise_on_error=True,
                         ),
                     )
 
