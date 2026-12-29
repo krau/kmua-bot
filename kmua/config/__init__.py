@@ -258,6 +258,12 @@ class _AppConfig(pydantic.BaseModel):
     # 群记忆与用户画像提取前置门控: 过滤纯水群/无长期价值批次; 未配置决策模型或失败时直接放行。
     agent_decision_memory_gate: bool = True
     agent_decision_memory_threshold: float = pydantic.Field(default=0.5, ge=0.0, le=1.0)
+    # 双向对话好感度决策模型结算: 启用且配置了决策模型时，单次并行评估态度分、实质互动、
+    # 操纵刷好感与画像价值，将好感度与 memory_agent 解耦; 未配置或失败时回退到 memory_agent。
+    agent_decision_affection: bool = True
+    # 单个用户每日通过聊天获得的正向永久好感增量上限 (按阻尼后实际增幅计); 0 = 不限制。
+    # 礼物等非对话来源不受该上限限制。
+    agent_affection_daily_positive_cap: int = pydantic.Field(default=80, ge=0)
     # 频道自动评论前置筛选与策略建议: 过滤广告/水贴并生成评论角度与投票建议;
     # 未配置决策模型、调用失败或文本模型遇到纯媒体贴时自动放行给 comment_agent。
     agent_decision_channel_comment_gate: bool = True

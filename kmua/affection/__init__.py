@@ -1,7 +1,9 @@
 import math
 import time
+from datetime import UTC, datetime
 
 from kmua import common, database
+from kmua.config import app_config
 from kmua.logger import logger
 
 AFFECTION_LIMIT = 2000
@@ -11,6 +13,7 @@ POSITIVE_LOSS_DAMPING_SCALE = 600.0
 MIN_POSITIVE_LOSS_DAMPING = 0.5
 SCORE_SCALE = 150.0
 _TEMP_BONUS_STORAGE_TTL = 86400
+_DAILY_CHAT_GAIN_TTL = 90000  # 25h so UTC day bucket stays alive through day rollover
 
 
 def affection_to_score(affection: int) -> float:
@@ -224,17 +227,103 @@ async def update_user_affection(user_id: int, change: int) -> tuple[int, int]:
     return base_affection, new_affection
 
 
+def _daily_chat_gain_key(user_id: int, now: datetime | None = None) -> str:
+    day = (now or datetime.now(UTC)).strftime("%Y-%m-%d")
+    return f"affection_chat_daily_gain:{user_id}:{day}"
+
+
+async def get_daily_chat_affection_gain(
+    user_id: int, *, now: datetime | None = None
+) -> int:
+    """Return permanent positive affection already gained via chat today (UTC)."""
+    raw = await common.memttlcache.get(_daily_chat_gain_key(user_id, now), 0)
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+async def apply_chat_affection_change(
+    user_id: int,
+    change: int,
+    *,
+    daily_positive_cap: int | None = None,
+    now: datetime | None = None,
+) -> tuple[int, int]:
+    """Apply a chat-originated permanent affection change with a daily positive cap.
+
+    Negative changes are never capped. Positive changes are damped as usual and
+    then clamped to the remaining daily positive gain budget (measured in actual
+    post-damping permanent affection gained). Gifts and other non-chat sources
+    continue to call ``update_user_affection`` directly and bypass this cap.
+    """
+    if change <= 0:
+        return await update_user_affection(user_id, change)
+
+    cap = (
+        int(app_config.agent_affection_daily_positive_cap)
+        if daily_positive_cap is None
+        else int(daily_positive_cap)
+    )
+    if cap <= 0:
+        return await update_user_affection(user_id, change)
+
+    base_affection = await get_base_affection(user_id)
+    key = _daily_chat_gain_key(user_id, now)
+    gained_today = await get_daily_chat_affection_gain(user_id, now=now)
+    remaining = max(0, cap - gained_today)
+    if remaining == 0:
+        logger.info(
+            f"User {user_id} chat affection gain capped "
+            f"(gained_today={gained_today}, cap={cap}, requested_change={change})"
+        )
+        return base_affection, base_affection
+
+    stability, boost = await _resolve_affection_modifiers(user_id)
+    target = calculate_affection_update(
+        current=base_affection,
+        change=change,
+        stability=stability,
+        boost=boost,
+    )
+    actual_gain = target - base_affection
+    if actual_gain <= 0:
+        return base_affection, base_affection
+
+    clamped_gain = min(actual_gain, remaining)
+    new_affection = max(
+        -AFFECTION_LIMIT, min(AFFECTION_LIMIT, base_affection + clamped_gain)
+    )
+    applied_gain = new_affection - base_affection
+    if applied_gain <= 0:
+        return base_affection, base_affection
+
+    await database.update_user_affection(user_id, new_affection)
+    await common.memttlcache.set(
+        key, gained_today + applied_gain, ttl=_DAILY_CHAT_GAIN_TTL
+    )
+    logger.info(
+        f"User {user_id} chat affection updated from {base_affection} to {new_affection} "
+        f"(change: {change}, applied: +{applied_gain}, daily_gain: "
+        f"{gained_today + applied_gain}/{cap}, score: {affection_to_score(new_affection):.4f}, "
+        f"stability: {stability:.2f}, boost: {boost:.2f})"
+    )
+    return base_affection, new_affection
+
+
 __all__ = [
     "AFFECTION_LIMIT",
     "DAMPING_SCALE",
     "MIN_DAMPING",
     "SCORE_SCALE",
     "affection_to_score",
+    "apply_chat_affection_change",
     "calculate_affection_update",
     "get_affection_percentile",
     "get_affection_rank",
     "get_affection_score",
     "get_base_affection",
+    "get_daily_chat_affection_gain",
     "get_temporary_affection_bonus",
     "get_user_affection",
     "set_user_temporary_affection",

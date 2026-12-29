@@ -97,6 +97,8 @@ _PUBLIC_FIELDS: dict[str, tuple[str, ...]] = {
         "agent_decision_wake_threshold",
         "agent_decision_memory_gate",
         "agent_decision_memory_threshold",
+        "agent_decision_affection",
+        "agent_affection_daily_positive_cap",
         "agent_decision_channel_comment_gate",
         "agent_decision_channel_comment_threshold",
         "agent_decision_channel_poll_threshold",

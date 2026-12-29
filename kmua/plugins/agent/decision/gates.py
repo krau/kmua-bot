@@ -12,11 +12,14 @@ Each gate wraps a domain decision task with consistent production behavior:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import pyrogram
 from pyrogram.client import Client as PyrogramClient
 
+from kmua import affection
 from kmua.common.utils import get_reply_target
 from kmua.config import app_config
 from kmua.logger import logger
@@ -27,6 +30,7 @@ from .tasks import (
     check_nickname_wake,
     effective_decision_timeout,
     evaluate_channel_post,
+    evaluate_dialogue_affection,
     resolve_chat_decision_spec,
 )
 from .types import DecisionTransportError
@@ -213,6 +217,185 @@ async def passes_memory_decision_gate(
             f"{e.__class__.__name__}: {e}); falling back to LLM extraction"
         )
         return True
+    finally:
+        trace.finish_trace(session)
+
+
+@dataclass(frozen=True, slots=True)
+class DialogueGateOutcome:
+    """Result of evaluating a paired user<->bot dialogue batch."""
+
+    evaluated_by_decision: bool
+    should_update_memory: bool
+    affection_settled: bool
+    affection_delta: int = 0
+    affection_before: int | None = None
+    affection_after: int | None = None
+    category: str = "fallback"
+    reason: str = ""
+
+
+async def evaluate_dialogue_batch_gate(
+    *,
+    content: str,
+    user_id: int,
+    chat_id: int | None,
+    turns_count: int,
+    subject: quota.Subject,
+    base_affection: int | None = None,
+    relationship: str | None = None,
+    notes: Sequence[str] | None = None,
+) -> DialogueGateOutcome:
+    """Jointly settle chat affection and gate user portrait consolidation.
+
+    Behavior:
+    - If ``agent_decision_affection`` is disabled, delegates strictly to the
+      classic ``passes_memory_decision_gate`` and leaves affection to
+      ``memory_agent``.
+    - If no decision model is configured (or overridden to ``off``), falls back
+      to running ``memory_agent`` for both portrait and affection.
+    - Otherwise runs a single 4-question pass (attitude, substantive engagement,
+      manipulation, memory worthiness), settles affection immediately with the
+      daily positive cap, and skips ``memory_agent`` when no new portrait facts
+      are present.
+    - Any decision error/timeout fails open to ``memory_agent`` for both tasks.
+    """
+    if not content.strip():
+        return DialogueGateOutcome(
+            evaluated_by_decision=False,
+            should_update_memory=False,
+            affection_settled=False,
+            category="empty",
+            reason="empty dialogue batch",
+        )
+
+    if not app_config.agent_decision_affection:
+        worthy = await passes_memory_decision_gate(
+            content=content,
+            kind="user",
+            chat_id=chat_id,
+            user_id=user_id,
+            subject=subject,
+        )
+        return DialogueGateOutcome(
+            evaluated_by_decision=False,
+            should_update_memory=worthy,
+            affection_settled=False,
+            category="decision_affection_disabled",
+            reason="agent_decision_affection disabled",
+        )
+
+    decision_spec = await resolve_chat_decision_spec(chat_id)
+    if not decision_spec:
+        return DialogueGateOutcome(
+            evaluated_by_decision=False,
+            should_update_memory=True,
+            affection_settled=False,
+            category="unconfigured",
+            reason="no decision model configured",
+        )
+
+    timeout = effective_decision_timeout()
+    session = await trace.start_trace(
+        "decision_gate",
+        chat_id=chat_id,
+        user_id=user_id,
+        model_role="decision",
+    )
+    try:
+        coro = evaluate_dialogue_affection(
+            dialogue_text=content,
+            turns_count=turns_count,
+            base_affection=base_affection,
+            relationship=relationship,
+            notes=notes,
+            spec=decision_spec,
+            memory_threshold=app_config.agent_decision_memory_threshold,
+            timeout=timeout if timeout > 0 else None,
+        )
+        if timeout > 0:
+            res = await asyncio.wait_for(coro, timeout=timeout + 0.5)
+        else:
+            res = await coro
+
+        if await quota.can_start(subject):
+            await quota.settle(subject, res.usage)
+        else:
+            await quota.record_usage_only(subject, res.usage)
+
+        before: int | None = None
+        after: int | None = None
+        if res.affection_delta != 0:
+            try:
+                before, after = await affection.apply_chat_affection_change(
+                    user_id, res.affection_delta
+                )
+            except Exception as e:
+                logger.exception(
+                    f"Error applying decision affection change for user {user_id}: {e}"
+                )
+
+        should_update_memory = (
+            res.memory_worthy if app_config.agent_decision_memory_gate else True
+        )
+        aff_note = (
+            f" affection={before}->{after}"
+            if before is not None and after is not None
+            else ""
+        )
+        trace.mark_trace(
+            session,
+            model_name=res.model,
+            usage=res.usage,
+            output=(
+                f"gate=dialogue_affection cat={res.category} "
+                f"delta={res.affection_delta:+d}{aff_note} "
+                f"worthy={should_update_memory} reason={res.reason}"
+            ),
+        )
+        logger.info(
+            f"Dialogue decision for user {user_id} (chat={chat_id}, turns={turns_count}): "
+            f"{res.reason}{aff_note} update_memory={should_update_memory}"
+        )
+        return DialogueGateOutcome(
+            evaluated_by_decision=True,
+            should_update_memory=should_update_memory,
+            affection_settled=True,
+            affection_delta=res.affection_delta,
+            affection_before=before,
+            affection_after=after,
+            category=res.category,
+            reason=res.reason,
+        )
+    except TimeoutError as e:
+        trace.mark_trace(session, status="timeout", error=e)
+        logger.warning(
+            f"Dialogue affection decision timed out after {timeout}s "
+            f"(chat={chat_id}, user={user_id}); falling back to memory_agent"
+        )
+        return DialogueGateOutcome(
+            evaluated_by_decision=False,
+            should_update_memory=True,
+            affection_settled=False,
+            category="timeout_fallback",
+            reason="decision timeout",
+        )
+    except Exception as e:
+        if isinstance(e, DecisionTransportError) and e.timed_out:
+            trace.mark_trace(session, status="timeout", error=e)
+        else:
+            trace.mark_trace(session, status="error", error=e)
+        logger.warning(
+            f"Dialogue affection decision failed (chat={chat_id}, user={user_id}, "
+            f"{e.__class__.__name__}: {e}); falling back to memory_agent"
+        )
+        return DialogueGateOutcome(
+            evaluated_by_decision=False,
+            should_update_memory=True,
+            affection_settled=False,
+            category="error_fallback",
+            reason=f"{e.__class__.__name__}: {e}",
+        )
     finally:
         trace.finish_trace(session)
 

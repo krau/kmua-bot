@@ -15,13 +15,13 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.usage import RunUsage
 from pyrogram.client import Client
 
-from kmua import common, database, enums
+from kmua import affection, common, database, enums
 from kmua.common.memory_store import memttlcache
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.logger import logger
 from kmua.plugins.agent import decision, quota, state
-from kmua.plugins.agent.user_memory import update_user_memory
+from kmua.plugins.agent.user_memory import get_user_memory, update_user_memory
 
 from .whitelist import is_chat_allowed
 
@@ -261,24 +261,61 @@ def _restore_dialogue_batch(user_id: int, batch: list[DialogueTurn]) -> None:
         buf[:] = (batch + buf)[-_USER_MEMORY_MAX_BUFFERED_TURNS:]
 
 
+async def _load_dialogue_decision_context(
+    user_id: int,
+) -> tuple[int | None, str | None, list[str] | None]:
+    """Fetch compact permanent affection & profile hints for decision evaluation."""
+    base_aff: int | None = None
+    relationship: str | None = None
+    notes: list[str] | None = None
+    try:
+        base_aff = await affection.get_base_affection(user_id)
+    except Exception:
+        base_aff = None
+    try:
+        profile = await get_user_memory(user_id)
+        if profile is not None:
+            relationship = profile.relationship
+            notes = list(profile.notes) if profile.notes else None
+    except Exception:
+        relationship = None
+        notes = None
+    return base_aff, relationship, notes
+
+
 async def _run_dialogue_memory_update(
     user_id: int,
     batch: list[DialogueTurn],
     subject: quota.Subject,
     cooldown_key: str,
 ) -> None:
+    affection_already_settled = False
     try:
         updated = False
         mem_agent = _get_memory_agent()
         if mem_agent is not None:
             formatted = format_dialogue_turns(batch)
-            if not await decision.passes_memory_decision_gate(
+            base_aff, relationship, notes = await _load_dialogue_decision_context(
+                user_id
+            )
+            outcome = await decision.evaluate_dialogue_batch_gate(
                 content=formatted,
-                kind="user",
-                chat_id=subject.chat_id,
                 user_id=user_id,
+                chat_id=subject.chat_id,
+                turns_count=len(batch),
                 subject=subject,
-            ):
+                base_affection=base_aff,
+                relationship=relationship,
+                notes=notes,
+            )
+            affection_already_settled = (
+                outcome.affection_settled and outcome.affection_delta != 0
+            )
+            if not outcome.should_update_memory:
+                if affection_already_settled:
+                    await memttlcache.set(
+                        cooldown_key, True, ttl=_USER_MEMORY_COOLDOWN_SECONDS
+                    )
                 return
             updated = await update_user_memory(
                 mem_agent,
@@ -286,12 +323,16 @@ async def _run_dialogue_memory_update(
                 user_id,
                 subject,
                 turns_count=len(batch),
+                update_affection=not outcome.affection_settled,
             )
-        if updated:
-            await memttlcache.set(
-                cooldown_key, True, ttl=_USER_MEMORY_COOLDOWN_SECONDS
-            )
-        else:
+            if updated or affection_already_settled:
+                await memttlcache.set(
+                    cooldown_key, True, ttl=_USER_MEMORY_COOLDOWN_SECONDS
+                )
+            else:
+                _restore_dialogue_batch(user_id, batch)
+            return
+        if not updated:
             _restore_dialogue_batch(user_id, batch)
     except Exception as e:
         if _is_unrecoverable_content_rejection(e):
@@ -307,7 +348,12 @@ async def _run_dialogue_memory_update(
                 f"dialogue user memory update failed for {user_id}: "
                 f"{e.__class__.__name__} - {e}"
             )
-            _restore_dialogue_batch(user_id, batch)
+            if affection_already_settled:
+                await memttlcache.set(
+                    cooldown_key, True, ttl=_USER_MEMORY_COOLDOWN_SECONDS
+                )
+            else:
+                _restore_dialogue_batch(user_id, batch)
     finally:
         _dialogue_memory_inflight.discard(user_id)
 
@@ -428,7 +474,12 @@ async def _run_user_memory_update(
             ):
                 return
             updated = await update_user_memory(
-                mem_agent, texts, user_id, subject, turns_count=len(batch)
+                mem_agent,
+                texts,
+                user_id,
+                subject,
+                turns_count=len(batch),
+                update_affection=False,
             )
         if updated:
             await memttlcache.set(last_update_key, True, ttl=3600)
