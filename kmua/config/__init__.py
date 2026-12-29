@@ -340,8 +340,16 @@ class _AppConfig(pydantic.BaseModel):
     # assumed cold), prune histories larger than `agent_cold_history_max_tokens`
     # locally (zero LLM calls) instead of re-sending huge uncached context.
     # Setting either value to 0 disables cold-history pruning.
+    # When `agent_cache_ttl_adaptive` is True, this acts as the cold-start
+    # fallback while the heuristic estimator learns each model's actual KV TTL.
     agent_cold_history_idle_seconds: int = pydantic.Field(default=7200, ge=0)
     agent_cold_history_max_tokens: int = pydantic.Field(default=16_000, ge=0)
+    # Adaptive prompt-cache TTL heuristics: infer per-model KV cache retention
+    # from historical & live cache_read_tokens ratios across idle intervals so
+    # cold-history pruning and proactive keep-alive adapt to each provider.
+    agent_cache_ttl_adaptive: bool = True
+    agent_cold_history_idle_min_seconds: int = pydantic.Field(default=300, ge=30)
+    agent_cold_history_idle_max_seconds: int = pydantic.Field(default=14400, ge=60)
     # Instruction for the in-place summary call (runs on the conversation's
     # own model and system prompt; only this wording is customizable).
     agent_compaction_summary_instruction: str = (
@@ -757,9 +765,17 @@ class _AppConfig(pydantic.BaseModel):
     # Proactive check-in after user goes quiet (also keeps KV prompt cache warm).
     agent_proactive_enabled: bool = True
     agent_proactive_allow_groups: bool = False
-    # Idle seconds before triggering a proactive check-in (240s lands just
-    # before typical 5-minute provider prompt-cache expiry).
+    # Idle seconds before triggering a proactive check-in (fallback when
+    # adaptive cache-TTL estimation is disabled or still warming up).
     agent_proactive_idle_seconds: int = pydantic.Field(default=240, ge=30, le=3600)
+    # Bounds and random jitter for heuristic proactive keep-alive interval.
+    # Kept within a natural conversational window so long-TTL caches never
+    # delay a proactive check-in awkwardly far past the user's last turn.
+    agent_proactive_idle_min_seconds: int = pydantic.Field(default=120, ge=30, le=3600)
+    agent_proactive_idle_max_seconds: int = pydantic.Field(default=360, ge=60, le=3600)
+    agent_proactive_idle_jitter_ratio: float = pydantic.Field(
+        default=0.15, ge=0.0, le=0.5
+    )
     # Max consecutive proactive check-ins while the user stays silent (0 disables).
     agent_proactive_max_consecutive: int = pydantic.Field(default=1, ge=0, le=5)
     # Silently skip proactive check-ins when remaining credits are below this floor.

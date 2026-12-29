@@ -2,6 +2,7 @@ import asyncio
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 import pydantic_ai
@@ -10,7 +11,7 @@ from pydantic_ai import (
     Agent,
     UserContent,
 )
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.usage import RunUsage
 from pydantic_ai_harness.compaction._shared import estimate_context_tokens
 from pyrogram.client import Client as PyrogramClient
@@ -21,10 +22,22 @@ from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.i18n import i18n
 from kmua.logger import logger
-from kmua.plugins.agent import datatype, provider, quota, safety, state, trace
-from kmua.plugins.agent.cache_stats import log_run_cache_stats
+from kmua.plugins.agent import (
+    cache_ttl,
+    datatype,
+    provider,
+    quota,
+    safety,
+    state,
+    trace,
+)
+from kmua.plugins.agent.cache_stats import cache_stats_from_usage, log_run_cache_stats
 from kmua.plugins.agent.datatype import AskUserOutput, EndTurn
-from kmua.plugins.agent.history import _is_only_summary, compact_history
+from kmua.plugins.agent.history import (
+    _is_only_summary,
+    compact_history,
+    last_history_activity,
+)
 from kmua.plugins.agent.output import TypingKeepAlive, reply_output
 from kmua.plugins.agent.prompt import (
     check_needs_multimodal,
@@ -311,6 +324,7 @@ async def _warm_compact_after_exhaustion(
             compacted,
             ttl=app_config.cachettl_agent_history,
         )
+        cache_ttl.invalidate_session(chat_id, user_id)
         logger.info(
             f"post-exhaustion warm compaction saved for chat {chat_id} user {user_id}: "
             f"{len(messages)} -> {len(compacted)} messages"
@@ -611,8 +625,18 @@ async def _run_agent_impl(
         model_settings = provider.make_model_settings(
             app_config.agent_model_multimodal_options
         )
+        effective_model_spec = (
+            multimodal_override
+            or app_config.agent_model_multimodal
+            or app_config.agent_model
+        )
     else:
         model_settings = provider.make_model_settings(app_config.agent_model_options)
+        effective_model_spec = override_name or app_config.agent_model
+
+    prev_last_activity = last_history_activity(history) if history else None
+    prev_history_len = len(history)
+    run_started_at = datetime.now(UTC)
 
     is_background_run = bool(
         getattr(deps, "is_scheduled_run", False)
@@ -735,6 +759,46 @@ async def _run_agent_impl(
                     )
                 if coverage_meta is not None:
                     await advance_prompt_coverage(chat_id, user_id, coverage_meta)
+
+                # Feed the first model response's cache hit stats into the
+                # adaptive per-model KV cache TTL estimator.
+                try:
+                    responses = [
+                        m for m in new_messages if isinstance(m, ModelResponse)
+                    ]
+                    if responses:
+                        first_in, first_cached, _ = cache_stats_from_usage(
+                            responses[0].usage
+                        )
+                        last_in, _, _ = cache_stats_from_usage(responses[-1].usage)
+                        cur_session = (
+                            session.session_id
+                            if session is not None and session.session_id
+                            else await memstore.get(state.session_key(chat_id, user_id))
+                        )
+                        cache_ttl.record_turn_observation(
+                            chat_id=chat_id,
+                            user_id=user_id,
+                            session_id=(
+                                cur_session if isinstance(cur_session, str) else None
+                            ),
+                            model_spec=effective_model_spec,
+                            model_name=use_model.model_name,
+                            prev_last_activity=prev_last_activity,
+                            run_started_at=run_started_at,
+                            run_finished_at=datetime.now(UTC),
+                            first_input_tokens=first_in,
+                            first_cache_read_tokens=first_cached,
+                            last_input_tokens=last_in,
+                        )
+                        if (
+                            saved_messages is not None
+                            and len(saved_messages) < prev_history_len
+                        ):
+                            # In-place compaction shrank the prefix; reset anchor.
+                            cache_ttl.invalidate_session(chat_id, user_id)
+                except Exception as e:
+                    logger.debug(f"cache_ttl observation skipped: {e}")
                 warm_compact_task: asyncio.Task[None] | None = None
                 if (
                     persist_history
@@ -773,6 +837,11 @@ async def _run_agent_impl(
                     is_group = bool(
                         message.chat and message.chat.type in GROUP_CHAT_TYPES
                     )
+                    proactive_idle, proactive_reason = (
+                        await cache_ttl.resolve_proactive_idle_seconds(
+                            effective_model_spec
+                        )
+                    )
                     proactive.schedule_proactive(
                         chat_id=chat_id,
                         user_id=user_id,
@@ -787,6 +856,9 @@ async def _run_agent_impl(
                         lang=lang,
                         subject=subject,
                         thread_id=getattr(message, "message_thread_id", None),
+                        model_spec=effective_model_spec,
+                        idle_seconds=proactive_idle,
+                        idle_reason=proactive_reason,
                     )
                 if not is_background_run and full_output and message is not None:
                     try:

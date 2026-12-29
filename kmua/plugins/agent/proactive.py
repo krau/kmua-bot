@@ -37,7 +37,7 @@ from kmua.common.memory_store import memstore, memttlcache
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.logger import logger
-from kmua.plugins.agent import datatype, quota, runner, state
+from kmua.plugins.agent import cache_ttl, datatype, quota, runner, state
 from kmua.plugins.agent.prompt import check_needs_multimodal
 from kmua.plugins.agent.whitelist import is_chat_allowed
 
@@ -271,6 +271,7 @@ async def _run_proactive_check(
     subject: quota.Subject,
     idle_seconds: int,
     thread_id: int | None = None,
+    model_spec: str | None = None,
 ) -> None:
     """Wait for idle silence, verify guards, then trigger a cache-preserving check-in."""
     key = (chat_id, user_id)
@@ -490,6 +491,11 @@ async def _run_proactive_check(
                             state.history_key(chat_id, user_id)
                         )
                         if updated_history:
+                            next_idle, next_reason = (
+                                await cache_ttl.resolve_proactive_idle_seconds(
+                                    model_spec
+                                )
+                            )
                             schedule_proactive(
                                 chat_id=chat_id,
                                 user_id=user_id,
@@ -500,6 +506,9 @@ async def _run_proactive_check(
                                 lang=lang,
                                 subject=subject,
                                 thread_id=thread_id,
+                                model_spec=model_spec,
+                                idle_seconds=next_idle,
+                                idle_reason=next_reason,
                             )
     except asyncio.CancelledError:
         return
@@ -525,6 +534,9 @@ def schedule_proactive(
     lang: str,
     subject: quota.Subject,
     thread_id: int | None = None,
+    model_spec: str | None = None,
+    idle_seconds: int | None = None,
+    idle_reason: str | None = None,
 ) -> asyncio.Task[None] | None:
     """Arm an idle timer for a proactive check-in + prompt-cache keep-alive."""
     if not (app_config.agent and app_config.agent_proactive_enabled):
@@ -552,7 +564,13 @@ def schedule_proactive(
         if not oldest.done():
             oldest.cancel()
 
-    idle_seconds = app_config.agent_proactive_idle_seconds
+    if idle_seconds is None:
+        effective_idle, effective_reason = cache_ttl.resolve_proactive_idle_seconds_sync(
+            model_spec
+        )
+    else:
+        effective_idle = max(30, int(idle_seconds))
+        effective_reason = idle_reason or "explicit"
     task = asyncio.create_task(
         _run_proactive_check(
             chat_id=chat_id,
@@ -563,8 +581,9 @@ def schedule_proactive(
             instructions=instructions,
             lang=lang,
             subject=subject,
-            idle_seconds=idle_seconds,
+            idle_seconds=effective_idle,
             thread_id=thread_id,
+            model_spec=model_spec,
         ),
         name=f"agent-proactive-{chat_id}-{user_id}",
     )
@@ -573,7 +592,7 @@ def schedule_proactive(
     task.add_done_callback(_inflight_tasks.discard)
     logger.info(
         f"proactive: scheduled for user {user_id} in chat {chat_id} "
-        f"(idle={idle_seconds}s, history_len={expected_history_len})"
+        f"(idle={effective_idle}s [{effective_reason}], history_len={expected_history_len})"
     )
     return task
 

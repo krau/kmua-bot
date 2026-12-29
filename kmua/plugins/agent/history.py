@@ -45,7 +45,7 @@ from pydantic_ai_harness.compaction._summary import is_summary_part, summary_req
 from kmua.common.memory_store import memttlcache
 from kmua.config import app_config
 from kmua.logger import logger
-from kmua.plugins.agent import state, trace
+from kmua.plugins.agent import cache_ttl, state, trace
 
 
 def find_deferred_tool_call_index(
@@ -455,20 +455,31 @@ async def load_conversation_history(
     user_id: int,
     *,
     persist_pruned: bool = True,
+    model_spec: str | None = None,
 ) -> list[ModelMessage]:
     """Load cached conversation history, applying cold-cache pruning when stale."""
     raw = await memttlcache.get(state.history_key(chat_id, user_id), [])
     history: list[ModelMessage] = list(raw) if raw else []
     if not history:
         return []
-    pruned, did_prune = prune_cold_history(history)
+    effective_spec = (
+        model_spec
+        or await memttlcache.get(state.chat_model_override_key(chat_id, "main"))
+        or app_config.agent_model
+    )
+    idle_seconds, idle_reason = await cache_ttl.resolve_cold_history_idle_seconds(
+        effective_spec
+    )
+    pruned, did_prune = prune_cold_history(history, idle_seconds=idle_seconds)
     if did_prune:
+        cache_ttl.invalidate_session(chat_id, user_id)
         before_tokens = estimate_context_tokens(history)
         after_tokens = estimate_token_count(pruned)
         logger.info(
             f"cold-cache prune: chat={chat_id} user={user_id} "
             f"{len(history)} -> {len(pruned)} messages "
-            f"({before_tokens} -> ~{after_tokens} est. tokens)"
+            f"({before_tokens} -> ~{after_tokens} est. tokens, "
+            f"idle_threshold={idle_seconds}s [{idle_reason}])"
         )
         if persist_pruned:
             try:
