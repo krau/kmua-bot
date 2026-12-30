@@ -65,6 +65,14 @@ class PrivateStartBotMarkup:
 async def start(client: Client, message: Message):
     if not message.from_user:
         return
+    if (
+        message.chat is not None
+        and message.chat.type == enums.ChatType.PRIVATE
+        and message.from_user.id
+    ):
+        from kmua.plugins.bottle import clear_sender_unreachable
+
+        await clear_sender_unreachable(message.from_user.id)
     user_config = await database.get_user_config(message.from_user)
     lang = user_config.lang
     if message.command is None:

@@ -13,12 +13,13 @@ from typing import Any
 
 import pyrogram
 import pyrogram.errors
-from pyrogram.raw.functions.messages import GetAvailableReactions
 from pydantic_ai import RunContext
 from pydantic_ai.tools import ToolDefinition
+from pyrogram.raw.functions.messages import GetAvailableReactions
 
 from kmua.common.memory_store import memttlcache
 from kmua.common.safe_http import DEFAULT_MAX_BYTES, UnsafeUrlError, safe_download_bytes
+from kmua.common.utils import forum_thread_id
 from kmua.logger import logger
 
 from .. import datatype
@@ -88,6 +89,20 @@ _MEDIA_FIELDS = {
     "voice",
     "animation",
 }
+
+_THREAD_ID_METHODS = frozenset(
+    {
+        "sendMessage",
+        "sendPhoto",
+        "sendDocument",
+        "sendPoll",
+        "sendDice",
+        "sendAudio",
+        "sendVideo",
+        "sendVoice",
+        "sendAnimation",
+    }
+)
 
 # Standard Telegram reaction emojis accepted by messages.SendReaction.
 _STANDARD_REACTION_EMOJIS: tuple[str, ...] = (
@@ -684,10 +699,35 @@ async def tg(
             )
         kwargs["emoji"] = resolved
 
+    if target_chat_id == ctx.deps.chat_id and method in _THREAD_ID_METHODS:
+        thread_id = forum_thread_id(ctx.deps.message)
+        if thread_id is not None:
+            kwargs.setdefault("message_thread_id", thread_id)
+
     client_method = _METHODS[method][0]
     try:
         result = await getattr(ctx.deps.client, client_method)(
             chat_id=target_chat_id, **kwargs
+        )
+    except pyrogram.errors.TopicClosed:
+        logger.warning(
+            f"tg {method} skipped in chat {target_chat_id}: TopicClosed"
+        )
+        return (
+            f"Error: {method} failed because this forum topic is closed. "
+            "Do not retry sending to this topic."
+        )
+    except (
+        pyrogram.errors.ChatWriteForbidden,
+        pyrogram.errors.ChatSendPlainForbidden,
+        pyrogram.errors.ChatSendMediaForbidden,
+    ) as e:
+        logger.warning(
+            f"tg {method} skipped in chat {target_chat_id}: {e.__class__.__name__}"
+        )
+        return (
+            f"Error: {method} is not permitted in this chat ({e.__class__.__name__}). "
+            "Do not retry."
         )
     except pyrogram.errors.ReactionInvalid:
         logger.warning(

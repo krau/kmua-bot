@@ -2,14 +2,28 @@ from collections.abc import Iterable
 from string import Template
 
 import pyrogram
+import pyrogram.errors
 from pyrogram.client import Client
 
 from kmua import common, database, i18n
 from kmua.common.chat_member import joined_chat_member
 from kmua.common.coin_guard import reserve_once_key
+from kmua.common.utils import forum_thread_id
 from kmua.logger import logger
 
 _JOIN_GREETING_DEDUP_TTL = 60
+_GREETING_FORBIDDEN_PREFIX = "greeting:send_forbidden:"
+_GREETING_TOPIC_CLOSED_PREFIX = "greeting:topic_closed:"
+_GREETING_FORBIDDEN_TTL = 6 * 3600
+
+_GREETING_FORBIDDEN_ERRORS = (
+    pyrogram.errors.ChatSendPlainForbidden,
+    pyrogram.errors.ChatWriteForbidden,
+)
+
+
+async def clear_greeting_forbidden(chat_id: int) -> None:
+    await common.memttlcache.delete(f"{_GREETING_FORBIDDEN_PREFIX}{chat_id}")
 
 
 @Client.on_message(pyrogram.filters.command("greet") & pyrogram.filters.group, group=0)
@@ -45,6 +59,7 @@ async def set_greeting_command(client: Client, message: pyrogram.types.Message):
                 return
             chat_config.greeting = greeting_text
             await database.update_chat_config(chat.id, chat_config)
+            await clear_greeting_forbidden(chat.id)
             await message.reply(
                 i18n.t("bot.msg.greeting.set_success", locale=chat_config.lang)
             )
@@ -103,6 +118,13 @@ async def _greet_join_users(
     greeting = db_chat.chat_config.greeting
     if not greeting:
         return
+    forbidden_key = f"{_GREETING_FORBIDDEN_PREFIX}{chat_id}"
+    if await common.memttlcache.get(forbidden_key):
+        return
+    thread_id = forum_thread_id(reply_to)
+    topic_closed_key = f"{_GREETING_TOPIC_CLOSED_PREFIX}{chat_id}:{thread_id or 0}"
+    if await common.memttlcache.get(topic_closed_key):
+        return
 
     template = Template(greeting)
     for member in users:
@@ -129,6 +151,24 @@ async def _greet_join_users(
                     greet_text,
                     parse_mode=pyrogram.enums.ParseMode.HTML,
                 )
+        except pyrogram.errors.TopicClosed:
+            await common.memttlcache.set(
+                topic_closed_key, True, ttl=_GREETING_FORBIDDEN_TTL
+            )
+            logger.warning(
+                f"Greeting paused for 6h in closed topic {thread_id or 0} "
+                f"of chat {chat_id}"
+            )
+            return
+        except _GREETING_FORBIDDEN_ERRORS as e:
+            await common.memttlcache.set(
+                forbidden_key, True, ttl=_GREETING_FORBIDDEN_TTL
+            )
+            logger.warning(
+                f"Greeting paused for 6h in chat {chat_id}: "
+                f"{e.__class__.__name__}: {e}"
+            )
+            return
         except Exception as e:
             await common.memttlcache.delete(dedup_key)
             logger.error(

@@ -8,7 +8,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pyrogram.client import Client
-from pyrogram.errors import RPCError
+from pyrogram.enums import ChatMemberStatus
+from pyrogram.errors import RPCError, UserAdminInvalid, UserNotParticipant
 from pyrogram.raw.functions.messages.edit_message import EditMessage
 from pyrogram.types import (
     Chat,
@@ -95,14 +96,40 @@ async def capture_restore_permissions(
     user_id: int,
 ) -> ChatPermissions | None:
     """捕获成员已有的自定义限制; 普通成员返回 None, 验证后全放开。"""
+    permissions, _ = await inspect_member_for_verification(bot, chat_id, user_id)
+    return permissions
+
+
+async def inspect_member_for_verification(
+    bot: Client,
+    chat_id: int,
+    user_id: int,
+) -> tuple[ChatPermissions | None, str | None]:
+    """Read target member status/permissions before starting verification.
+
+    Returns ``(restore_permissions, skip_reason)``. ``skip_reason`` is non-None
+    when the target already left the chat or is an admin/owner who cannot be
+    restricted.
+    """
     try:
         member = await bot.get_chat_member(chat_id, user_id)
+    except UserNotParticipant:
+        logger.debug(
+            f"verify: skipping {user_id} in {chat_id} (already left: UserNotParticipant)"
+        )
+        return None, "not_participant"
     except Exception as e:
         logger.warning(
             f"verify: failed to read permissions for {user_id} in {chat_id}: {e}"
         )
-        return None
-    return getattr(member, "permissions", None)
+        return None, None
+    status = getattr(member, "status", None)
+    if status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR):
+        logger.debug(
+            f"verify: skipping admin/owner {user_id} in {chat_id} ({status})"
+        )
+        return None, "admin"
+    return getattr(member, "permissions", None), None
 
 
 async def _cleanup_session(session_row: VerificationSession) -> None:
@@ -388,17 +415,39 @@ async def _fail_session(session_row: VerificationSession, reason: str) -> None:
 
     if action == "kick":
         # ban + unban: 移出但不拉黑, 可重新加群再验证
+        banned = False
         try:
             await client.ban_chat_member(session_row.chat_id, session_row.user_id)
+            banned = True
+        except (UserAdminInvalid, UserNotParticipant) as e:
+            logger.warning(
+                f"verify: kick skipped for {session_row.user_id} in "
+                f"{session_row.chat_id}: {e.__class__.__name__}"
+            )
         except RPCError as e:
             logger.error(f"verify: kick ban failed for {session_row.user_id}: {e}")
-        try:
-            await client.unban_chat_member(session_row.chat_id, session_row.user_id)
-        except RPCError as e:
-            logger.error(f"verify: kick unban failed for {session_row.user_id}: {e}")
+        if banned:
+            try:
+                await client.unban_chat_member(
+                    session_row.chat_id, session_row.user_id
+                )
+            except (UserAdminInvalid, UserNotParticipant) as e:
+                logger.debug(
+                    f"verify: kick unban skipped for {session_row.user_id}: "
+                    f"{e.__class__.__name__}"
+                )
+            except RPCError as e:
+                logger.error(
+                    f"verify: kick unban failed for {session_row.user_id}: {e}"
+                )
     elif action == "ban":
         try:
             await client.ban_chat_member(session_row.chat_id, session_row.user_id)
+        except (UserAdminInvalid, UserNotParticipant) as e:
+            logger.warning(
+                f"verify: ban skipped for {session_row.user_id} in "
+                f"{session_row.chat_id}: {e.__class__.__name__}"
+            )
         except RPCError as e:
             logger.error(f"verify: ban failed for {session_row.user_id}: {e}")
     else:  # unrestrict

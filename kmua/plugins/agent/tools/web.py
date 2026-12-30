@@ -3,7 +3,7 @@ import mimetypes
 import re
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import aiohttp
 from pydantic_ai import ModelRetry, RunContext
@@ -73,16 +73,111 @@ def _is_text_media_type(media_type: str | None) -> bool:
     }
 
 
-def _response_text(raw: bytes) -> str:
+def _guess_direct_media_type(url: str) -> str | None:
+    """Return MIME type when URL path clearly points to a direct media/binary file."""
+    path = urlparse(url).path.lower()
+    if path.endswith(".m3u8"):
+        return "application/vnd.apple.mpegurl"
+    guessed, _ = mimetypes.guess_type(path)
+    if guessed and not _is_text_media_type(guessed):
+        return guessed.lower()
+    return None
+
+
+def _can_inspect_media(
+    ctx: RunContext[datatype.ContextDeps] | None, media_type: str
+) -> bool:
+    """Whether the current agent run can inspect a binary payload of *media_type*."""
+    if not app_config.agent_multimodal:
+        return False
+    if app_config.agent_multimodal_mode == "transcribe":
+        if media_type.startswith("image/"):
+            return "photo" in app_config.agent_multimodal_inputs
+        if media_type.startswith("video/"):
+            return "video" in app_config.agent_multimodal_inputs
+        if media_type.startswith("audio/"):
+            return "audio" in app_config.agent_multimodal_inputs
+        return media_type in app_config.agent_multimodal_inputs
+    if ctx is None:
+        return False
+    from .io.media import _run_model_accepts_media
+
+    return _run_model_accepts_media(ctx, media_type)
+
+
+def _extract_html_metadata(soup: Any) -> str:
+    """Fallback metadata summary when a JS-heavy page yields empty visible text."""
+    title = ""
+    if soup.title and soup.title.string:
+        title = soup.title.string.strip()
+    og_title = ""
+    desc = ""
+    for meta in soup.find_all("meta"):
+        prop = (meta.get("property") or meta.get("name") or "").strip().lower()
+        content = (meta.get("content") or "").strip()
+        if not content:
+            continue
+        if prop in ("og:title", "twitter:title") and not og_title:
+            og_title = content
+        elif prop in ("description", "og:description", "twitter:description") and not desc:
+            desc = content
+    parts: list[str] = []
+    heading = og_title or title
+    if heading:
+        parts.append(heading)
+    if desc and desc != heading:
+        parts.append(desc)
+    return "\n\n".join(parts)
+
+
+def _response_text(raw: bytes | str) -> str:
     try:
         from bs4 import BeautifulSoup
 
         soup = BeautifulSoup(raw, "html.parser")
-        for tag in soup(["script", "style", "nav", "footer", "aside"]):
+        meta_fallback = _extract_html_metadata(soup)
+        for tag in soup(["script", "style", "nav", "footer", "aside", "noscript"]):
             tag.decompose()
-        return soup.get_text("\n", strip=True)
+        target = soup.body if soup.body is not None else soup
+        body = target.get_text("\n", strip=True)
+        if body:
+            return body
+        return meta_fallback
     except Exception:
-        return raw.decode("utf-8", errors="replace")
+        if isinstance(raw, bytes):
+            return raw.decode("utf-8", errors="replace")
+        return raw
+
+
+async def _fetch_twitter_url(url: str) -> WebFetchResult | None:
+    """Resolve Twitter/X status or profile URLs via FxEmbed API."""
+    from kmua.services import twitter as twitter_service
+
+    if twitter_service.extract_any_tweet_id(url) is not None:
+        tweet = await twitter_service.fetch_tweet(url)
+        if tweet is not None:
+            content = twitter_service.format_tweet_markdown(tweet)
+            if content:
+                return WebFetchResult(success=True, url=url, content=_truncate(content))
+        return WebFetchResult(
+            success=False,
+            url=url,
+            error="Tweet could not be fetched (it may be deleted, private, or unavailable)",
+        )
+
+    handle = twitter_service.extract_twitter_profile(url)
+    if handle is not None:
+        profile = await twitter_service.fetch_twitter_profile(handle)
+        if profile is not None:
+            content = twitter_service.format_profile_markdown(profile)
+            if content:
+                return WebFetchResult(success=True, url=url, content=_truncate(content))
+        return WebFetchResult(
+            success=False,
+            url=url,
+            error=f"Twitter/X profile @{handle} could not be fetched",
+        )
+    return None
 
 
 async def _fetch_http(url: str) -> WebFetchResult:
@@ -131,7 +226,49 @@ async def _fetch_http(url: str) -> WebFetchResult:
     return WebFetchResult(success=True, url=url, content=_truncate(text))
 
 
+def _resolve_crawl_proxy() -> str | None:
+    for raw in (
+        getattr(app_config, "agent_crawl_api_proxy", None),
+        getattr(app_config, "outbound_proxy", None),
+    ):
+        if raw:
+            stripped = str(raw).strip()
+            if stripped:
+                return stripped
+    return None
+
+
+def _build_crawl_proxy_config(proxy_url: str) -> dict[str, str]:
+    """Convert an HTTP/SOCKS5 proxy URL into Crawl4AI's `browser_config.proxy_config`."""
+    parsed = urlparse(proxy_url)
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError("Invalid proxy URL: missing host")
+    scheme = (parsed.scheme or "http").lower()
+    if scheme == "socks5h":
+        # Chromium resolves DNS remotely over socks5:// and rejects socks5h://.
+        scheme = "socks5"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    server = f"{scheme}://{host}"
+    if parsed.port is not None:
+        server = f"{server}:{parsed.port}"
+    cfg: dict[str, str] = {"server": server}
+    if parsed.username is not None:
+        cfg["username"] = unquote(parsed.username)
+    if parsed.password is not None:
+        cfg["password"] = unquote(parsed.password)
+    return cfg
+
+
 async def _fetch_crawl_api(url: str) -> WebFetchResult:
+    crawl_proxy = _resolve_crawl_proxy()
+    if getattr(app_config, "outbound_proxy_required", False) and not crawl_proxy:
+        return WebFetchResult(
+            success=False,
+            url=url,
+            error="External web fetch is disabled because no outbound proxy is configured",
+        )
     if not await asyncio.to_thread(is_safe_web_url, url):
         return WebFetchResult(
             success=False, url=url, error="URL is not a public internet address"
@@ -143,9 +280,20 @@ async def _fetch_crawl_api(url: str) -> WebFetchResult:
     if app_config.agent_crawl_api_token:
         headers["Authorization"] = f"Bearer {app_config.agent_crawl_api_token}"
 
+    browser_config: dict[str, Any] = {"headless": True}
+    if crawl_proxy:
+        try:
+            browser_config["proxy_config"] = _build_crawl_proxy_config(crawl_proxy)
+        except ValueError:
+            return WebFetchResult(
+                success=False,
+                url=url,
+                error="External web fetch is unavailable due to an invalid proxy configuration",
+            )
+
     payload: dict[str, Any] = {
         "urls": [url],
-        "browser_config": {"headless": True},
+        "browser_config": browser_config,
         "crawler_config": {
             "word_count_threshold": 10,
             "excluded_tags": ["nav", "footer", "aside", "script", "style"],
@@ -208,8 +356,15 @@ async def _fetch_crawl_api(url: str) -> WebFetchResult:
         )
 
     md = results[0].get("markdown") or {}
-    text: str = md.get("raw_markdown", "") if isinstance(md, dict) else str(md)
-    if not text.strip():
+    if isinstance(md, dict):
+        text: str = (md.get("raw_markdown") or md.get("fit_markdown") or "").strip()
+    else:
+        text = str(md).strip()
+    if not text:
+        raw_html = results[0].get("cleaned_html") or results[0].get("html") or ""
+        if isinstance(raw_html, str) and raw_html.strip():
+            text = (await asyncio.to_thread(_response_text, raw_html)).strip()
+    if not text:
         return WebFetchResult(
             success=False,
             url=url,
@@ -460,9 +615,41 @@ async def fetch_web_page(
         if tg_result is not None:
             return tg_result
 
+    twitter_result = await _fetch_twitter_url(url)
+    if twitter_result is not None:
+        return twitter_result
+
+    direct_media_type = _guess_direct_media_type(url)
+    if direct_media_type is not None:
+        if not _can_inspect_media(ctx, direct_media_type):
+            return WebFetchResult(
+                success=True,
+                url=url,
+                content=(
+                    f"{url} points to binary/media content ({direct_media_type}). "
+                    "The current model cannot inspect this media, so it was not downloaded."
+                ),
+            )
+        return await _fetch_http(url)
+
     try:
         if app_config.agent_crawl_api_url:
-            return await _fetch_crawl_api(url)
+            crawl_result = await _fetch_crawl_api(url)
+            if crawl_result.success:
+                return crawl_result
+            if crawl_result.error == "Page returned empty content":
+                http_fallback = await _fetch_http(url)
+                if http_fallback.success:
+                    return http_fallback
+                return WebFetchResult(
+                    success=False,
+                    url=url,
+                    error=(
+                        "Page returned empty content "
+                        "(site may require login, JavaScript, or block automated access)"
+                    ),
+                )
+            return crawl_result
         return await _fetch_http(url)
     except TimeoutError:
         logger.warning(f"webfetch timed out for {url}")

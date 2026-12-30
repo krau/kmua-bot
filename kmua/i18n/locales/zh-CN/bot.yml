@@ -224,6 +224,8 @@ bot:
       expand: 展开全文
     link_parse:
       view_original: 查看原文
+      video: 视频
     twitter:
       view_original: 查看原推
+      video_too_large: 🎬 视频体积过大，请点击原链接观看
 

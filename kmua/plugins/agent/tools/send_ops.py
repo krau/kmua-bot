@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import random
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from pydantic_ai import ModelRetry, RunContext
 
 from kmua import common, database, i18n
 from kmua.bot.client import client
+from kmua.common.http import get_shared_http_client
 from kmua.config import app_config
 from kmua.logger import logger
 from kmua.plugins.manyacg import manyacg
@@ -508,33 +510,83 @@ async def send_anime_photo(
             artwork, picture = fetched[0]
             return await _send_anime_photo_single(ctx, artwork, picture)
 
-        media: list[
+        from kmua.common.utils import forum_thread_id
+        from kmua.plugins.manyacg import utils as manyacg_utils
+
+        thread_id = forum_thread_id(ctx.deps.message)
+        send_extra: dict[str, object] = {}
+        if thread_id is not None:
+            send_extra["message_thread_id"] = thread_id
+
+        def _build_group_media(
+            items: list[tuple[dict, dict, object]],
+        ) -> list[
             pyrogram.types.InputMediaPhoto
             | pyrogram.types.InputMediaVideo
             | pyrogram.types.InputMediaAudio
             | pyrogram.types.InputMediaDocument
-        ] = [
-            pyrogram.types.InputMediaPhoto(
-                media=picture["regular"],
-                caption=(
-                    f"<a href='{artwork['source_url']}'>{artwork['title']}</a>"
-                    if i == 0
-                    else ""
-                ),
-                parse_mode=pyrogram.enums.ParseMode.HTML if i == 0 else None,
-                has_spoiler=artwork["r18"],
-            )
-            for i, (artwork, picture) in enumerate(fetched)
-        ]
-        await ctx.deps.client.send_media_group(
-            chat_id=ctx.deps.chat_id,
-            media=media,
-            reply_parameters=(
-                pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
-                if ctx.deps.message.id
-                else None
-            ),
+        ]:
+            return [
+                pyrogram.types.InputMediaPhoto(
+                    media=media_obj,  # type: ignore[arg-type]
+                    caption=(
+                        manyacg_utils.build_setu_caption(
+                            artwork["source_url"], artwork["title"]
+                        )
+                        if i == 0
+                        else ""
+                    ),
+                    parse_mode=pyrogram.enums.ParseMode.HTML if i == 0 else None,
+                    has_spoiler=artwork["r18"],
+                )
+                for i, (artwork, _, media_obj) in enumerate(items)
+            ]
+
+        reply_params = (
+            pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
+            if ctx.deps.message.id
+            else None
         )
+        url_items = [(aw, pic, pic["regular"]) for aw, pic in fetched]
+        try:
+            await ctx.deps.client.send_media_group(
+                chat_id=ctx.deps.chat_id,
+                media=_build_group_media(url_items),
+                reply_parameters=reply_params,
+                **send_extra,
+            )
+        except (
+            pyrogram.errors.WebpageMediaEmpty,
+            pyrogram.errors.WebpageCurlFailed,
+            pyrogram.errors.PhotoInvalidDimensions,
+        ) as e:
+            logger.info(
+                f"send_anime_photo: Telegram URL fetch failed ({e.__class__.__name__}); "
+                "retrying media group with local downloads"
+            )
+            http_client = get_shared_http_client()
+            downloaded = await asyncio.gather(
+                *(
+                    manyacg_utils.download_setu_photo(
+                        http_client, pic["regular"], pic.get("id")
+                    )
+                    for _, pic in fetched
+                ),
+                return_exceptions=True,
+            )
+            local_items = [
+                (aw, pic, buf)
+                for (aw, pic), buf in zip(fetched, downloaded)
+                if not isinstance(buf, BaseException)
+            ]
+            if not local_items:
+                raise
+            await ctx.deps.client.send_media_group(
+                chat_id=ctx.deps.chat_id,
+                media=_build_group_media(local_items),
+                reply_parameters=reply_params,
+                **send_extra,
+            )
         first_artwork, _ = fetched[0]
         return AnimePhotoResult(
             success=True,
@@ -565,6 +617,9 @@ async def _send_anime_photo_single(
     artwork: dict,
     picture: dict,
 ) -> AnimePhotoResult:
+    from kmua.common.utils import forum_thread_id
+    from kmua.plugins.manyacg import utils as manyacg_utils
+
     user_config = await database.get_user_config(ctx.deps.user_id)
     lang = user_config.lang
     detail_link = (
@@ -572,32 +627,64 @@ async def _send_anime_photo_single(
         if picture.get("message_id")
         else artwork["source_url"]
     )
-    await ctx.deps.client.send_photo(
-        chat_id=ctx.deps.chat_id,
-        photo=picture["regular"],
-        caption=f"<a href='{artwork['source_url']}'>{artwork['title']}</a>",
-        parse_mode=pyrogram.enums.ParseMode.HTML,
-        reply_markup=pyrogram.types.InlineKeyboardMarkup(
+    caption = manyacg_utils.build_setu_caption(artwork["source_url"], artwork["title"])
+    markup = pyrogram.types.InlineKeyboardMarkup(
+        [
             [
-                [
-                    pyrogram.types.InlineKeyboardButton(
-                        text=i18n.t("bot.button.manyacg.detail", locale=lang),
-                        url=detail_link,
-                    ),
-                    pyrogram.types.InlineKeyboardButton(
-                        text=i18n.t("bot.button.manyacg.original", locale=lang),
-                        url=f"https://t.me/{app_config.manyacg_bot}/?start=file_{picture['id']}",
-                    ),
-                ]
+                pyrogram.types.InlineKeyboardButton(
+                    text=i18n.t("bot.button.manyacg.detail", locale=lang),
+                    url=detail_link,
+                ),
+                pyrogram.types.InlineKeyboardButton(
+                    text=i18n.t("bot.button.manyacg.original", locale=lang),
+                    url=f"https://t.me/{app_config.manyacg_bot}/?start=file_{picture['id']}",
+                ),
             ]
-        ),
-        has_spoiler=artwork["r18"],
-        reply_parameters=(
-            pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
-            if ctx.deps.message.id
-            else None
-        ),
+        ]
     )
+    reply_params = (
+        pyrogram.types.ReplyParameters(message_id=ctx.deps.message.id)
+        if ctx.deps.message and ctx.deps.message.id
+        else None
+    )
+    thread_id = forum_thread_id(ctx.deps.message)
+    send_extra: dict[str, object] = {}
+    if thread_id is not None:
+        send_extra["message_thread_id"] = thread_id
+
+    try:
+        await ctx.deps.client.send_photo(
+            chat_id=ctx.deps.chat_id,
+            photo=picture["regular"],
+            caption=caption,
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+            reply_markup=markup,
+            has_spoiler=artwork["r18"],
+            reply_parameters=reply_params,
+            **send_extra,
+        )
+    except (
+        pyrogram.errors.WebpageMediaEmpty,
+        pyrogram.errors.WebpageCurlFailed,
+        pyrogram.errors.PhotoInvalidDimensions,
+    ) as e:
+        logger.info(
+            f"send_anime_photo: Telegram URL fetch failed ({e.__class__.__name__}) "
+            f"for {picture['regular']}; retrying with local download"
+        )
+        photo_buf = await manyacg_utils.download_setu_photo(
+            get_shared_http_client(), picture["regular"], picture.get("id")
+        )
+        await ctx.deps.client.send_photo(
+            chat_id=ctx.deps.chat_id,
+            photo=photo_buf,
+            caption=caption,
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+            reply_markup=markup,
+            has_spoiler=artwork["r18"],
+            reply_parameters=reply_params,
+            **send_extra,
+        )
     return AnimePhotoResult(
         success=True,
         data=AnimePhotoInfo(
