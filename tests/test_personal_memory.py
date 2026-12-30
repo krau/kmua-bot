@@ -131,6 +131,38 @@ def test_core_profile_supports_preferences_and_open_loops_with_privacy_split() -
     assert migrated.open_loops == ["[2026-12-31] 升级内核"]
 
 
+def test_profile_and_memory_result_strip_literal_null_placeholders() -> None:
+    profile = datatype.UserMemoryProfile(
+        identity="null",
+        personality=" None ",
+        relationship="N/A",
+        interests=["Rust", "null", "undefined", "手冲咖啡"],
+        notes="null",  # type: ignore[arg-type]
+    )
+    assert profile.identity is None
+    assert profile.personality is None
+    assert profile.relationship is None
+    assert profile.interests == ["Rust", "手冲咖啡"]
+    assert profile.notes == []
+
+    result = datatype.UserMemoryResult.model_validate(
+        {
+            "profile_changed": True,
+            "identity": "null",
+            "personality": "NONE",
+            "interests": ["摄影", "null"],
+            "preferences": "null",
+            "affection_option": "no_change",
+            "affection_change_amplitude": "null",
+        }
+    )
+    assert result.identity is None
+    assert result.personality is None
+    assert result.interests == ["摄影"]
+    assert result.preferences is None
+    assert result.affection_change_amplitude is None
+
+
 # ----------------------------------------- 2. Vault CRUD, privacy, thresholds, SUPERSEDE
 
 

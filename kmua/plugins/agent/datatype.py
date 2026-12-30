@@ -94,15 +94,30 @@ def _smart_truncate(text: str, max_chars: int) -> str:
     return text[: max_chars - 1].rstrip() + "…"
 
 
+_NULL_PLACEHOLDER_STRINGS = frozenset(
+    {"null", "none", "nil", "n/a", "na", "undefined"}
+)
+
+
+def _is_null_placeholder(text: str) -> bool:
+    return text.strip().strip("\"'`").strip().casefold() in _NULL_PLACEHOLDER_STRINGS
+
+
 def _clean_scalar(value: Any, max_chars: int) -> str | None:
     if value is None:
         return None
     if isinstance(value, list):
-        parts = [str(item).strip() for item in value if item and str(item).strip()]
+        parts = [
+            str(item).strip()
+            for item in value
+            if item
+            and str(item).strip()
+            and not _is_null_placeholder(str(item))
+        ]
         text = "；".join(dict.fromkeys(parts))
     else:
         text = str(value).strip()
-    if not text:
+    if not text or _is_null_placeholder(text):
         return None
     return _smart_truncate(text, max_chars).strip() or None
 
@@ -110,12 +125,14 @@ def _clean_scalar(value: Any, max_chars: int) -> str | None:
 def _clean_list(value: Any, max_items: int) -> list[str]:
     if value is None:
         return []
+    if isinstance(value, str) and _is_null_placeholder(value):
+        return []
     raw_items = [value] if isinstance(value, str) else list(value)
     cleaned: list[str] = []
     seen: set[str] = set()
     for item in raw_items:
         text = str(item).strip() if item is not None else ""
-        if not text:
+        if not text or _is_null_placeholder(text):
             continue
         text = _smart_truncate(text, _LIST_ITEM_MAX_CHARS).strip()
         key = text.casefold()
@@ -408,6 +425,40 @@ class UserMemoryResult(BaseModel):
         description="好感度变化幅度，枚举值 small / medium / large；no_change 时可填 null",
     )
 
+    @field_validator("identity", "personality", "relationship", mode="before")
+    @classmethod
+    def _coerce_optional_scalar(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            stripped = v.strip()
+            if not stripped or _is_null_placeholder(stripped):
+                return None
+            return stripped
+        return v
+
+    @field_validator(
+        "interests", "current_focus", "preferences", "open_loops", "notes", mode="before"
+    )
+    @classmethod
+    def _coerce_optional_list(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            stripped = v.strip()
+            if not stripped or _is_null_placeholder(stripped):
+                return None
+            return [stripped]
+        if isinstance(v, list):
+            return [
+                str(item).strip()
+                for item in v
+                if item is not None
+                and str(item).strip()
+                and not _is_null_placeholder(str(item))
+            ]
+        return v
+
     @field_validator("affection_option", mode="before")
     @classmethod
     def _coerce_option(cls, v: Any) -> Any:
@@ -422,7 +473,9 @@ class UserMemoryResult(BaseModel):
             return None
         if isinstance(v, str):
             stripped = v.strip().lower()
-            return stripped or None
+            if not stripped or _is_null_placeholder(stripped):
+                return None
+            return stripped
         return v
 
     @model_validator(mode="after")
