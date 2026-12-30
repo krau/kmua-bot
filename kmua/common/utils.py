@@ -245,3 +245,28 @@ def forum_thread_id(message: Message | None) -> int | None:
     if isinstance(thread_id, int) and not isinstance(thread_id, bool) and thread_id > 1:
         return thread_id
     return None
+
+
+def utf16_len(text: str) -> int:
+    """Return the length of *text* in UTF-16 code units (Telegram's limit unit)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def truncate_utf16(text: str, limit: int) -> str:
+    """Truncate *text* so its UTF-16 code-unit length is at most *limit*."""
+    if limit <= 0:
+        return ""
+    if utf16_len(text) <= limit:
+        return text
+    if limit == 1:
+        return "…"
+    budget = limit - 1
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        ch_units = 2 if ord(ch) > 0xFFFF else 1
+        if used + ch_units > budget:
+            break
+        out.append(ch)
+        used += ch_units
+    return "".join(out).rstrip() + "…"

@@ -17,7 +17,12 @@ from pyrogram.client import Client as PyrogramClient
 from kmua import common, database, i18n
 from kmua.common.download import DownloadTooLargeError, download_capped
 from kmua.common.http import get_outbound_http_client
-from kmua.common.utils import GROUP_CHAT_TYPES, forum_thread_id
+from kmua.common.utils import (
+    GROUP_CHAT_TYPES,
+    forum_thread_id,
+    truncate_utf16,
+    utf16_len,
+)
 from kmua.config import app_config
 from kmua.logger import logger
 from kmua.services import twitter as twitter_service
@@ -179,7 +184,9 @@ async def _send_tweet_media(
     ready: list[tuple[twitter_service.TweetMedia, str | bytes]] = [
         item for item in downloaded if item is not None
     ]
-    oversize_notice = "🎬 视频体积过大，请点击原链接观看" if had_oversize else None
+    oversize_notice = (
+        i18n.t("bot.msg.twitter.video_too_large", locale=lang) if had_oversize else None
+    )
     if not ready:
         await message.reply_text(
             twitter_service.build_tweet_text(tweet, lang, notice=oversize_notice),
@@ -293,8 +300,8 @@ async def _download_media(
             last_error = e
             status = e.response.status_code if e.response is not None else 0
             # CDN returns 503 "Response object too large" on huge video streams;
-            # treat it like oversize so smaller variants are attempted.
-            if status == 503 and idx + 1 < len(candidates):
+            # treat it as oversize even if every variant returns 503.
+            if status == 503:
                 last_oversize = DownloadTooLargeError(str(e))
                 continue
             if idx + 1 < len(candidates):
@@ -329,9 +336,9 @@ def _build_caption(
     notice_plain = notice.strip() if notice else ""
 
     overhead = (
-        len(author_plain)
-        + len(link_plain)
-        + (len(notice_plain) + 2 if notice_plain else 0)
+        utf16_len(author_plain)
+        + utf16_len(link_plain)
+        + (utf16_len(notice_plain) + 2 if notice_plain else 0)
         + 12
     )
     text_budget = max(0, min(300, 1024 - overhead))
@@ -341,7 +348,7 @@ def _build_caption(
         lines.append(author_html)
     if tweet.text and text_budget > 0:
         lines.append(
-            f"<blockquote expandable=true>{html_mod.escape(twitter_service.truncate(tweet.text, text_budget))}</blockquote>"
+            f"<blockquote expandable=true>{html_mod.escape(truncate_utf16(tweet.text, text_budget))}</blockquote>"
         )
     if notice_plain:
         lines.append(html_mod.escape(notice_plain))

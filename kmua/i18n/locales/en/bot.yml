@@ -230,6 +230,11 @@ bot:
       reply_too_fast: You're replying too fast, please wait~
       reply_bottle_not_found: This bottle has disappeared into the sea
       reply_sender_not_found: The bottle's owner has disappeared into the sea
+      reply_sender_deactivated: The bottle's owner has deleted their account and can no longer receive replies
+      reply_sender_unreachable: The bottle's owner hasn't started a private chat with the bot or has blocked notifications
+      reply_sender_deactivated_saved: The bottle's owner has deleted their account, so your reply could not be delivered (it has still been saved)
+      reply_sender_unreachable_saved: The bottle's owner hasn't enabled private chat with the bot or blocked notifications; your reply was saved but could not be delivered right now
+      throw_dm_hint: "💡 Tip: it looks like you haven't started a private chat with me yet. Send /start here to receive replies to your bottles: https://t.me/{bot_username}?start=start"
     greeting:
       usage: |
         Usage: /greet <action> [arguments]
@@ -346,8 +351,10 @@ bot:
       expand: Expand article
     link_parse:
       view_original: View original
+      video: Video
     twitter:
       view_original: View original
+      video_too_large: "🎬 Video is too large; please open the original link"
 
     waifu:
       disabled: The waifu feature is not allowed here.

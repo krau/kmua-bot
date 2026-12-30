@@ -38,7 +38,12 @@ from kmua import database, i18n
 from kmua.common.download import download_capped
 from kmua.common.http import get_outbound_http_client
 from kmua.common.rich_message import send_rich_message
-from kmua.common.utils import GROUP_CHAT_TYPES, forum_thread_id
+from kmua.common.utils import (
+    GROUP_CHAT_TYPES,
+    forum_thread_id,
+    truncate_utf16,
+    utf16_len,
+)
 from kmua.logger import logger
 from kmua.services import link_parse
 from kmua.services import wechat as wechat_service
@@ -472,15 +477,16 @@ async def _download_images(urls: list[str]) -> list[bytes]:
 def _build_caption(post: link_parse.SocialPost, lang: str) -> str:
     source_label = _SOURCE_LABELS.get(post.source, post.source)
     header_plain = f"[{source_label}]"
-    title_plain = link_parse.truncate(post.title, 200) if post.title else ""
-    video_plain = "🎬 视频" if post.video_url else ""
+    title_plain = truncate_utf16(post.title, 200) if post.title else ""
+    video_label = i18n.t("bot.msg.link_parse.video", locale=lang)
+    video_plain = f"🎬 {video_label}" if post.video_url else ""
     view_label = i18n.t("bot.msg.link_parse.view_original", locale=lang)
     link_plain = f"🔗 {view_label}"
     overhead = (
-        len(header_plain)
-        + len(title_plain)
-        + len(video_plain)
-        + len(link_plain)
+        utf16_len(header_plain)
+        + utf16_len(title_plain)
+        + utf16_len(video_plain)
+        + utf16_len(link_plain)
         + 16
     )
     text_budget = max(0, min(500, 1024 - overhead))
@@ -490,10 +496,12 @@ def _build_caption(post: link_parse.SocialPost, lang: str) -> str:
         lines.append(f"<b>{html_mod.escape(title_plain)}</b>")
     if post.text and text_budget > 0:
         lines.append(
-            f"<blockquote expandable=true>{html_mod.escape(link_parse.truncate(post.text, text_budget))}</blockquote>"
+            f"<blockquote expandable=true>{html_mod.escape(truncate_utf16(post.text, text_budget))}</blockquote>"
         )
     if post.video_url:
-        lines.append(f'🎬 <a href="{html_mod.escape(post.video_url)}">视频</a>')
+        lines.append(
+            f'🎬 <a href="{html_mod.escape(post.video_url)}">{html_mod.escape(video_label)}</a>'
+        )
     lines.append(
         f'🔗 <a href="{html_mod.escape(post.url)}">{html_mod.escape(view_label)}</a>'
     )

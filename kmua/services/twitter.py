@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from kmua import common
+from kmua.common.utils import truncate_utf16, utf16_len
 from kmua.config import app_config
 from kmua.logger import logger
 
@@ -337,13 +338,7 @@ async def fetch_twitter_profile(screen_name: str) -> TwitterProfile | None:
 
 
 def truncate(text: str, limit: int) -> str:
-    if limit <= 0:
-        return ""
-    if len(text) <= limit:
-        return text
-    if limit == 1:
-        return "…"
-    return text[: limit - 1].rstrip() + "…"
+    return truncate_utf16(text, limit)
 
 
 def build_tweet_text(
@@ -352,7 +347,7 @@ def build_tweet_text(
     """Rich HTML body for a media-less tweet (author, text, quote, link).
 
     Pure function. Every dynamic value is escaped for Telegram's HTML mode and
-    budgeted so rendered plain text stays within Telegram's 4096-char cap.
+    budgeted so rendered plain text stays within Telegram's 4096 UTF-16 cap.
     """
     import html as html_mod
 
@@ -383,15 +378,15 @@ def build_tweet_text(
     meta_plain = " · ".join(meta_plain_parts)
     meta_html = " · ".join(meta_html_parts)
 
-    quote_plain = truncate(tweet.quote_text, 500) if tweet.quote_text else ""
+    quote_plain = truncate_utf16(tweet.quote_text, 500) if tweet.quote_text else ""
     notice_plain = notice.strip() if notice else ""
 
-    # Telegram enforces a 4096-char limit on the rendered (entity-parsed) text.
+    # Telegram enforces a 4096 UTF-16 code-unit limit on rendered text.
     overhead = (
-        len(author_plain)
-        + len(meta_plain)
-        + (len(quote_plain) + 4 if quote_plain else 0)
-        + (len(notice_plain) + 2 if notice_plain else 0)
+        utf16_len(author_plain)
+        + utf16_len(meta_plain)
+        + (utf16_len(quote_plain) + 4 if quote_plain else 0)
+        + (utf16_len(notice_plain) + 2 if notice_plain else 0)
         + 16
     )
     text_budget = max(0, min(_MAX_TEXT_CHARS, 4096 - overhead))
@@ -401,7 +396,7 @@ def build_tweet_text(
         lines.append(author_html)
     if tweet.text and text_budget > 0:
         lines.append(
-            f"<blockquote expandable=true>{html_mod.escape(truncate(tweet.text, text_budget))}</blockquote>"
+            f"<blockquote expandable=true>{html_mod.escape(truncate_utf16(tweet.text, text_budget))}</blockquote>"
         )
     if quote_plain:
         lines.append(
