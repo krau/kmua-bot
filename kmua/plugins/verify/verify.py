@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pyrogram
 from pyrogram.client import Client
-from pyrogram.errors import RPCError
+from pyrogram.errors import RPCError, UserAdminInvalid, UserNotParticipant
 from pyrogram.types import CallbackQuery
 
 from kmua import common, database, enums
@@ -40,7 +40,7 @@ from kmua.plugins.verify.session import (
     _succeed_session,
     _user_mention,
     _wrong_answer,
-    capture_restore_permissions,
+    inspect_member_for_verification,
     record_window_message,
     restore_member_permissions,
     verification_lock,
@@ -60,6 +60,14 @@ from kmua.plugins.verify.session import (
 # --------------------------------------------------------------------------- 处理器
 
 
+_NO_RESTRICT_PERM_PREFIX = "verify:no_restrict_perm:"
+_NO_RESTRICT_PERM_TTL = 1800
+
+
+async def clear_verify_no_restrict_perm(chat_id: int) -> None:
+    await common.memttlcache.delete(f"{_NO_RESTRICT_PERM_PREFIX}{chat_id}")
+
+
 async def _verify_join_users(
     client: Client,
     chat_id: int,
@@ -69,15 +77,23 @@ async def _verify_join_users(
     config = await _chat_config(chat_id)
     if config is None or not config.verify_enabled:
         return
+    no_perm_key = f"{_NO_RESTRICT_PERM_PREFIX}{chat_id}"
+    if await common.memttlcache.get(no_perm_key):
+        logger.debug(
+            f"verify: bot lacks can_restrict_members in {chat_id} (cached), skipping"
+        )
+        return
     try:
         member = await client.get_chat_member(chat_id, "me")
     except RPCError as e:
         logger.warning(f"verify: cannot check bot membership in {chat_id}: {e}")
         return
     if member.privileges is None or not member.privileges.can_restrict_members:
-        # fail-open: 无权限不拦截入群
+        # fail-open: 无权限不拦截入群; 缓存冷却避免每次入群刷日志与多余 API 调用
+        await common.memttlcache.set(no_perm_key, True, ttl=_NO_RESTRICT_PERM_TTL)
         logger.warning(
-            f"verify: bot lacks can_restrict_members in {chat_id}, skipping verification"
+            f"verify: bot lacks can_restrict_members in {chat_id}, "
+            "pausing verification checks for 30m"
         )
         return
 
@@ -110,8 +126,30 @@ async def on_chat_member_joined(
 ) -> None:
     """Reliable join trigger; large groups may stop sending new_chat_members."""
     chat_id = getattr(update.chat, "id", None)
+    if chat_id is None:
+        return
+    # When the bot's own role/permissions change in this chat, immediately
+    # clear cached permission cooldowns so newly granted rights take effect.
+    updated_member = getattr(update, "new_chat_member", None) or getattr(
+        update, "old_chat_member", None
+    )
+    updated_user = getattr(updated_member, "user", None)
+    if (
+        client.me is not None
+        and updated_user is not None
+        and getattr(updated_user, "id", None) == client.me.id
+    ):
+        await clear_verify_no_restrict_perm(chat_id)
+        from kmua.plugins.groupmanage.greeting import clear_greeting_forbidden
+        from kmua.plugins.groupmanage.service_delete import (
+            clear_service_delete_no_perm,
+        )
+
+        await clear_greeting_forbidden(chat_id)
+        await clear_service_delete_no_perm(chat_id)
+        return
     member = joined_chat_member(update)
-    if chat_id is None or member is None or member.user is None:
+    if member is None or member.user is None:
         return
     await _verify_join_users(client, chat_id, [member.user])
 
@@ -340,9 +378,11 @@ async def _start_verification(
     permissions = restrict_permissions(config.verify_method)
     restore_permissions = None
     if permissions is not None:
-        restore_permissions = await capture_restore_permissions(
+        restore_permissions, skip_reason = await inspect_member_for_verification(
             client, chat_id, user_id
         )
+        if skip_reason is not None:
+            return False
     payload = make_challenge_payload(
         config.verify_method, config.verify_questions, lang=config.lang
     )
@@ -368,6 +408,13 @@ async def _start_verification(
     if permissions is not None:
         try:
             await client.restrict_chat_member(chat_id, user_id, permissions)
+        except (UserNotParticipant, UserAdminInvalid) as e:
+            logger.debug(
+                f"verify: skipping restriction for {user_id} in {chat_id}: "
+                f"{e.__class__.__name__}"
+            )
+            await _cleanup_session(session_row)
+            return False
         except Exception as e:
             logger.warning(f"verify: failed to restrict {user_id} in {chat_id}: {e}")
             await _cleanup_session(session_row)

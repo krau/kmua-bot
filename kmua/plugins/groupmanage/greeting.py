@@ -2,6 +2,7 @@ from collections.abc import Iterable
 from string import Template
 
 import pyrogram
+import pyrogram.errors
 from pyrogram.client import Client
 
 from kmua import common, database, i18n
@@ -10,6 +11,18 @@ from kmua.common.coin_guard import reserve_once_key
 from kmua.logger import logger
 
 _JOIN_GREETING_DEDUP_TTL = 60
+_GREETING_FORBIDDEN_PREFIX = "greeting:send_forbidden:"
+_GREETING_FORBIDDEN_TTL = 6 * 3600
+
+_GREETING_FORBIDDEN_ERRORS = (
+    pyrogram.errors.ChatSendPlainForbidden,
+    pyrogram.errors.ChatWriteForbidden,
+    pyrogram.errors.TopicClosed,
+)
+
+
+async def clear_greeting_forbidden(chat_id: int) -> None:
+    await common.memttlcache.delete(f"{_GREETING_FORBIDDEN_PREFIX}{chat_id}")
 
 
 @Client.on_message(pyrogram.filters.command("greet") & pyrogram.filters.group, group=0)
@@ -45,6 +58,7 @@ async def set_greeting_command(client: Client, message: pyrogram.types.Message):
                 return
             chat_config.greeting = greeting_text
             await database.update_chat_config(chat.id, chat_config)
+            await clear_greeting_forbidden(chat.id)
             await message.reply(
                 i18n.t("bot.msg.greeting.set_success", locale=chat_config.lang)
             )
@@ -103,6 +117,9 @@ async def _greet_join_users(
     greeting = db_chat.chat_config.greeting
     if not greeting:
         return
+    forbidden_key = f"{_GREETING_FORBIDDEN_PREFIX}{chat_id}"
+    if await common.memttlcache.get(forbidden_key):
+        return
 
     template = Template(greeting)
     for member in users:
@@ -129,6 +146,15 @@ async def _greet_join_users(
                     greet_text,
                     parse_mode=pyrogram.enums.ParseMode.HTML,
                 )
+        except _GREETING_FORBIDDEN_ERRORS as e:
+            await common.memttlcache.set(
+                forbidden_key, True, ttl=_GREETING_FORBIDDEN_TTL
+            )
+            logger.warning(
+                f"Greeting paused for 6h in chat {chat_id}: "
+                f"{e.__class__.__name__}: {e}"
+            )
+            return
         except Exception as e:
             await common.memttlcache.delete(dedup_key)
             logger.error(
