@@ -4,6 +4,7 @@ import hashlib
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 import httpx
 from lxml import html as lxml_html
@@ -62,11 +63,53 @@ def match_social_url(text: str) -> tuple[str, str] | None:
 # Coolapk: plain page scrape
 
 
-async def _fetch_coolapk(url: str) -> SocialPost | None:
-    from kmua.common.http import get_shared_http_client
+_WAF_WARN_TTL = 3600
 
-    client = get_shared_http_client()
+
+async def _warn_waf_once(source: str, status: int, url: str) -> None:
+    """Log one concise warning per hour when an upstream site WAF-blocks this IP."""
+    key = f"link_parse:waf_warned:{source}:{status}"
+    if await common.memttlcache.get(key):
+        logger.debug(
+            f"link_parse: {source} blocked with HTTP {status} for {url} (suppressed)"
+        )
+        return
+    await common.memttlcache.set(key, True, ttl=_WAF_WARN_TTL)
+    logger.warning(
+        f"link_parse: {source} blocked by upstream WAF/anti-bot (HTTP {status}) for {url}; "
+        "further identical warnings suppressed for 1h"
+    )
+
+
+def _extract_og_fallback(doc: Any, source: str, url: str) -> SocialPost | None:
+    """Fallback to OpenGraph meta tags when platform DOM selectors match nothing."""
+    title = ""
+    text = ""
+    images: list[str] = []
+    for meta in doc.xpath("//meta"):
+        prop = (meta.get("property") or meta.get("name") or "").strip().lower()
+        content = (meta.get("content") or "").strip()
+        if not content:
+            continue
+        if prop == "og:title" and not title:
+            title = content
+        elif prop in ("og:description", "description") and not text:
+            text = _collapse_ws(content)
+        elif prop == "og:image" and content.startswith(("http://", "https://")):
+            images.append(content)
+    if title or text:
+        return SocialPost(source, url, title, text, images)
+    return None
+
+
+async def _fetch_coolapk(url: str) -> SocialPost | None:
+    from kmua.common.http import get_external_http_client
+
+    client = get_external_http_client(url)
     resp = await client.get(url, timeout=_TIMEOUT, headers={"User-Agent": _UA})
+    if resp.status_code in (403, 567):
+        await _warn_waf_once("coolapk", resp.status_code, url)
+        return None
     resp.raise_for_status()
     doc = lxml_html.fromstring(resp.text)
 
@@ -110,7 +153,7 @@ async def _fetch_coolapk(url: str) -> SocialPost | None:
                 elif src.startswith("http"):
                     images.append(src)
         return SocialPost("coolapk", url, "", text, images)
-    return None
+    return _extract_og_fallback(doc, "coolapk", url)
 
 
 # ---------------------------------------------------------------------------
@@ -129,9 +172,9 @@ async def _fetch_tieba(url: str) -> SocialPost | None:
     kz_match = re.search(r"/p/(\d+)", url)
     if not kz_match:
         return None
-    from kmua.common.http import get_shared_http_client
+    from kmua.common.http import get_external_http_client
 
-    client = get_shared_http_client()
+    client = get_external_http_client(url)
     tbs_resp = await client.get(
         "http://tieba.baidu.com/dc/common/tbs", timeout=_TIMEOUT
     )

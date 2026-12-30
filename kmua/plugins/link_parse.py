@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 import pyrogram
+import pyrogram.errors
 from pyrogram import filters
 from pyrogram.client import Client
 from pyrogram.client import Client as PyrogramClient
@@ -35,9 +36,9 @@ from pyrogram.types import Message
 
 from kmua import database, i18n
 from kmua.common.download import download_capped
-from kmua.common.http import get_shared_http_client
+from kmua.common.http import get_outbound_http_client
 from kmua.common.rich_message import send_rich_message
-from kmua.common.utils import GROUP_CHAT_TYPES
+from kmua.common.utils import GROUP_CHAT_TYPES, forum_thread_id
 from kmua.logger import logger
 from kmua.services import link_parse
 from kmua.services import wechat as wechat_service
@@ -59,6 +60,13 @@ _SOURCE_LABELS = {
     "coolapk": "酷安",
     "tieba": "贴吧",
 }
+
+_EXPECTED_SEND_RESTRICTIONS = (
+    pyrogram.errors.TopicClosed,
+    pyrogram.errors.ChatWriteForbidden,
+    pyrogram.errors.ChatSendPlainForbidden,
+    pyrogram.errors.ChatSendMediaForbidden,
+)
 
 
 @Client.on_message(filters.regex(_COMBINED_RE), group=-1)
@@ -146,6 +154,7 @@ async def _send_wechat_article(
     chat = message.chat
     assert chat is not None and chat.id is not None
     chat_id = chat.id
+    thread_id = forum_thread_id(message)
     try:
         photo_ids = await _upload_rich_photos(client, chat_id, article)
         await _send_rich_reply(
@@ -154,6 +163,11 @@ async def _send_wechat_article(
             wechat_service.build_rich_blocks(article, lang, photo_ids),
             photo_ids,
             message.id,
+            message_thread_id=thread_id,
+        )
+    except _EXPECTED_SEND_RESTRICTIONS as e:
+        logger.warning(
+            f"link_parse: wechat send skipped in chat {chat_id}: {e.__class__.__name__}"
         )
     except Exception as e:
         logger.warning(
@@ -165,6 +179,10 @@ async def _send_wechat_article(
                 await _send_wechat_media_group(client, message, article, lang)
             else:
                 raise
+        except _EXPECTED_SEND_RESTRICTIONS as e2:
+            logger.warning(
+                f"link_parse: wechat send skipped in chat {chat_id}: {e2.__class__.__name__}"
+            )
         except Exception as e2:
             logger.error(
                 f"link_parse: wechat send failed: {e2.__class__.__name__}: {e2}"
@@ -189,6 +207,10 @@ async def _send_social_post(
 
     caption = _build_caption(post, lang)
     images = await _download_images(post.images)
+    thread_id = forum_thread_id(message)
+    send_extra: dict[str, Any] = {}
+    if thread_id is not None:
+        send_extra["message_thread_id"] = thread_id
     try:
         if images:
             await asyncio.wait_for(
@@ -206,6 +228,7 @@ async def _send_social_post(
                         message_id=message.id
                     ),
                     show_caption_above_media=True,
+                    **send_extra,
                 ),
                 timeout=30,
             )
@@ -222,6 +245,10 @@ async def _send_social_post(
                 ),
                 timeout=30,
             )
+    except _EXPECTED_SEND_RESTRICTIONS as e:
+        logger.warning(
+            f"link_parse: send skipped in chat {chat.id}: {e.__class__.__name__}"
+        )
     except Exception as e:
         logger.warning(
             f"link_parse: send failed for {post.url}: {e.__class__.__name__}: {e}"
@@ -253,6 +280,8 @@ async def _send_rich_reply(
     blocks: list[Any],
     photos: list[Any],
     reply_to_message_id: int,
+    *,
+    message_thread_id: int | None = None,
 ) -> None:
     """Send one rich message replying to the source message.
 
@@ -269,6 +298,7 @@ async def _send_rich_reply(
             photos=[p for p in photos if p is not None] or None,
         ),
         reply_parameters=pyrogram.types.ReplyParameters(message_id=reply_to_message_id),
+        message_thread_id=message_thread_id,
     )
 
 
@@ -286,7 +316,7 @@ async def _upload_rich_photos(
         return []
     peer = await client.resolve_peer(chat_id)
     assert peer is not None
-    http_client = get_shared_http_client()
+    http_client = get_outbound_http_client(follow_redirects=True)
     sem = asyncio.Semaphore(4)
 
     async def _upload_one(idx: int, image_url: str) -> Any:
@@ -345,7 +375,7 @@ async def _send_wechat_media_group(
         | pyrogram.types.InputMediaAudio
         | pyrogram.types.InputMediaDocument
     ] = []
-    http_client = get_shared_http_client()
+    http_client = get_outbound_http_client(follow_redirects=True)
     sem = asyncio.Semaphore(4)
 
     async def _download_one(idx: int, image_url: str) -> bytes | None:
@@ -372,6 +402,10 @@ async def _send_wechat_media_group(
                 parse_mode=ParseMode.HTML,
             )
         )
+    thread_id = forum_thread_id(message)
+    send_extra: dict[str, Any] = {}
+    if thread_id is not None:
+        send_extra["message_thread_id"] = thread_id
     if not inputs:
         # All downloads failed: fall back to a rich text message.
         await _send_rich_reply(
@@ -380,6 +414,7 @@ async def _send_wechat_media_group(
             wechat_service.build_rich_blocks(article, lang),
             [],
             message.id,
+            message_thread_id=thread_id,
         )
         return False
     try:
@@ -389,8 +424,11 @@ async def _send_wechat_media_group(
             reply_parameters=pyrogram.types.ReplyParameters(message_id=message.id),
             # Telegram's caption-above-media layout for the media group.
             show_caption_above_media=True,
+            **send_extra,
         )
         return True
+    except _EXPECTED_SEND_RESTRICTIONS:
+        raise
     except Exception as e:
         # Telegram rejected the media group (e.g. PhotoInvalidDimensions):
         # still deliver the article as a rich text message.
@@ -404,6 +442,7 @@ async def _send_wechat_media_group(
             wechat_service.build_rich_blocks(article, lang),
             [],
             message.id,
+            message_thread_id=thread_id,
         )
         return False
 
@@ -414,7 +453,7 @@ async def _send_wechat_media_group(
 
 async def _download_images(urls: list[str]) -> list[bytes]:
     """Download up to _MAX_IMAGES images concurrently; failed downloads are skipped."""
-    http_client = get_shared_http_client()
+    http_client = get_outbound_http_client(follow_redirects=True)
     sem = asyncio.Semaphore(4)
 
     async def _fetch_one(url: str) -> bytes | None:
@@ -431,21 +470,34 @@ async def _download_images(urls: list[str]) -> list[bytes]:
 
 
 def _build_caption(post: link_parse.SocialPost, lang: str) -> str:
-    lines: list[str] = []
     source_label = _SOURCE_LABELS.get(post.source, post.source)
-    lines.append(f"<b>[{html_mod.escape(source_label)}]</b>")
-    if post.title:
-        lines.append(f"<b>{html_mod.escape(post.title)}</b>")
-    if post.text:
+    header_plain = f"[{source_label}]"
+    title_plain = link_parse.truncate(post.title, 200) if post.title else ""
+    video_plain = "🎬 视频" if post.video_url else ""
+    view_label = i18n.t("bot.msg.link_parse.view_original", locale=lang)
+    link_plain = f"🔗 {view_label}"
+    overhead = (
+        len(header_plain)
+        + len(title_plain)
+        + len(video_plain)
+        + len(link_plain)
+        + 16
+    )
+    text_budget = max(0, min(500, 1024 - overhead))
+
+    lines: list[str] = [f"<b>{html_mod.escape(header_plain)}</b>"]
+    if title_plain:
+        lines.append(f"<b>{html_mod.escape(title_plain)}</b>")
+    if post.text and text_budget > 0:
         lines.append(
-            f"<blockquote expandable=true>{html_mod.escape(link_parse.truncate(post.text, 500))}</blockquote>"
+            f"<blockquote expandable=true>{html_mod.escape(link_parse.truncate(post.text, text_budget))}</blockquote>"
         )
     if post.video_url:
         lines.append(f'🎬 <a href="{html_mod.escape(post.video_url)}">视频</a>')
     lines.append(
-        f'🔗 <a href="{html_mod.escape(post.url)}">{html_mod.escape(i18n.t("bot.msg.link_parse.view_original", locale=lang))}</a>'
+        f'🔗 <a href="{html_mod.escape(post.url)}">{html_mod.escape(view_label)}</a>'
     )
-    return link_parse.truncate("\n".join(lines), 1024)
+    return "\n".join(lines)
 
 
 __all__ = ["parse_social_link"]
