@@ -554,7 +554,13 @@ class InPlaceSummarizingCompaction:
         # The summary run shares the conversation's usage object (`iter(usage=...)`
         # accumulates into it), so its own tokens are the difference around the call.
         usage_before = _usage_snapshot(ctx.usage)
-        async with trace.trace_scope("compaction") as session:
+        chat_id = getattr(ctx.deps, "chat_id", None)
+        user_id = getattr(ctx.deps, "user_id", None)
+        async with trace.trace_scope(
+            "compaction",
+            chat_id=chat_id if isinstance(chat_id, int) else None,
+            user_id=user_id if isinstance(user_id, int) else None,
+        ) as session:
             async with self.agent.iter(
                 user_prompt=instruction,
                 message_history=list(messages),
@@ -581,6 +587,12 @@ class InPlaceSummarizingCompaction:
                             output=text,
                         )
                         return text
+            trace.mark_trace(
+                session,
+                usage=_usage_delta(usage_before, ctx.usage),
+                status="error",
+                error=RuntimeError("compaction finished without reaching an end node"),
+            )
         return ""
 
 
