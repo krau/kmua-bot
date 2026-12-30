@@ -40,6 +40,11 @@ bot:
       reply_too_fast: 回信发送太频繁了，请稍后再试~
       reply_bottle_not_found: 这个瓶子已经消失在大海中了
       reply_sender_not_found: 瓶子的主人已经消失在大海中了
+      reply_sender_deactivated: 这个瓶子的主人已注销账号，无法接收回信了
+      reply_sender_unreachable: 对方尚未私聊启用机器人或已屏蔽通知，暂时无法接收回信
+      reply_sender_deactivated_saved: 这个瓶子的主人已注销账号，回信无法送达（内容已为你记录下来了）
+      reply_sender_unreachable_saved: 对方尚未私聊启用机器人或已屏蔽通知，你的回信已保存，但暂时无法即时推送给对方
+      throw_dm_hint: "💡 提示：你之前似乎未开启机器人私聊，点此私聊发送 /start 才能收到别人给你的回信哦：https://t.me/{bot_username}?start=start"
       ban_success: "已封禁用户 {user_id}, 删除了 {count} 个瓶子"
       ban_no_permission: 你没有权限使用此命令
   button:

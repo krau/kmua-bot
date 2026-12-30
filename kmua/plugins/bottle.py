@@ -14,6 +14,16 @@ _BOTTLE_MSG_PREFIX = "bottle_msg:"
 _REPLY_INTENT_PREFIX = "bottle_reply_intent:"
 _REPLY_COOLDOWN_PREFIX = "bottle_reply_cooldown:"
 _BOTTLE_BAN_PREFIX = "bottle_ban:"
+_UNREACHABLE_SENDER_PREFIX = "bottle_sender_unreachable:"
+_REACHABLE_SENDER_PREFIX = "bottle_sender_reachable:"
+
+_UNREACHABLE_TTL_BY_REASON = {
+    "deactivated": 30 * 86400,
+    "unreachable": 7 * 86400,
+    "blocked": 3 * 86400,
+}
+_REACHABLE_CACHE_TTL = 3600
+_PICK_ALIVE_MAX_ATTEMPTS = 3
 
 _UNREACHABLE_RECIPIENT_ERRORS = (
     errors.InputUserDeactivated,
@@ -23,6 +33,105 @@ _UNREACHABLE_RECIPIENT_ERRORS = (
     errors.UserIdInvalid,
     errors.ChatWriteForbidden,
 )
+
+
+def _classify_unreachable_error(exc: Exception) -> str:
+    if isinstance(exc, (errors.InputUserDeactivated, errors.UserDeactivated)):
+        return "deactivated"
+    if isinstance(exc, (errors.UserIsBlocked, errors.ChatWriteForbidden)):
+        return "blocked"
+    return "unreachable"
+
+
+async def mark_sender_unreachable(sender_id: int, reason: str) -> None:
+    ttl = _UNREACHABLE_TTL_BY_REASON.get(reason, 7 * 86400)
+    await memttlcache.delete(f"{_REACHABLE_SENDER_PREFIX}{sender_id}")
+    await memttlcache.set(f"{_UNREACHABLE_SENDER_PREFIX}{sender_id}", reason, ttl=ttl)
+
+
+async def clear_sender_unreachable(sender_id: int) -> None:
+    await memttlcache.delete(f"{_UNREACHABLE_SENDER_PREFIX}{sender_id}")
+
+
+async def _check_sender_reachable(
+    client: Client, sender_id: int
+) -> tuple[bool, str | None]:
+    """Best-effort pre-check before showing or starting a bottle reply.
+
+    Detects cached failures, deleted accounts (`is_deleted`), and unresolvable
+    peers (`PeerIdInvalid`/`UserIdInvalid`) before the replier types a message.
+    """
+    cached_reason = await memttlcache.get(f"{_UNREACHABLE_SENDER_PREFIX}{sender_id}")
+    if isinstance(cached_reason, str) and cached_reason:
+        return False, cached_reason
+    if await memttlcache.get(f"{_REACHABLE_SENDER_PREFIX}{sender_id}"):
+        return True, None
+    try:
+        fetched = await client.get_users(sender_id)
+    except (errors.InputUserDeactivated, errors.UserDeactivated):
+        await mark_sender_unreachable(sender_id, "deactivated")
+        return False, "deactivated"
+    except (errors.PeerIdInvalid, errors.UserIdInvalid):
+        await mark_sender_unreachable(sender_id, "unreachable")
+        return False, "unreachable"
+    except Exception:
+        # Fail-open on transient network/RPC errors.
+        return True, None
+    target = fetched[0] if isinstance(fetched, list) and fetched else fetched
+    if getattr(target, "is_deleted", False):
+        await mark_sender_unreachable(sender_id, "deactivated")
+        return False, "deactivated"
+    await memttlcache.set(
+        f"{_REACHABLE_SENDER_PREFIX}{sender_id}", True, ttl=_REACHABLE_CACHE_TTL
+    )
+    return True, None
+
+
+def _build_bottle_buttons(
+    *,
+    bottle_id: int,
+    user_id: int,
+    is_owner: bool,
+    can_reply: bool,
+    lang: str,
+    bot_username: str | None,
+) -> list[list[types.InlineKeyboardButton]]:
+    row1 = [
+        types.InlineKeyboardButton(
+            i18n.t("bot.button.bottle.throw_back", locale=lang),
+            callback_data=f"throw_back {user_id}",
+        ),
+    ]
+    if is_owner:
+        row1.append(
+            types.InlineKeyboardButton(
+                i18n.t("bot.button.bottle.destroy", locale=lang),
+                callback_data=f"destroy_bottle {bottle_id} {user_id}",
+            )
+        )
+    elif can_reply:
+        row1.append(
+            types.InlineKeyboardButton(
+                i18n.t("bot.button.bottle.reply", locale=lang),
+                callback_data=f"reply_bottle_menu {bottle_id} {user_id}",
+            )
+        )
+    row2 = [
+        types.InlineKeyboardButton(
+            i18n.t("bot.button.bottle.report", locale=lang),
+            callback_data=f"report_bottle {bottle_id}",
+        ),
+        types.InlineKeyboardButton(
+            i18n.t("bot.button.bottle.seek", locale=lang),
+            url=f"https://t.me/{bot_username}?start=seek_bottle_{bottle_id}",
+        )
+        if bot_username
+        else types.InlineKeyboardButton(
+            i18n.t("bot.button.bottle.seek", locale=lang),
+            callback_data="seek_bottle_disabled",
+        ),
+    ]
+    return [row1, row2]
 
 
 async def _bottle_reply_filter(_, client: Client, message: types.Message) -> bool:
@@ -165,9 +274,20 @@ async def throw_bottle(client: Client, message: types.Message):
         await message.reply_text(i18n.t("bot.msg.bottle.throw_failed", locale=lang))
         logger.exception(f"Failed to add bottle: {e}")
         return
+    if chat_type == enums.ChatType.PRIVATE:
+        await clear_sender_unreachable(sender.id)
     reply_text = i18n.t("bot.msg.bottle.throw_success", locale=lang)
     if clover_remaining is not None:
         reply_text += f"\n🍀 幸运草生效：本次免硬币（剩余 {clover_remaining} 次）"
+    if chat_type != enums.ChatType.PRIVATE:
+        prior_unreachable = await memttlcache.get(
+            f"{_UNREACHABLE_SENDER_PREFIX}{sender.id}"
+        )
+        bot_username = client.me.username if client.me else None
+        if prior_unreachable in ("unreachable", "blocked") and bot_username:
+            reply_text += "\n" + i18n.t(
+                "bot.msg.bottle.throw_dm_hint", locale=lang
+            ).format(bot_username=bot_username)
     await message.reply_text(reply_text)
     await common.memttlcache.set(
         f"user:{sender.id}:throw_bottle_count", count + 1, ttl=600
@@ -228,7 +348,22 @@ async def pick_bottle(client: Client, message: types.Message):
                 ).format(cost=cost, coins=coins)
                 await message.reply_text(f"{base_msg}\n{hint}")
                 return
-        bottle = await database.pick_random_bottle()
+        bottle = None
+        sender_reachable = True
+        for _ in range(_PICK_ALIVE_MAX_ATTEMPTS):
+            candidate = await database.pick_random_bottle()
+            if candidate is None:
+                break
+            bottle = candidate
+            if db_user.id == candidate.sender_id or candidate.sender_id is None:
+                sender_reachable = True
+                break
+            reachable, reason = await _check_sender_reachable(
+                client, candidate.sender_id
+            )
+            sender_reachable = reachable
+            if reason != "deactivated":
+                break
         if bottle is None:
             await message.reply_text(i18n.t("bot.msg.bottle.no_bottles", locale=lang))
             return
@@ -254,39 +389,15 @@ async def pick_bottle(client: Client, message: types.Message):
         logger.exception(f"Failed to pick bottle: {e}")
         return
 
-    row1 = [
-        types.InlineKeyboardButton(
-            i18n.t("bot.button.bottle.throw_back", locale=lang),
-            callback_data=f"throw_back {user.id}",
-        ),
-    ]
-    if db_user.id == bottle.sender_id:
-        row1.append(
-            types.InlineKeyboardButton(
-                i18n.t("bot.button.bottle.destroy", locale=lang),
-                callback_data=f"destroy_bottle {bottle.id} {user.id}",
-            )
-        )
-    else:
-        row1.append(
-            types.InlineKeyboardButton(
-                i18n.t("bot.button.bottle.reply", locale=lang),
-                callback_data=f"reply_bottle_menu {bottle.id} {user.id}",
-            )
-        )
-    buttons = [
-        row1,
-        [
-            types.InlineKeyboardButton(
-                i18n.t("bot.button.bottle.report", locale=lang),
-                callback_data=f"report_bottle {bottle.id}",
-            ),
-            types.InlineKeyboardButton(
-                i18n.t("bot.button.bottle.seek", locale=lang),
-                url=f"https://t.me/{bot_username}?start=seek_bottle_{bottle.id}",
-            ),
-        ],
-    ]
+    can_reply = db_user.id != bottle.sender_id and sender_reachable
+    buttons = _build_bottle_buttons(
+        bottle_id=bottle.id,
+        user_id=user.id,
+        is_owner=db_user.id == bottle.sender_id,
+        can_reply=can_reply,
+        lang=lang,
+        bot_username=bot_username,
+    )
     reply_markup = types.InlineKeyboardMarkup(buttons)
 
     content_kwargs: dict[str, Any] = {}
@@ -506,6 +617,36 @@ async def handle_reply_bottle_menu_callback(
             show_alert=True,
         )
         return
+    if bottle.sender_id is not None:
+        reachable, reason = await _check_sender_reachable(client, bottle.sender_id)
+        if not reachable:
+            alert_key = (
+                "bot.msg.bottle.reply_sender_deactivated"
+                if reason == "deactivated"
+                else "bot.msg.bottle.reply_sender_unreachable"
+            )
+            await callback_query.answer(
+                i18n.t(alert_key, locale=lang),
+                show_alert=True,
+            )
+            if callback_query.message:
+                bot_username = client.me.username if client.me else None
+                try:
+                    await callback_query.message.edit_reply_markup(
+                        types.InlineKeyboardMarkup(
+                            _build_bottle_buttons(
+                                bottle_id=bottle_id,
+                                user_id=user_id,
+                                is_owner=False,
+                                can_reply=False,
+                                lang=lang,
+                                bot_username=bot_username,
+                            )
+                        )
+                    )
+                except Exception:
+                    pass
+            return
     buttons = [
         [
             types.InlineKeyboardButton(
@@ -748,6 +889,7 @@ async def handle_bottle_reply_message(client: Client, message: types.Message):
                 )
             ]
         )
+    sender_became_unreachable = False
     try:
         if file_id and media_type:
             match media_type:
@@ -806,13 +948,19 @@ async def handle_bottle_reply_message(client: Client, message: types.Message):
                 reply_markup=types.InlineKeyboardMarkup(buttons),
             )
     except _UNREACHABLE_RECIPIENT_ERRORS as e:
+        sender_became_unreachable = True
+        reason = _classify_unreachable_error(e)
+        await mark_sender_unreachable(sender_id, reason)
         logger.warning(
             f"Bottle reply notification skipped for unreachable sender {sender_id}: "
-            f"{e.__class__.__name__}"
+            f"{e.__class__.__name__} (cached as {reason})"
         )
-        await message.reply_text(
-            i18n.t("bot.msg.bottle.reply_sender_not_found", locale=lang)
+        notice_key = (
+            "bot.msg.bottle.reply_sender_deactivated_saved"
+            if reason == "deactivated"
+            else "bot.msg.bottle.reply_sender_unreachable_saved"
         )
+        await message.reply_text(i18n.t(notice_key, locale=lang))
     except Exception as e:
         logger.exception(f"Failed to send reply notification: {e}")
         await message.reply_text(i18n.t("bot.msg.bottle.reply_failed", locale=lang))
@@ -858,44 +1006,14 @@ async def handle_bottle_reply_message(client: Client, message: types.Message):
     original_file_id = bottle_data.get("file_id")
     original_media_type = bottle_data.get("media_type")
 
-    row1 = [
-        types.InlineKeyboardButton(
-            i18n.t("bot.button.bottle.throw_back", locale=original_lang),
-            callback_data=f"throw_back {original_user_id}",
-        ),
-    ]
-    if original_is_owner:
-        row1.append(
-            types.InlineKeyboardButton(
-                i18n.t("bot.button.bottle.destroy", locale=original_lang),
-                callback_data=f"destroy_bottle {bottle_id} {original_user_id}",
-            )
-        )
-    else:
-        row1.append(
-            types.InlineKeyboardButton(
-                i18n.t("bot.button.bottle.reply", locale=original_lang),
-                callback_data=f"reply_bottle_menu {bottle_id} {original_user_id}",
-            )
-        )
-    restored_buttons = [
-        row1,
-        [
-            types.InlineKeyboardButton(
-                i18n.t("bot.button.bottle.report", locale=original_lang),
-                callback_data=f"report_bottle {bottle_id}",
-            ),
-            types.InlineKeyboardButton(
-                i18n.t("bot.button.bottle.seek", locale=original_lang),
-                url=f"https://t.me/{bot_username}?start=seek_bottle_{bottle_id}",
-            )
-            if bot_username
-            else types.InlineKeyboardButton(
-                i18n.t("bot.button.bottle.seek", locale=original_lang),
-                callback_data="seek_bottle_disabled",
-            ),
-        ],
-    ]
+    restored_buttons = _build_bottle_buttons(
+        bottle_id=bottle_id,
+        user_id=original_user_id,
+        is_owner=bool(original_is_owner),
+        can_reply=not original_is_owner and not sender_became_unreachable,
+        lang=original_lang,
+        bot_username=bot_username,
+    )
     try:
         if original_media_type and original_file_id:
             if original_text:
