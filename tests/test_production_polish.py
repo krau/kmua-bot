@@ -126,9 +126,39 @@ def test_twitter_text_and_caption_never_exceed_limits_or_break_html() -> None:
     assert len(_strip_html(body)) <= 4096
     assert body.count("<blockquote expandable=true>") == body.count("</blockquote>")
 
-    caption = twitter_plugin._build_caption(tweet, "zh-CN", notice="🎬 视频过大")
-    assert len(_strip_html(caption)) <= 1024
-    assert caption.count("<blockquote expandable=true>") == caption.count("</blockquote>")
+    # Emoji-heavy text stays within UTF-16 code-unit caps too.
+    emoji_tweet = twitter_service.TweetData(
+        url="https://x.com/alice/status/123456",
+        tweet_id="123456",
+        text="🎉" * 3000,
+        author_name="Alice",
+        author_screen_name="alice",
+    )
+    emoji_body = twitter_service.build_tweet_text(emoji_tweet, "en")
+    assert common.utils.utf16_len(_strip_html(emoji_body)) <= 4096
+    emoji_caption = twitter_plugin._build_caption(emoji_tweet, "en")
+    assert common.utils.utf16_len(_strip_html(emoji_caption)) <= 1024
+
+
+async def test_twitter_download_all_503_raises_download_too_large(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_download_capped(
+        client: Any, url: str, max_bytes: int, **kwargs: Any
+    ) -> bytes:
+        req = httpx.Request("GET", url)
+        resp = httpx.Response(503, request=req)
+        raise httpx.HTTPStatusError("503 Response object too large", request=req, response=resp)
+
+    monkeypatch.setattr(twitter_plugin, "download_capped", fake_download_capped)
+    media = twitter_service.TweetMedia(
+        url="https://video.twimg.com/1080.mp4",
+        kind="video",
+        fallback_urls=["https://video.twimg.com/720.mp4"],
+    )
+    await common.memttlcache.delete(f"twitter:media_file_id:{media.url}")
+    with pytest.raises(DownloadTooLargeError):
+        await twitter_plugin._download_media(None, media)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -285,54 +315,99 @@ def test_manyacg_normalize_url_and_caption_cap() -> None:
         r18=False,
     )
     caption = manyacg_utils.build_artwork_caption(artwork, media_count=15, lang="zh-CN")
-    assert len(_strip_html(caption)) <= 1024
+    assert common.utils.utf16_len(_strip_html(caption)) <= 1024
     assert caption.count("<blockquote expandable=true>") == caption.count("</blockquote>")
 
+    # Emoji-heavy description also respects 1024 UTF-16 code units.
+    emoji_artwork = FetchedArtwork(
+        cache_id="abc",
+        title="Title",
+        description="🔥" * 1000,
+        tags=[],
+        source_url="https://www.pixiv.net/artworks/123",
+        artist=None,
+        source_type="pixiv",
+        r18=False,
+    )
+    emoji_cap = manyacg_utils.build_artwork_caption(emoji_artwork, media_count=1, lang="en")
+    assert common.utils.utf16_len(_strip_html(emoji_cap)) <= 1024
 
-async def test_manyacg_download_setu_converts_webp_to_jpeg(
+
+async def test_manyacg_download_setu_converts_webp_on_white_and_keeps_png_ext(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    img = Image.new("RGBA", (64, 64), (255, 0, 0, 128))
+    # Fully transparent WebP should composite onto white, not black.
+    img = Image.new("RGBA", (32, 32), (255, 0, 0, 0))
     webp_buf = io.BytesIO()
     img.save(webp_buf, format="WEBP")
     webp_bytes = webp_buf.getvalue()
 
-    async def fake_download_capped(
+    async def fake_download_webp(
         client: Any, url: str, max_bytes: int, **kwargs: Any
     ) -> bytes:
         return webp_bytes
 
-    monkeypatch.setattr(manyacg_utils, "download_capped", fake_download_capped)
+    monkeypatch.setattr(manyacg_utils, "download_capped", fake_download_webp)
     result = await manyacg_utils.download_setu_photo(
         None, "https://cdn.manyacg.top/pic_regular.webp", "pic1"  # type: ignore[arg-type]
     )
     assert result.name == "setu.jpg"
     with Image.open(result) as converted:
         assert converted.format == "JPEG"
+        px = converted.getpixel((0, 0))
+        assert isinstance(px, tuple) and px[0] > 240 and px[1] > 240 and px[2] > 240
+
+    # Small valid PNG stays PNG with .png filename.
+    png_img = Image.new("RGBA", (16, 16), (0, 128, 255, 255))
+    png_buf = io.BytesIO()
+    png_img.save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+
+    async def fake_download_png(
+        client: Any, url: str, max_bytes: int, **kwargs: Any
+    ) -> bytes:
+        return png_bytes
+
+    monkeypatch.setattr(manyacg_utils, "download_capped", fake_download_png)
+    png_result = await manyacg_utils.download_setu_photo(
+        None, "https://cdn.manyacg.top/pic.png", "pic2"  # type: ignore[arg-type]
+    )
+    assert png_result.name == "setu.png"
 
 
-async def test_manyacg_prepare_media_403_falls_back_to_url(
+async def test_manyacg_prepare_media_403_fallback_tracks_exact_candidate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def fake_download_capped(
+    # Case 1: original=403, thumbnail=404 -> still falls back to original.
+    async def fake_403_then_404(
         client: Any, url: str, max_bytes: int, **kwargs: Any
     ) -> bytes:
         req = httpx.Request("GET", url)
-        resp = httpx.Response(403, request=req)
-        raise httpx.HTTPStatusError("403 Forbidden", request=req, response=resp)
+        code = 403 if "original" in url else 404
+        raise httpx.HTTPStatusError(f"{code}", request=req, response=httpx.Response(code, request=req))
 
-    monkeypatch.setattr(manyacg_utils, "download_capped", fake_download_capped)
+    monkeypatch.setattr(manyacg_utils, "download_capped", fake_403_then_404)
     pic = FetchedPicture(
         index=0,
         width=600,
         height=700,
-        thumbnail="https://cdn.donmai.us/original/a.jpg",
+        thumbnail="https://cdn.donmai.us/sample/a.jpg",
         original="https://cdn.donmai.us/original/a.jpg",
         file_name="a.jpg",
     )
     await common.memttlcache.delete(f"artwork:media_file_id:{pic.original}")
-    prepared = await manyacg_utils.prepare_media(None, pic)  # type: ignore[arg-type]
-    assert prepared == pic.original
+    assert await manyacg_utils.prepare_media(None, pic) == pic.original  # type: ignore[arg-type]
+
+    # Case 2: original=404, thumbnail=403 -> falls back to thumbnail, NOT the 404 original.
+    async def fake_404_then_403(
+        client: Any, url: str, max_bytes: int, **kwargs: Any
+    ) -> bytes:
+        req = httpx.Request("GET", url)
+        code = 404 if "original" in url else 403
+        raise httpx.HTTPStatusError(f"{code}", request=req, response=httpx.Response(code, request=req))
+
+    monkeypatch.setattr(manyacg_utils, "download_capped", fake_404_then_403)
+    assert await manyacg_utils.prepare_media(None, pic) == pic.thumbnail  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------
@@ -569,18 +644,27 @@ async def test_outbound_proxy_routing_and_required_guard(
 
     crawl_res = await web._fetch_crawl_api("https://example.com/page")
     assert not crawl_res.success
-    assert crawl_res.error and "outbound_proxy_required" in crawl_res.error
+    assert crawl_res.error and "outbound proxy" in crawl_res.error.lower()
+    assert "outbound_proxy_required" not in crawl_res.error
+    assert "agent_crawl_api_proxy" not in crawl_res.error
 
     with pytest.raises(ValueError, match="outbound_proxy_required"):
         await rss_service.fetch_feed("https://example.com/rss.xml")
 
-    # Crawl4AI proxy_config normalizes socks5h -> socks5 and splits credentials.
+    # Crawl4AI proxy_config normalizes socks5h -> socks5, splits creds, rejects missing host.
     cfg = web._build_crawl_proxy_config("socks5h://alice:p%40ss@10.0.0.2:40000")
     assert cfg == {
         "server": "socks5://10.0.0.2:40000",
         "username": "alice",
         "password": "p@ss",
     }
+    with pytest.raises(ValueError, match="missing host"):
+        web._build_crawl_proxy_config("socks5://")
+
+    # Proxy credential redaction masks passwords before raising errors.
+    redacted = http_mod._redact_proxy_url("http://secretuser:superpass@proxy.local:8080")
+    assert "secretuser" not in redacted and "superpass" not in redacted
+    assert redacted == "http://<redacted>@proxy.local:8080"
 
     # Setting outbound_proxy builds a dedicated proxied client for external URLs.
     monkeypatch.setattr(
@@ -590,3 +674,58 @@ async def test_outbound_proxy_routing_and_required_guard(
     int_client = http_mod.get_external_http_client("http://127.0.0.1:39728/cut")
     assert ext_client is not int_client
     await http_mod.close_agent_http_clients()
+
+
+async def test_greeting_topic_closed_only_pauses_that_topic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chat_id = -1002070287658
+    await greeting_plugin.clear_greeting_forbidden(chat_id)
+    await common.memttlcache.delete(f"greeting:topic_closed:{chat_id}:10")
+    await common.memttlcache.delete(f"greeting:topic_closed:{chat_id}:20")
+    await common.memttlcache.delete(f"join_greeting:{chat_id}:501")
+    await common.memttlcache.delete(f"join_greeting:{chat_id}:502")
+
+    db_chat = SimpleNamespace(chat_config=SimpleNamespace(greeting="Hi $user"))
+    monkeypatch.setattr(database, "get_chat_by_id", AsyncMock(return_value=db_chat))
+
+    chat = SimpleNamespace(id=chat_id, title="Forum", type=ChatType.FORUM, is_forum=True)
+    closed_reply = SimpleNamespace(
+        chat=chat,
+        message_thread_id=10,
+        reply=AsyncMock(side_effect=pyrogram.errors.TopicClosed()),
+    )
+    open_reply = SimpleNamespace(
+        chat=chat,
+        message_thread_id=20,
+        reply=AsyncMock(return_value=None),
+    )
+    client = SimpleNamespace(me=SimpleNamespace(id=999))
+    u1 = SimpleNamespace(id=501, mention=lambda style: "U1")
+    u2 = SimpleNamespace(id=502, mention=lambda style: "U2")
+
+    await greeting_plugin._greet_join_users(
+        client, chat, [u1], reply_to=closed_reply  # type: ignore[arg-type]
+    )
+    # Different open topic in same forum group still sends greeting.
+    await greeting_plugin._greet_join_users(
+        client, chat, [u2], reply_to=open_reply  # type: ignore[arg-type]
+    )
+    assert open_reply.reply.await_count == 1
+    assert await common.memttlcache.get(f"greeting:send_forbidden:{chat_id}") is None
+
+
+def test_en_locale_has_new_bottle_twitter_and_link_parse_keys() -> None:
+    from kmua import i18n
+
+    for key in (
+        "bot.msg.bottle.reply_sender_deactivated",
+        "bot.msg.bottle.reply_sender_unreachable",
+        "bot.msg.bottle.reply_sender_deactivated_saved",
+        "bot.msg.bottle.reply_sender_unreachable_saved",
+        "bot.msg.bottle.throw_dm_hint",
+        "bot.msg.twitter.video_too_large",
+        "bot.msg.link_parse.video",
+    ):
+        val = i18n.t(key, locale="en")
+        assert val != key and val != i18n.t(key, locale="zh-CN")
