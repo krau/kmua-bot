@@ -31,7 +31,7 @@ def _mock_client(handler) -> httpx.AsyncClient:
 
 
 def test_compute_dialogue_affection_delta_covers_all_scenarios() -> None:
-    # 1) Repetitive low-substance scripted teasing (>= 3 turns) -> mild penalty (-3..-6)
+    # 1) Repetitive low-substance scripted teasing (>= 4 turns, sub < 0.06) -> mild penalty (-3..-6)
     delta, cat = compute_dialogue_affection_delta(
         attitude_score=1.457,
         attitude_probabilities={"0": 0.24, "1": 0.10, "2": 0.65, "3": 0.01, "4": 0.00},
@@ -42,13 +42,23 @@ def test_compute_dialogue_affection_delta_covers_all_scenarios() -> None:
     assert cat == "repetitive_spam_penalty"
     assert -6 <= delta <= -3
 
-    # 2) Brief 1-2 turn filler greeting -> neutral 0 (not penalized as spam)
+    # 2) Normal light/short-reply casual chat (sub=0.15, att=2.1) -> neutral 0 (not penalized as spam)
+    delta, cat = compute_dialogue_affection_delta(
+        attitude_score=2.10,
+        attitude_probabilities={"2": 0.88, "3": 0.10},
+        substantive_probability=0.15,
+        manipulation_probability=0.01,
+        turns_count=8,
+    )
+    assert (delta, cat) == (0, "low_substance_neutral")
+
+    # 2b) Brief 1-3 turn ultra-low-substance greeting -> neutral 0 (not penalized as spam)
     delta, cat = compute_dialogue_affection_delta(
         attitude_score=2.0,
         attitude_probabilities={"2": 0.95},
-        substantive_probability=0.10,
+        substantive_probability=0.02,
         manipulation_probability=0.01,
-        turns_count=2,
+        turns_count=3,
     )
     assert (delta, cat) == (0, "low_substance_neutral")
 
@@ -72,12 +82,23 @@ def test_compute_dialogue_affection_delta_covers_all_scenarios() -> None:
         turns_count=4,
     )
     assert cat == "positive_increase"
-    assert 14 <= delta <= 22
+    assert 16 <= delta <= 24
 
-    # 5) Utility Q&A with casual thanks (score=2.50) -> deadzone neutral 0
+    # 4b) Modestly warm substantive chat (score=2.50, sub=0.70) -> gentle positive increase
     delta, cat = compute_dialogue_affection_delta(
         attitude_score=2.50,
         attitude_probabilities={"2": 0.50, "3": 0.49, "4": 0.01},
+        substantive_probability=0.70,
+        manipulation_probability=0.002,
+        turns_count=3,
+    )
+    assert cat == "positive_increase"
+    assert 3 <= delta <= 8
+
+    # 5) Utility Q&A / ordinary chat (score=2.25) -> deadzone neutral 0
+    delta, cat = compute_dialogue_affection_delta(
+        attitude_score=2.25,
+        attitude_probabilities={"2": 0.75, "3": 0.24, "4": 0.01},
         substantive_probability=0.88,
         manipulation_probability=0.002,
         turns_count=2,

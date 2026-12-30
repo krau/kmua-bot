@@ -32,12 +32,12 @@ DEFAULT_CHANNEL_COMMENT_THRESHOLD = 0.5
 DEFAULT_CHANNEL_POLL_THRESHOLD = 0.65
 
 # Dialogue affection evaluation thresholds & delta scaling.
-AFFECTION_POSITIVE_DEADZONE = 2.60
+AFFECTION_POSITIVE_DEADZONE = 2.35
 AFFECTION_NEGATIVE_SCORE_THRESHOLD = 1.45
 AFFECTION_NEGATIVE_PROB_THRESHOLD = 0.55
-AFFECTION_SUBSTANTIVE_THRESHOLD = 0.50
-AFFECTION_REPETITIVE_SPAM_THRESHOLD = 0.25
-AFFECTION_REPETITIVE_MIN_TURNS = 3
+AFFECTION_SUBSTANTIVE_THRESHOLD = 0.35
+AFFECTION_REPETITIVE_SPAM_THRESHOLD = 0.06
+AFFECTION_REPETITIVE_MIN_TURNS = 4
 AFFECTION_MANIPULATION_THRESHOLD = 0.65
 AFFECTION_MAX_POSITIVE_DELTA = 28
 AFFECTION_MAX_NEGATIVE_DELTA = -28
@@ -508,7 +508,7 @@ def compute_dialogue_affection_delta(
             1.0,
         )
         weight = 0.7 + 0.3 * _clamp(substantive_probability, 0.0, 1.0)
-        delta = round((4.0 + 24.0 * intensity) * weight)
+        delta = round((3.0 + 25.0 * intensity) * weight)
         delta = max(1, min(AFFECTION_MAX_POSITIVE_DELTA, delta))
         return delta, "positive_increase"
 
