@@ -225,3 +225,23 @@ def get_reply_target(message: Message) -> Message | None:
     if not is_explicit_reply(message):
         return None
     return message.reply_to_message
+
+
+def forum_thread_id(message: Message | None) -> int | None:
+    """Return the non-General forum topic thread id (> 1) for a message, else None."""
+    if message is None:
+        return None
+    chat = getattr(message, "chat", None)
+    is_forum = bool(
+        chat is not None
+        and (
+            getattr(chat, "type", None) == pyrogram.enums.ChatType.FORUM
+            or getattr(chat, "is_forum", False)
+        )
+    )
+    if not is_forum:
+        return None
+    thread_id = getattr(message, "message_thread_id", None)
+    if isinstance(thread_id, int) and not isinstance(thread_id, bool) and thread_id > 1:
+        return thread_id
+    return None
