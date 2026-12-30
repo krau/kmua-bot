@@ -1140,11 +1140,19 @@ class AgentRunEvent(Base):
 class _PgVectorType(sa.types.UserDefinedType):
     cache_ok = True
 
-    def __init__(self, dims: int = 1024) -> None:
+    def __init__(self, dims: int | None = None) -> None:
         self.dims = dims
 
     def get_col_spec(self, **kw: object) -> str:
-        return f"vector({self.dims})"
+        dims = (
+            self.dims
+            if self.dims is not None
+            else max(
+                1,
+                int(getattr(app_config, "agent_group_memory_embed_dimensions", 1024) or 1024),
+            )
+        )
+        return f"vector({dims})"
 
 
 class GroupMemory(Base):
@@ -1164,7 +1172,7 @@ class GroupMemory(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     content_hash: Mapped[str | None] = mapped_column(String(32), nullable=True)
     embedding: Mapped[bytes | str] = mapped_column(
-        LargeBinary().with_variant(_PgVectorType(1024), "postgresql"),
+        LargeBinary().with_variant(_PgVectorType(), "postgresql"),
         nullable=False,
     )
     memory_type: Mapped[str] = mapped_column(
@@ -1257,3 +1265,101 @@ class UserMemory(Base):
 
     def __repr__(self) -> str:
         return f"<UserMemory(user_id={self.user_id}, turns={self.turn_count})>"
+
+
+class UserMemoryItem(Base):
+    """One long-term episodic, factual, preference, or project memory for a user.
+
+    Complements the compact ``UserMemory`` core card with unbounded searchable
+    long-term recall, ``private`` / ``shared`` visibility isolation, temporal
+    superseding (``superseded_by``), and Ebbinghaus forgetting-curve decay.
+    """
+
+    __tablename__ = "user_memory_items"
+
+    id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, autoincrement=False
+    )
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # One of "episode" | "fact" | "preference" | "project".
+    kind: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="episode",
+        server_default=sa.text("'episode'"),
+    )
+    # "private" (DM only) or "shared" (safe in both DMs and group chats).
+    visibility: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="private",
+        server_default=sa.text("'private'"),
+    )
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_hash: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    embedding: Mapped[bytes | str] = mapped_column(
+        LargeBinary().with_variant(_PgVectorType(), "postgresql"),
+        nullable=False,
+    )
+    happened_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    source_chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    superseded_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    memory_type: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="short_term",
+        server_default=sa.text("'short_term'"),
+    )
+    importance_score: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.5, server_default=sa.text("0.5")
+    )
+    decay_rate: Mapped[float] = mapped_column(
+        Float, nullable=False, default=10.5, server_default=sa.text("10.5")
+    )
+    access_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    review_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_review_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    should_forget: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.text("false")
+    )
+    extra_meta: Mapped[dict | None] = mapped_column("metadata", JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        sa.Index(
+            "ix_user_memory_items_user_active",
+            "user_id",
+            "visibility",
+            "kind",
+            postgresql_where=sa.text(
+                "should_forget IS FALSE AND superseded_by IS NULL"
+            ),
+            sqlite_where=sa.text("should_forget = 0 AND superseded_by IS NULL"),
+        ),
+        sa.Index("ix_user_memory_items_user_id", "user_id"),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<UserMemoryItem(id={self.id}, user_id={self.user_id}, "
+            f"kind={self.kind!r}, vis={self.visibility!r})>"
+        )

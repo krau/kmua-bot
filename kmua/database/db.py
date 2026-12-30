@@ -354,15 +354,17 @@ async def _ensure_pgvector_available(conn: sqlalchemy.ext.asyncio.AsyncConnectio
             await conn.execute(sqlalchemy.text("CREATE EXTENSION IF NOT EXISTS vector"))
         return True
     except Exception as e:
-        if app_config.agent and app_config.agent_group_memory:
+        if app_config.agent and (
+            app_config.agent_group_memory or app_config.agent_user_long_memory
+        ):
             logger.warning(
                 f"pgvector extension is unavailable ({e.__class__.__name__}: {e}); "
-                "install pgvector or disable agent_group_memory"
+                "install pgvector or disable agent_group_memory / agent_user_long_memory"
             )
         else:
             logger.debug(
                 f"pgvector extension not installed ({e.__class__.__name__}), "
-                "skipping group_memories table creation"
+                "skipping vector memory table creation"
             )
         return False
 
@@ -375,7 +377,10 @@ async def init_db() -> None:
             pgvector_ok = await _ensure_pgvector_available(conn)
         if pgvector_ok:
             await conn.run_sync(Base.metadata.create_all)
-            if runtime_config.db_is_postgres:
+            if (
+                runtime_config.db_is_postgres
+                and app_config.agent_group_memory_embed_dimensions <= 2000
+            ):
                 await conn.execute(
                     sqlalchemy.text(
                         "CREATE INDEX IF NOT EXISTS ix_group_memories_embedding_hnsw "
@@ -383,8 +388,9 @@ async def init_db() -> None:
                     )
                 )
         else:
+            vector_tables = {"group_memories", "user_memory_items"}
             tables = [
-                t for t in Base.metadata.sorted_tables if t.name != "group_memories"
+                t for t in Base.metadata.sorted_tables if t.name not in vector_tables
             ]
             await conn.run_sync(
                 lambda sync_conn: Base.metadata.create_all(sync_conn, tables=tables)
