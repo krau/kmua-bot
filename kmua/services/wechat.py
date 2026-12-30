@@ -292,9 +292,9 @@ async def fetch_article(url: str) -> WechatArticle:
         return cached
     if not is_wechat_url(url):
         raise ValueError(f"not a wechat article url: {url!r}")
-    from kmua.common.http import get_shared_http_client
+    from kmua.common.http import get_external_http_client
 
-    client = get_shared_http_client()
+    client = get_external_http_client(url)
     resp = await client.get(
         url,
         timeout=_TIMEOUT,

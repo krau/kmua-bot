@@ -245,7 +245,9 @@ _SECRET_FIELDS: tuple[str, ...] = (
     "aniobjcut_api_key",
     "infographic_api_key",
     "agent_crawl_api_token",
+    "agent_crawl_api_proxy",
     "agent_proxy",
+    "outbound_proxy",
 )
 
 

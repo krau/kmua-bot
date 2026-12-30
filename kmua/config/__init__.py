@@ -319,6 +319,14 @@ class _AppConfig(pydantic.BaseModel):
     # an explicit ``proxy``). Accepts the same URL forms as
     # ``ProviderConfig.proxy``. Example: ``http://127.0.0.1:7890``.
     agent_proxy: str | None = None
+    # Dedicated egress proxy for fetching external / user-supplied URLs
+    # (read, write, tg media URLs, RSS feeds, and external link parsers) so
+    # requests do not expose the server's real IP. Supports http://, https://,
+    # socks5://, socks5h:// (e.g. ``socks5h://127.0.0.1:40000``).
+    outbound_proxy: str | None = None
+    # When True, refuse fetching arbitrary user-supplied URLs (read/write/tg
+    # HTTP fetches, Crawl4AI, RSS) unless an outbound proxy is configured.
+    outbound_proxy_required: bool = False
     # Model specs use the format "provider/model_name" or just "model_name"
     # (bare name uses the "default" provider).
     agent_model: str | None = "default/gpt-4.1"
@@ -446,6 +454,11 @@ class _AppConfig(pydantic.BaseModel):
     # crawl4ai API server for JS-rendered pages (e.g. docker run crawl4ai)
     # if not set, js=True requests will return an error
     agent_crawl_api_url: str | None = None
+    # Optional proxy URL passed to crawl4ai's browser_config.proxy_config.
+    # Falls back to ``outbound_proxy`` when unset; set this separately when
+    # crawl4ai runs in a bridged container and reaches the proxy at a different
+    # address (e.g. ``socks5://host.docker.internal:40000``).
+    agent_crawl_api_proxy: str | None = None
     # crawl4ai >= 0.9 serves an authenticated API: the server must run with
     # CRAWL4AI_API_TOKEN and this must carry the same value. Without a token the
     # server binds its own container loopback, and a published port then accepts

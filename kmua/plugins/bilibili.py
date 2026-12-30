@@ -6,7 +6,7 @@ from pyrogram.enums import ParseMode
 from pyrogram.types import Message
 
 from kmua import common, database, i18n
-from kmua.common.http import get_no_redirect_http_client
+from kmua.common.http import get_outbound_http_client
 from kmua.common.utils import GROUP_CHAT_TYPES
 
 
@@ -32,7 +32,7 @@ async def bililink_convert(client: Client, message: Message):
     b23code = b23link.group().split("/")[-1]
     if not b23code or len(b23code) != 7:
         return
-    http_client = get_no_redirect_http_client()
+    http_client = get_outbound_http_client(follow_redirects=False)
     resp = await http_client.get(
         f"https://b23.tv/{b23code}",
     )

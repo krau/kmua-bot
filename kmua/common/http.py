@@ -7,6 +7,9 @@ instead of creating and tearing down a new connection pool on every call.
 
 from __future__ import annotations
 
+import ipaddress
+from urllib.parse import urlparse
+
 import httpx
 import httpx2
 
@@ -26,8 +29,62 @@ _HTTPX2_POOL_LIMITS = httpx2.Limits(
 # Cache: proxy URL (or "" for direct agent client) -> httpx.AsyncClient / httpx2.AsyncClient
 _clients: dict[str, httpx.AsyncClient] = {}
 _httpx2_clients: dict[str, httpx2.AsyncClient] = {}
+_outbound_clients: dict[tuple[str, bool], httpx.AsyncClient] = {}
 _shared_client: httpx.AsyncClient | None = None
 _no_redirect_client: httpx.AsyncClient | None = None
+
+
+def resolve_outbound_proxy() -> str | None:
+    """Return the configured egress proxy URL for external content fetches, if any."""
+    raw = getattr(app_config, "outbound_proxy", None)
+    if raw:
+        stripped = str(raw).strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _self_hosted_hosts() -> set[str]:
+    """Hostnames of configured internal/self-hosted companion services."""
+    hosts: set[str] = set()
+    for field in (
+        "manyacg_api_url",
+        "aniobjcut_api_url",
+        "infographic_api_url",
+        "btts_api_url",
+        "agent_crawl_api_url",
+        "webapp_url",
+    ):
+        val = getattr(app_config, field, None)
+        if not val:
+            continue
+        try:
+            host = urlparse(str(val)).hostname
+        except Exception:
+            host = None
+        if host:
+            hosts.add(host.lower().rstrip("."))
+    return hosts
+
+
+def is_internal_or_self_hosted_url(url: str) -> bool:
+    """True when *url* targets loopback/private networks or a configured companion service."""
+    try:
+        host = urlparse(url).hostname
+    except Exception:
+        return False
+    if not host:
+        return False
+    lowered = host.lower().rstrip(".")
+    if lowered == "localhost" or lowered.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(lowered)
+    except ValueError:
+        ip = None
+    if ip is not None and not ip.is_global:
+        return True
+    return lowered in _self_hosted_hosts()
 
 
 def _resolve_proxy(provider_proxy: str | None) -> str | None:
@@ -140,15 +197,58 @@ def get_no_redirect_http_client() -> httpx.AsyncClient:
     return _no_redirect_client
 
 
+def get_outbound_http_client(*, follow_redirects: bool = True) -> httpx.AsyncClient:
+    """Return a pooled ``httpx.AsyncClient`` routed through ``outbound_proxy`` when set."""
+    proxy = resolve_outbound_proxy()
+    if proxy is None:
+        return (
+            get_shared_http_client()
+            if follow_redirects
+            else get_no_redirect_http_client()
+        )
+    key = (proxy, follow_redirects)
+    cached = _outbound_clients.get(key)
+    if cached is not None and not cached.is_closed:
+        return cached
+    try:
+        client = httpx.AsyncClient(
+            proxy=proxy,
+            timeout=httpx.Timeout(30.0, connect=10.0),
+            limits=_POOL_LIMITS,
+            follow_redirects=follow_redirects,
+            trust_env=False,
+        )
+    except Exception as exc:  # pragma: no cover - invalid proxy URL
+        raise ValueError(f"Invalid outbound_proxy URL {proxy!r}: {exc}") from exc
+    _outbound_clients[key] = client
+    return client
+
+
+def get_external_http_client(
+    url: str, *, follow_redirects: bool = True
+) -> httpx.AsyncClient:
+    """Route external URLs through ``outbound_proxy`` while keeping internal/self-hosted
+    services direct."""
+    if is_internal_or_self_hosted_url(url):
+        return (
+            get_shared_http_client()
+            if follow_redirects
+            else get_no_redirect_http_client()
+        )
+    return get_outbound_http_client(follow_redirects=follow_redirects)
+
+
 async def close_agent_http_clients() -> None:
     """Close all cached pooled HTTP clients (idempotent)."""
     global _shared_client, _no_redirect_client
     clients: list[httpx.AsyncClient | httpx2.AsyncClient] = [
         *_clients.values(),
         *_httpx2_clients.values(),
+        *_outbound_clients.values(),
     ]
     _clients.clear()
     _httpx2_clients.clear()
+    _outbound_clients.clear()
     if _shared_client is not None:
         clients.append(_shared_client)
         _shared_client = None
@@ -167,6 +267,10 @@ __all__ = [
     "get_agent_direct_http_client",
     "get_agent_http_client",
     "get_agent_httpx2_client",
+    "get_external_http_client",
     "get_no_redirect_http_client",
+    "get_outbound_http_client",
     "get_shared_http_client",
+    "is_internal_or_self_hosted_url",
+    "resolve_outbound_proxy",
 ]

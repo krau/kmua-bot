@@ -453,9 +453,15 @@ async def fetch_feed(
     if last_modified:
         headers["If-Modified-Since"] = last_modified
 
-    from kmua.common.http import get_no_redirect_http_client
+    from kmua.common.http import get_outbound_http_client, resolve_outbound_proxy
+    from kmua.config import app_config
 
-    client = get_no_redirect_http_client()
+    if getattr(app_config, "outbound_proxy_required", False) and not resolve_outbound_proxy():
+        raise ValueError(
+            "Outbound proxy is required (outbound_proxy_required=true) "
+            "but outbound_proxy is not configured."
+        )
+    client = get_outbound_http_client(follow_redirects=False)
     req_timeout = httpx.Timeout(30, connect=10)
     current = url
     content: bytes = b""

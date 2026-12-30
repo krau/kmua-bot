@@ -16,7 +16,8 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from kmua.common.http import get_no_redirect_http_client
+from kmua.common.http import get_outbound_http_client, resolve_outbound_proxy
+from kmua.config import app_config
 
 MAX_REDIRECTS = 5
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024  # 20 MB
@@ -57,6 +58,10 @@ class UnsafeUrlError(ValueError):
     """Raised when a URL fails the SSRF guard."""
 
 
+class OutboundProxyRequiredError(UnsafeUrlError):
+    """Raised when outbound_proxy_required is enabled without an outbound_proxy."""
+
+
 @dataclass(frozen=True, slots=True)
 class SafeDownloadResult:
     """Bytes fetched after the SSRF and size checks, plus response MIME type."""
@@ -71,8 +76,13 @@ async def safe_download(
     timeout: float = 30.0,
 ) -> SafeDownloadResult:
     """Download *url* safely and retain the final response MIME type."""
+    if getattr(app_config, "outbound_proxy_required", False) and not resolve_outbound_proxy():
+        raise OutboundProxyRequiredError(
+            "Outbound proxy is required (outbound_proxy_required=true) "
+            "but outbound_proxy is not configured."
+        )
     current = url
-    client = get_no_redirect_http_client()
+    client = get_outbound_http_client(follow_redirects=False)
     for _ in range(MAX_REDIRECTS + 1):
         if not await asyncio.to_thread(is_safe_web_url, current):
             raise UnsafeUrlError(f"Unsafe URL: {current}")
