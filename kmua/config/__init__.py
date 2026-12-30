@@ -279,6 +279,9 @@ class _AppConfig(pydantic.BaseModel):
     )
     agent_cross_group_memory: bool = False
     agent_group_memory: bool = True
+    # Personal long-term episodic/semantic vector memory (`user_memory_items`).
+    # Reuses group memory's embedding & extraction models when not overridden.
+    agent_user_long_memory: bool = True
     # Group long-term memory settings (stored in kmua's main DB `group_memories` table).
     # Models reuse `agent_providers` ("provider/model" spec) and fall back to
     # `agent_model_small` / `agent_model` and `agent_sticker_embed_model`.

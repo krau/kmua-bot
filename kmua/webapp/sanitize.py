@@ -89,6 +89,7 @@ _PUBLIC_FIELDS: dict[str, tuple[str, ...]] = {
         "agent_whitelist_mode",
         "agent_group_memory",
         "agent_cross_group_memory",
+        "agent_user_long_memory",
         "agent_group_memory_cooldown_seconds",
         "agent_group_memory_max_updates_per_hour",
         "agent_group_memory_idle_min_messages",

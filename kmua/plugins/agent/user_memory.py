@@ -18,6 +18,9 @@ from kmua.plugins.agent import datatype, quota, state, trace
 
 _user_memory_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 _user_memory_locks_lock = asyncio.Lock()
+# Monotonic per-user epoch bumped on clear_user_memory so in-flight background
+# extractions cannot resurrect memories wiped while they were awaiting an LLM.
+_user_clear_epochs: dict[int, int] = {}
 
 _MAX_MEMORY_FACT_CHARS = 500
 _UPDATE_THROTTLE_SECONDS = 300
@@ -34,6 +37,11 @@ async def _get_user_memory_lock(user_id: int) -> asyncio.Lock:
             lock = asyncio.Lock()
             _user_memory_locks[user_id] = lock
         return lock
+
+
+def get_user_clear_epoch(user_id: int) -> int:
+    """Return the current clear generation counter for ``user_id``."""
+    return _user_clear_epochs.get(user_id, 0)
 
 
 def _as_utc_ts(dt: datetime | None) -> float | None:
@@ -123,18 +131,26 @@ async def get_user_memory(
 
 
 async def clear_user_memory(user_id: int) -> bool:
-    """Delete a user's persistent portrait, any legacy cache entry, and buffered turns."""
+    """Delete a user's persistent portrait, long-term memory items, cache, and buffered turns."""
     lock = await _get_user_memory_lock(user_id)
     async with lock:
+        _user_clear_epochs[user_id] = _user_clear_epochs.get(user_id, 0) + 1
         deleted = await database.delete_user_memory_row(user_id)
         await memttlcache.delete(state.memory_key(user_id))
+        items_deleted = 0
+        try:
+            from kmua.plugins.agent.personal_memory import delete_all_user_memory_items
+
+            items_deleted = await delete_all_user_memory_items(user_id)
+        except Exception as e:
+            logger.debug(f"clear_user_memory items cleanup skipped for {user_id}: {e}")
     try:
         from kmua.plugins.agent import memory as memory_plugin
 
         memory_plugin.clear_pending_user_turns(user_id)
     except Exception:
         pass
-    return deleted
+    return deleted or items_deleted > 0
 
 
 async def store_user_memory_fact(
@@ -142,7 +158,7 @@ async def store_user_memory_fact(
 ) -> datatype.UserMemoryProfile:
     """Write one explicit fact into a user's persistent persona portrait.
 
-    Accepts both the 6 canonical portrait fields and legacy field aliases.
+    Accepts both the canonical portrait fields and legacy field aliases.
     List fields append/deduplicate (evicting the oldest item when full); scalar
     fields update cleanly.
     """
@@ -275,7 +291,9 @@ def _build_consolidation_prompt(
         lead
         + "规则:\n"
         "1. 未发生变化的字段填 null（保留原内容）；有变化的字段输出整理去重后的完整内容，用新事实替换过时信息，避免换措辞重复堆积；如旧内容中存在重复或截断的残句，顺手合并改写为精炼完整的表述。\n"
-        f"2. 仅保留长期有价值的印象信息（称呼/身份、性格风格、兴趣习惯、近期动态、与{bot_name}的关系、明确要求记住的备忘），列表每条尽量精炼完整（约 15~60 字），忽略纯寒暄与一次性碎语。\n"
+        f"2. 仅保留长期有价值的核心印象信息（称呼/身份、性格风格、兴趣习惯、长期交互规则 preferences、近期动态 current_focus、待跟进事项 open_loops、与{bot_name}的关系、重要备忘 notes）；列表每条精炼完整（约 15~60 字），忽略纯寒暄与一次性碎语。\n"
+        "   - preferences 专存对方明确表达的回复风格、格式要求、称呼禁忌、语言/工具偏好等长期行为约束，不要被闲聊挤掉；\n"
+        "   - open_loops 专存尚未闭环的近期计划、约定或待跟进事项（尽量带 [YYYY-MM-DD] 日期前缀），已在对话中完成或取消的事项请及时移除。\n"
         f"3. 写法与口吻：用自然的第一人称备忘口吻记录，直接省略主语或用「对方」/昵称指代聊天对象，提及自己时用「{bot_name}」或「我」；严禁出现「用户」「AI」「助手」「机器人」等第三方分析口吻。若旧印象中残留这类第三方表述，顺手改写自然。\n"
         "4. 如果本次对话没有任何值得写入印象的新信息（且旧内容无需整理改写），将 profile_changed 设为 false。\n"
         + affection_rule
@@ -303,9 +321,15 @@ async def update_user_memory(
     have their completed conversation turns reflected in memory and affection.
     """
     has_quota = await quota.can_start(subject)
+    start_epoch = get_user_clear_epoch(user_id)
 
     lock = await _get_user_memory_lock(user_id)
     async with lock:
+        if get_user_clear_epoch(user_id) != start_epoch:
+            logger.debug(
+                f"Skip portrait consolidation for user {user_id}: memory was cleared"
+            )
+            return True
         throttle_key = f"user_memory_update_throttle:{user_id}"
         if await memttlcache.get(throttle_key):
             logger.debug(

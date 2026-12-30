@@ -13,16 +13,19 @@ from kmua.config import app_config
 
 if TYPE_CHECKING:
     from .group_memory import GroupMemoryService
+    from .personal_memory import PersonalMemoryService
 
 # Field limits for the prompt-injected user portrait.
 MEMORY_SCALAR_FIELDS = ("identity", "personality", "relationship")
-MEMORY_LIST_FIELDS = ("interests", "current_focus", "notes")
-MEMORY_PUBLIC_FIELDS = ("personality", "interests", "relationship")
+MEMORY_LIST_FIELDS = ("interests", "current_focus", "preferences", "open_loops", "notes")
+MEMORY_PUBLIC_FIELDS = ("personality", "interests", "relationship", "preferences")
 MEMORY_ALL_FIELDS = (
     "identity",
     "personality",
     "interests",
     "current_focus",
+    "preferences",
+    "open_loops",
     "relationship",
     "notes",
 )
@@ -34,12 +37,14 @@ _SCALAR_MAX_CHARS: dict[str, int] = {
 _LIST_MAX_ITEMS: dict[str, int] = {
     "interests": 6,
     "current_focus": 4,
+    "preferences": 6,
+    "open_loops": 5,
     "notes": 6,
 }
 _LIST_ITEM_MAX_CHARS = 180
 _BOUNDARY_CHARS = ("。", "！", "？", "；", ";", "，", ",", "、", " ", "\n")
 
-# Maps pre-refactor 10-field ChatMemoryy names to the 6-field UserMemoryProfile.
+# Maps pre-refactor legacy field names and friendly aliases to canonical UserMemoryProfile fields.
 LEGACY_MEMORY_FIELD_MAP: dict[str, str] = {
     "disposition": "personality",
     "interests": "interests",
@@ -51,6 +56,10 @@ LEGACY_MEMORY_FIELD_MAP: dict[str, str] = {
     "attitudes_to_you": "relationship",
     "experiences_with_you": "relationship",
     "extra_info": "notes",
+    "rules": "preferences",
+    "pref": "preferences",
+    "loops": "open_loops",
+    "todos": "open_loops",
 }
 
 
@@ -119,9 +128,10 @@ def _clean_list(value: Any, max_items: int) -> list[str]:
 class UserMemoryProfile(BaseModel):
     """Compact, persistent user persona portrait injected at conversation start.
 
-    Public fields (`personality`, `interests`, `relationship`) are safe to
-    surface in group chats; private fields (`identity`, `current_focus`,
-    `notes`) are restricted to private chats with the user themselves.
+    Public fields (`personality`, `interests`, `preferences`, `relationship`)
+    are safe to surface in group chats; private fields (`identity`,
+    `current_focus`, `open_loops`, `notes`) are restricted to private chats
+    with the user themselves.
     """
 
     identity: str | None = Field(
@@ -140,6 +150,14 @@ class UserMemoryProfile(BaseModel):
         default_factory=list,
         description="近期正在做的事、目标或烦恼（随时间更新，最多 4 条）",
     )
+    preferences: list[str] = Field(
+        default_factory=list,
+        description="用户明确表达的长期交互规则、回复格式/风格偏好与禁忌（最多 6 条）",
+    )
+    open_loops: list[str] = Field(
+        default_factory=list,
+        description="尚未闭环的待跟进事项、计划或约定，尽量带日期前缀（如 [2026-12-31] ...，最多 5 条）",
+    )
     relationship: str | None = Field(
         default=None,
         description="对 AI 助手的态度、共同经历或相处的默契/梗",
@@ -155,7 +173,9 @@ class UserMemoryProfile(BaseModel):
         max_chars = _SCALAR_MAX_CHARS.get(info.field_name, 220)
         return _clean_scalar(v, max_chars)
 
-    @field_validator("interests", "current_focus", "notes", mode="before")
+    @field_validator(
+        "interests", "current_focus", "preferences", "open_loops", "notes", mode="before"
+    )
     @classmethod
     def _normalize_list(cls, v: Any, info: Any) -> list[str]:
         max_items = _LIST_MAX_ITEMS.get(info.field_name, 6)
@@ -168,6 +188,8 @@ class UserMemoryProfile(BaseModel):
                 self.personality,
                 self.interests,
                 self.current_focus,
+                self.preferences,
+                self.open_loops,
                 self.relationship,
                 self.notes,
             )
@@ -190,6 +212,7 @@ class UserMemoryProfile(BaseModel):
             (
                 ("personality", "性格与风格"),
                 ("interests", "兴趣习惯"),
+                ("preferences", "交互偏好"),
                 ("relationship", rel_label),
             )
             if is_group_chat
@@ -197,7 +220,9 @@ class UserMemoryProfile(BaseModel):
                 ("identity", "身份称呼"),
                 ("personality", "性格与风格"),
                 ("interests", "兴趣习惯"),
+                ("preferences", "交互规则与偏好"),
                 ("current_focus", "近期动态"),
+                ("open_loops", "待跟进事项"),
                 ("relationship", rel_label),
                 ("notes", "重要备忘"),
             )
@@ -278,6 +303,18 @@ class UserMemoryProfile(BaseModel):
             + _items("worries", split_clauses=True),
             _LIST_MAX_ITEMS["current_focus"],
         )
+        preferences = _clean_list(
+            _items("preferences", split_clauses=True)
+            + _items("rules", split_clauses=True)
+            + _items("pref", split_clauses=True),
+            _LIST_MAX_ITEMS["preferences"],
+        )
+        open_loops = _clean_list(
+            _items("open_loops", split_clauses=True)
+            + _items("loops", split_clauses=True)
+            + _items("todos", split_clauses=True),
+            _LIST_MAX_ITEMS["open_loops"],
+        )
         notes = _clean_list(
             _items("notes", split_clauses=True) + _items("extra_info", split_clauses=True),
             _LIST_MAX_ITEMS["notes"],
@@ -287,6 +324,8 @@ class UserMemoryProfile(BaseModel):
             personality=personality,
             interests=interests,
             current_focus=current_focus,
+            preferences=preferences,
+            open_loops=open_loops,
             relationship=relationship,
             notes=notes,
         )
@@ -340,6 +379,14 @@ class UserMemoryResult(BaseModel):
     current_focus: list[str] | None = Field(
         default=None,
         description="更新后的近期动态/目标/烦恼列表（最多 4 条，替换过时项）；无变化填 null",
+    )
+    preferences: list[str] | None = Field(
+        default=None,
+        description="更新后的长期交互规则与回复偏好列表（如风格、格式、称呼禁忌、常用工具，最多 6 条）；无变化填 null",
+    )
+    open_loops: list[str] | None = Field(
+        default=None,
+        description="更新后的未闭环待跟进事项/计划/约定列表（尽量带 [YYYY-MM-DD] 前缀，已完成项务必移除，最多 5 条）；无变化填 null",
     )
     relationship: str | None = Field(
         default=None,
@@ -452,6 +499,7 @@ class ContextDeps:
     message: Message
     instructions: str = ""
     powermemory: "GroupMemoryService | None" = None
+    personal_memory: "PersonalMemoryService | None" = None
     multimodal_model: Any | None = None
     history: list[ModelMessage] = field(default_factory=list)
     tools_called_this_turn: set[str] = field(default_factory=set)
