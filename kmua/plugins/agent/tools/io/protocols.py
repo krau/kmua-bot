@@ -119,6 +119,18 @@ async def _memory_enabled(ctx: RunContext[datatype.ContextDeps]) -> bool:
         return False
 
 
+def _personal_memory_enabled(ctx: RunContext[datatype.ContextDeps]) -> bool:
+    """Personal long-term memory vault usable for the current user."""
+    if ctx.deps.is_scheduled_run:
+        return False
+    pm = getattr(ctx.deps, "personal_memory", None)
+    return bool(
+        app_config.agent_user_long_memory
+        and pm is not None
+        and getattr(pm, "is_ready", False)
+    )
+
+
 def _require(protocol: str, deps: datatype.ContextDeps) -> str | None:
     """Return an error message when a protocol is disabled, else None."""
     if protocol == "kmua://" and not app_config.agent_code_awareness:

@@ -20,7 +20,7 @@ from .media import (
     _tme_message_parts,
     _transcribe_media_tool_return,
 )
-from .profile import _delete_user_memory, _write_user_memory
+from .profile import _delete_user_memory, _search_user_memory, _write_user_memory
 from .protocols import _require, _split_target
 from .sessions import _list_sessions, _search_sessions
 from .targets import _sandbox_target, _session_key, _write_persisted, read_bytes
@@ -129,9 +129,10 @@ async def write(
     - memory://               — store content as a fact about this group in its
         long-term memory
     - user://current/memory[/<field>] — store one concise fact (max 500
-        characters) into the current user's persistent persona portrait; field
-        defaults to notes (choices: identity, personality, interests,
-        current_focus, relationship, notes).
+        characters) into the current user's core portrait (identity,
+        personality, interests, preferences, current_focus, open_loops,
+        relationship, notes; defaults to notes) or long-term episodic vault
+        (episode, fact, preference, project).
 
     content can be plain text or a reference to another target whose content
     is used as the payload — e.g. work://notes/hello.html (workspace file) or
@@ -331,6 +332,7 @@ async def search(
     - chat://           — messages in the current group
     - session://        — past conversations with the current user across all chats (private chat only)
     - memory://         — the group's long-term memory (semantic search)
+    - user://current/memory[?kind=episode|fact|preference|project] — semantic search over the current user's personal long-term memory (past episodes, projects, facts, preferences not covered by the brief core profile)
 
     query must be at least 2 characters; max_results 1-50.
     """
@@ -391,6 +393,10 @@ async def search(
                 max_results=max_results,
                 use_regex=use_regex,
                 case_sensitive=case_sensitive,
+            )
+        if protocol == "user://":
+            return await _search_user_memory(
+                ctx, rest, query, max_results=max_results
             )
         memories = await chat.search_group_memory(ctx, query)
         if not memories:
@@ -474,7 +480,7 @@ async def delete(
     - persist://report.txt    — remove a file from the persisted set (chat message stays)
     - sandbox://tmp.txt       — delete a file from the sandbox
     - chat://message/<id>     — delete a message in this chat (groups: own messages only; private chats: own or the other user's messages)
-    - user://current/memory[/<field>][?match=<keyword>] — remove/clear facts from the current user's personal portrait memory
+    - user://current/memory[/<field>][?match=<keyword>] — remove/clear facts from the current user's core portrait (or user://current/memory/item/<id> / user://current/memory/items?match=<kw> for long-term vault items)
     """
     try:
         protocol, rest = _split_target(path)

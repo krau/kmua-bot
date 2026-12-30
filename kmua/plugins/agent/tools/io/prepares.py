@@ -14,6 +14,7 @@ from .protocols import (
     _is_group_chat,
     _kmua_enabled,
     _memory_enabled,
+    _personal_memory_enabled,
     _sandbox_enabled,
     _session_history_enabled,
     _web_fetch_enabled,
@@ -117,6 +118,7 @@ async def prepare_search(
             "chat://": await _chat_search_enabled(ctx),
             "session://": _session_history_enabled(ctx.deps),
             "memory://": await _memory_enabled(ctx),
+            "user://": _personal_memory_enabled(ctx),
         },
     )
 

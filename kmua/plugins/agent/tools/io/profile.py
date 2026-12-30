@@ -480,7 +480,10 @@ async def _download_avatar(
 
 
 async def _resolve_current_memory_user_id(
-    ctx: RunContext[datatype.ContextDeps], target: int | str
+    ctx: RunContext[datatype.ContextDeps],
+    target: int | str,
+    *,
+    action: str = "modified",
 ) -> int:
     if isinstance(target, str):
         chat = await _load_user(ctx, target)
@@ -491,25 +494,185 @@ async def _resolve_current_memory_user_id(
     if target_id <= 0:
         raise ValueError("user:// memory targets must be users, not chats.")
     if target_id != ctx.deps.user_id:
-        raise ValueError("Only the current user's memory can be modified.")
+        raise ValueError(f"Only the current user's memory can be {action}.")
     return target_id
+
+
+_VAULT_WRITE_KINDS = frozenset({"episode", "fact", "preference", "project"})
 
 
 async def _write_user_memory(
     ctx: RunContext[datatype.ContextDeps], rest: str, content: str
 ) -> str:
-    """Store one fact in the current user's persistent persona portrait."""
+    """Store one fact into the current user's core card or long-term memory vault."""
+    if ctx.deps.is_scheduled_run:
+        return "Error: Modifying user memory is disabled during scheduled runs."
+    parsed = urlsplit(rest)
+    parts = [part for part in parsed.path.split("/") if part]
+    if (
+        not parsed.query
+        and not parsed.fragment
+        and len(parts) == 3
+        and parts[1] == "memory"
+        and parts[2].strip().lower() in _VAULT_WRITE_KINDS
+    ):
+        kind = parts[2].strip().lower()
+        target = _resolve_user_token(parts[0], ctx.deps.user_id)
+        target_id = await _resolve_current_memory_user_id(
+            ctx, target, action="modified"
+        )
+        pm = getattr(ctx.deps, "personal_memory", None)
+        if (
+            app_config.agent_user_long_memory
+            and pm is not None
+            and getattr(pm, "is_ready", False)
+        ):
+            vis = "shared" if ctx.deps.is_group_chat else "private"
+            item_id = await pm.add_direct(
+                user_id=target_id,
+                content=content,
+                kind=kind,
+                visibility=vis,
+                source_chat_id=ctx.deps.chat_id,
+            )
+            return f"Stored personal {kind} memory (#{item_id}, visibility={vis})"
+        fallback_field = "preferences" if kind == "preference" else "notes"
+        await store_user_memory_fact(target_id, fallback_field, content)
+        return f"Stored in user memory [{fallback_field}] (long-term vault unavailable)"
+
     target, field, _ = _user_memory_target(rest, ctx.deps.user_id, allow_match=False)
-    target_id = await _resolve_current_memory_user_id(ctx, target)
+    target_id = await _resolve_current_memory_user_id(ctx, target, action="modified")
     canonical = field or "notes"
     await store_user_memory_fact(target_id, canonical, content)
     return f"Stored in user memory [{canonical}]"
 
 
+async def _search_user_memory(
+    ctx: RunContext[datatype.ContextDeps],
+    rest: str,
+    query: str,
+    *,
+    max_results: int = 5,
+) -> str:
+    """Semantic search over the current user's personal long-term memory vault."""
+    if ctx.deps.is_scheduled_run:
+        return "Error: Personal memory search is disabled during scheduled runs."
+    parsed = urlsplit(rest)
+    if parsed.fragment:
+        raise ValueError("user:// memory search takes no URL fragment.")
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) != 2 or parts[1] != "memory":
+        raise ValueError(
+            "Invalid user:// search path; use user://current/memory[?kind=episode|fact|preference|project]."
+        )
+    target = _resolve_user_token(parts[0], ctx.deps.user_id)
+    target_id = await _resolve_current_memory_user_id(ctx, target, action="accessed")
+
+    kind: str | None = None
+    if parsed.query:
+        qs = parse_qs(parsed.query)
+        unknown = set(qs) - {"kind"}
+        if unknown:
+            raise ValueError(
+                f"Unknown query parameter(s): {', '.join(sorted(unknown))}; supported: kind."
+            )
+        vals = qs.get("kind") or []
+        if vals:
+            cand = vals[0].strip().lower()
+            if cand not in ("episode", "fact", "preference", "project"):
+                raise ValueError(
+                    f"Unknown memory kind {cand!r}; expected episode, fact, preference, or project."
+                )
+            kind = cand
+
+    pm = getattr(ctx.deps, "personal_memory", None)
+    if (
+        not app_config.agent_user_long_memory
+        or pm is None
+        or not getattr(pm, "is_ready", False)
+    ):
+        return "Personal long-term memory search is not available."
+
+    hits = await pm.search(
+        user_id=target_id,
+        query=query,
+        is_group_chat=ctx.deps.is_group_chat,
+        limit=min(max_results, 10),
+        kind=kind,
+    )
+    if not hits:
+        return "No matching personal memories found."
+    return "\n".join(f"- {h.format_line()}" for h in hits)
+
+
 async def _delete_user_memory(ctx: RunContext[datatype.ContextDeps], rest: str) -> str:
-    """Delete part or all of the current user's persistent persona portrait."""
+    """Delete part or all of the current user's core portrait or long-term vault items."""
+    if ctx.deps.is_scheduled_run:
+        return "Error: Deleting user memory is disabled during scheduled runs."
+    if getattr(ctx.deps, "is_proactive_run", False):
+        return "Error: Deleting user memory is disabled during proactive check-ins."
+    parsed = urlsplit(rest)
+    if parsed.fragment:
+        raise ValueError("user:// memory targets take no URL fragment.")
+    parts = [part for part in parsed.path.split("/") if part]
+    # Support deleting a single long-term item: user://current/memory/item/<id>
+    if len(parts) == 4 and parts[1] == "memory" and parts[2] == "item":
+        if parsed.query:
+            raise ValueError("user://current/memory/item/<id> takes no query parameters.")
+        target = _resolve_user_token(parts[0], ctx.deps.user_id)
+        target_id = await _resolve_current_memory_user_id(
+            ctx, target, action="modified"
+        )
+        if not parts[3].isdigit():
+            raise ValueError(f"Invalid personal memory item id {parts[3]!r}.")
+        item_id = int(parts[3])
+        pm = getattr(ctx.deps, "personal_memory", None)
+        if (
+            not app_config.agent_user_long_memory
+            or pm is None
+            or not getattr(pm, "is_ready", False)
+        ):
+            return "Personal long-term memory vault is not available."
+        deleted = await pm.delete_item(target_id, item_id)
+        return (
+            f"Deleted personal memory item #{item_id}."
+            if deleted
+            else f"No personal memory item #{item_id} found."
+        )
+    # Support keyword delete in vault: user://current/memory/items?match=<keyword>
+    if len(parts) == 3 and parts[1] == "memory" and parts[2] == "items":
+        target = _resolve_user_token(parts[0], ctx.deps.user_id)
+        target_id = await _resolve_current_memory_user_id(
+            ctx, target, action="modified"
+        )
+        qs = parse_qs(parsed.query) if parsed.query else {}
+        unknown = set(qs) - {"match"}
+        if unknown:
+            raise ValueError(
+                f"Unknown query parameter(s): {', '.join(sorted(unknown))}; supported: match."
+            )
+        vals = qs.get("match") or []
+        match = vals[0].strip() if vals else ""
+        if not match:
+            raise ValueError(
+                "Specify ?match=<keyword> when deleting vault items, e.g. user://current/memory/items?match=..."
+            )
+        pm = getattr(ctx.deps, "personal_memory", None)
+        if (
+            not app_config.agent_user_long_memory
+            or pm is None
+            or not getattr(pm, "is_ready", False)
+        ):
+            return "Personal long-term memory vault is not available."
+        removed = await pm.delete_matching(target_id, match)
+        return (
+            f"Removed {removed} personal memory item(s) matching {match!r}."
+            if removed
+            else f"No personal memory items matching {match!r}."
+        )
+
     target, field, match = _user_memory_target(rest, ctx.deps.user_id, allow_match=True)
-    target_id = await _resolve_current_memory_user_id(ctx, target)
+    target_id = await _resolve_current_memory_user_id(ctx, target, action="modified")
     if match is not None and field is None:
         raise ValueError(
             "Specify a field when using ?match=<keyword>, e.g. user://current/memory/notes?match=..."
@@ -555,4 +718,9 @@ async def _read_user(
     )
 
 
-__all__ = ["_delete_user_memory", "_read_user", "_write_user_memory"]
+__all__ = [
+    "_delete_user_memory",
+    "_read_user",
+    "_search_user_memory",
+    "_write_user_memory",
+]

@@ -232,8 +232,8 @@ def _history_near_compaction_limit(history: list[ModelMessage]) -> bool:
     )
 
 
-def _get_runtime_pipeline() -> tuple[Any, Any, Any, Any, Any, Any]:
-    """Return `(client, agent, model, multimodal_model, powermemory, run_registered)`."""
+def _get_runtime_pipeline() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+    """Return `(client, agent, model, multimodal_model, powermemory, personal_memory, run_registered)`."""
     from kmua.bot.client import client
     from kmua.plugins.agent import agent as agent_module
 
@@ -243,6 +243,7 @@ def _get_runtime_pipeline() -> tuple[Any, Any, Any, Any, Any, Any]:
         agent_module.model,
         agent_module.multimodal_model,
         agent_module.powermemory,
+        agent_module.personal_memory,
         agent_module._run_registered,
     )
 
@@ -407,6 +408,7 @@ async def _run_proactive_check(
                         main_model,
                         mm_model,
                         powermemory,
+                        personal_mem,
                         run_registered,
                     ) = _get_runtime_pipeline()
                     if main_agent is None or main_model is None:
@@ -457,6 +459,7 @@ async def _run_proactive_check(
                         client=client,
                         instructions=instructions,
                         powermemory=powermemory,
+                        personal_memory=personal_mem,
                         history=list(history),
                         is_scheduled_run=False,
                         is_proactive_run=True,

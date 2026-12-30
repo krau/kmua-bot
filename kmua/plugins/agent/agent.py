@@ -65,6 +65,7 @@ powermemory = None
 powermemory_ready = False
 
 from .group_memory import GroupMemoryConfig, GroupMemoryService
+from .personal_memory import PersonalMemoryConfig, PersonalMemoryService
 
 _group_memory_cfg = GroupMemoryConfig.from_app_config()
 if _group_memory_cfg is not None:
@@ -84,6 +85,24 @@ if _group_memory_cfg is not None:
             )
 
     common.spawn(_init_powermem(), name="group-memory-init")
+
+personal_memory: PersonalMemoryService | None = None
+_personal_memory_cfg = PersonalMemoryConfig.from_app_config()
+if _personal_memory_cfg is not None:
+    personal_memory = PersonalMemoryService(_personal_memory_cfg)
+
+    async def _init_personal_mem():
+        assert personal_memory is not None
+        ok = await personal_memory.initialize()
+        if ok:
+            logger.info("personal long-term memory initialized successfully (main DB)")
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        common.spawn(_init_personal_mem(), name="personal-memory-init")
 
 
 _bot_user_wake_locks: dict[int, asyncio.Lock] = {}
@@ -251,6 +270,14 @@ async def _clear_conversation_session(
     an anonymous admin posts with the group itself as sender, so the two ids
     are equal inside a group."""
     proactive.cancel_proactive(chat_id, user_id, reset_count=True)
+    # Archive any buffered dialogue turns into long-term memory before wiping
+    # short-term conversation history so /forget does not erase episodic memory.
+    try:
+        from kmua.plugins.agent import memory as memory_plugin
+
+        await memory_plugin.flush_user_dialogue_turns(user_id, chat_id=chat_id)
+    except Exception:
+        pass
     await common.memttlcache.delete(state.history_key(chat_id, user_id))
     await state.clear_conversation_session(chat_id, user_id)
     await common.memttlcache.delete(state.prompt_coverage_key(chat_id, user_id))
@@ -477,6 +504,7 @@ if app_config.agent and app_config.agent_model:
                         client=client,
                         instructions=instructions,
                         powermemory=powermemory,
+                        personal_memory=personal_memory,
                         history=history,
                     ),
                     multimodal_model=multimodal_model,
@@ -1237,6 +1265,11 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
         coverage: state.PromptCoverage | None = await common.memttlcache.get(
             state.prompt_coverage_key(chat.id, user.id)
         )
+        user_message_text = message.text or message.caption or ""
+        if user_message_text:
+            logger.debug(
+                f"User {user.id} wake agent in Chat {chat.id}: {user_message_text}"
+            )
         user_prompt, _, prompt_media_meta = await get_input_prompt(
             client,
             message,
@@ -1250,11 +1283,6 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
             logger.info(
                 f"User {user.id} has {len(stale_steering)} queued message(s) "
                 f"from before, folded into this turn in chat {chat.id}"
-            )
-        user_message_text = message.text or message.caption or ""
-        if user_message_text:
-            logger.debug(
-                f"User {user.id} wake agent in Chat {chat.id}: {user_message_text}"
             )
         await utils.cache_user_image(message, chat_id, user.id)
         # Interjections arriving mid-run are delivered by the pending-message
@@ -1278,6 +1306,7 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
                     client=client,
                     instructions=instructions,
                     powermemory=powermemory,
+                    personal_memory=personal_memory,
                     history=history,
                 ),  # type: ignore
                 multimodal_model=multimodal_model,

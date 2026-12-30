@@ -23,6 +23,7 @@ from kmua.plugins.agent.runner import (
     run_agent,
 )
 
+from . import agent as agent_module
 from .agent import (
     _queue_interjection,
     _run_registered,
@@ -404,6 +405,7 @@ Bot回复: {bot_full_output}
             history=history,
             is_group_chat=chat.type in GROUP_CHAT_TYPES,
         )
+        active_personal_memory = agent_module.personal_memory
         follow_up_prompt, _, _ = await get_input_prompt(
             client, message, include_nearby=0, ctx=None
         )
@@ -438,6 +440,7 @@ Bot回复: {bot_full_output}
                     client=client,
                     instructions=instructions,
                     powermemory=powermemory,
+                    personal_memory=active_personal_memory,
                     history=history,
                 ),
                 multimodal_model=multimodal_model,

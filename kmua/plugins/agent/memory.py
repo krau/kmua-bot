@@ -39,6 +39,12 @@ def _get_powermemory():
 
     return agent_module.powermemory
 
+
+def _get_personal_memory():
+    from . import agent as agent_module
+
+    return agent_module.personal_memory
+
 # Paired user<->assistant dialogue trigger parameters for personal portrait memory.
 _USER_MEMORY_TURN_TRIGGER = 20
 _USER_MEMORY_IDLE_MIN_TURNS = 5
@@ -372,6 +378,57 @@ async def _run_dialogue_memory_update(
                     turns_count=len(batch),
                     update_affection=not outcome.affection_settled,
                 )
+                # Also extract dated episodic/factual/project items into the
+                # unbounded personal long-term vector vault once portrait update
+                # succeeded (so throttled/timed-out retries never double-extract).
+                personal_mem = _get_personal_memory()
+                if (
+                    updated
+                    and app_config.agent_user_long_memory
+                    and personal_mem is not None
+                    and getattr(personal_mem, "is_ready", False)
+                ):
+                    try:
+                        has_group_only = all(t.is_group for t in batch)
+                        distinct_chats = {t.chat_id for t in batch}
+                        batch_source_chat_id = (
+                            next(iter(distinct_chats))
+                            if len(distinct_chats) == 1
+                            else None
+                        )
+                        coro = personal_mem.extract_and_store(
+                            user_id=user_id,
+                            dialogue_text=formatted,
+                            is_group_chat=has_group_only,
+                            source_chat_id=batch_source_chat_id,
+                        )
+                        timeout = app_config.agent_model_timeout
+                        vault_res = (
+                            await asyncio.wait_for(coro, timeout=timeout)
+                            if timeout > 0
+                            else await coro
+                        )
+                        if vault_res.usage is not None and vault_res.usage.requests > 0:
+                            if await quota.can_start(subject):
+                                await quota.settle(subject, vault_res.usage)
+                            else:
+                                await quota.record_usage_only(subject, vault_res.usage)
+                        if (
+                            vault_res.added
+                            or vault_res.updated
+                            or vault_res.superseded
+                            or vault_res.deleted
+                        ):
+                            logger.info(
+                                f"Personal memory vault updated for user {user_id}: "
+                                f"+{vault_res.added} ~{vault_res.updated} "
+                                f"^{vault_res.superseded} -{vault_res.deleted}"
+                            )
+                    except Exception as vault_err:
+                        logger.warning(
+                            f"Personal memory vault extraction failed for user {user_id}: "
+                            f"{vault_err.__class__.__name__}: {vault_err}"
+                        )
                 if updated or affection_already_settled:
                     await memttlcache.set(
                         cooldown_key, True, ttl=_USER_MEMORY_COOLDOWN_SECONDS
@@ -405,9 +462,16 @@ async def _run_dialogue_memory_update(
         _dialogue_memory_inflight.discard(user_id)
 
 
-async def flush_user_dialogue_turns(user_id: int) -> bool:
-    """Attempt to dispatch buffered dialogue turns for `user_id` to `memory_agent`."""
-    _cancel_idle_timer(user_id)
+async def flush_user_dialogue_turns(
+    user_id: int, *, chat_id: int | None = None
+) -> bool:
+    """Attempt to dispatch buffered dialogue turns for `user_id` to `memory_agent`.
+
+    When ``chat_id`` is given (e.g. before ``/forget`` in one chat), only turns
+    from that chat are popped and flushed so buffered turns from other chats
+    stay intact. Existing idle timers are preserved whenever cooldown or an
+    in-flight update defers the flush.
+    """
     if _get_memory_agent() is None:
         return False
     if user_id in _dialogue_memory_inflight:
@@ -415,16 +479,35 @@ async def flush_user_dialogue_turns(user_id: int) -> bool:
     buf = _dialogue_turns_buf.get(user_id)
     if not buf:
         return False
-    subject = _dialogue_last_subject.get(user_id)
-    if subject is None:
-        return False
+
+    if chat_id is not None:
+        matching = [t for t in buf if t.chat_id == chat_id]
+        if not matching:
+            return False
+        remaining = [t for t in buf if t.chat_id != chat_id]
+        subject = quota.Subject(
+            user_id=user_id,
+            chat_id=chat_id,
+            in_group=matching[-1].is_group,
+        )
+    else:
+        matching = list(buf)
+        remaining = []
+        subject = _dialogue_last_subject.get(user_id)
+        if subject is None:
+            return False
 
     cooldown_key = state.agent_memory_update_key(user_id)
     if await memttlcache.get(cooldown_key):
         return False
 
-    batch = list(buf[-_USER_MEMORY_MAX_BUFFERED_TURNS:])
-    buf.clear()
+    if not remaining:
+        _cancel_idle_timer(user_id)
+    batch = list(matching[-_USER_MEMORY_MAX_BUFFERED_TURNS:])
+    if remaining:
+        buf[:] = remaining
+    else:
+        buf.clear()
     _dialogue_memory_inflight.add(user_id)
     common.spawn(
         _run_dialogue_memory_update(user_id, batch, subject, cooldown_key),
