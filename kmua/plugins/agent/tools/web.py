@@ -241,11 +241,13 @@ def _resolve_crawl_proxy() -> str | None:
 def _build_crawl_proxy_config(proxy_url: str) -> dict[str, str]:
     """Convert an HTTP/SOCKS5 proxy URL into Crawl4AI's `browser_config.proxy_config`."""
     parsed = urlparse(proxy_url)
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError("Invalid proxy URL: missing host")
     scheme = (parsed.scheme or "http").lower()
     if scheme == "socks5h":
         # Chromium resolves DNS remotely over socks5:// and rejects socks5h://.
         scheme = "socks5"
-    host = parsed.hostname or ""
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     server = f"{scheme}://{host}"
@@ -265,10 +267,7 @@ async def _fetch_crawl_api(url: str) -> WebFetchResult:
         return WebFetchResult(
             success=False,
             url=url,
-            error=(
-                "Outbound proxy is required (outbound_proxy_required=true) "
-                "but neither agent_crawl_api_proxy nor outbound_proxy is configured"
-            ),
+            error="External web fetch is disabled because no outbound proxy is configured",
         )
     if not await asyncio.to_thread(is_safe_web_url, url):
         return WebFetchResult(
@@ -283,7 +282,14 @@ async def _fetch_crawl_api(url: str) -> WebFetchResult:
 
     browser_config: dict[str, Any] = {"headless": True}
     if crawl_proxy:
-        browser_config["proxy_config"] = _build_crawl_proxy_config(crawl_proxy)
+        try:
+            browser_config["proxy_config"] = _build_crawl_proxy_config(crawl_proxy)
+        except ValueError:
+            return WebFetchResult(
+                success=False,
+                url=url,
+                error="External web fetch is unavailable due to an invalid proxy configuration",
+            )
 
     payload: dict[str, Any] = {
         "urls": [url],

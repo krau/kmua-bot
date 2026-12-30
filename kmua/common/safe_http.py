@@ -78,8 +78,7 @@ async def safe_download(
     """Download *url* safely and retain the final response MIME type."""
     if getattr(app_config, "outbound_proxy_required", False) and not resolve_outbound_proxy():
         raise OutboundProxyRequiredError(
-            "Outbound proxy is required (outbound_proxy_required=true) "
-            "but outbound_proxy is not configured."
+            "External web download is disabled because no outbound proxy is configured."
         )
     current = url
     client = get_outbound_http_client(follow_redirects=False)

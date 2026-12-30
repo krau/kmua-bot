@@ -87,6 +87,22 @@ def is_internal_or_self_hosted_url(url: str) -> bool:
     return lowered in _self_hosted_hosts()
 
 
+def _redact_proxy_url(proxy: str) -> str:
+    """Strip credentials from a proxy URL before including it in errors or logs."""
+    try:
+        parsed = urlparse(proxy)
+    except Exception:
+        return "<redacted>"
+    if not parsed.scheme or not parsed.hostname:
+        return "<redacted>"
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    auth = "<redacted>@" if (parsed.username is not None or parsed.password is not None) else ""
+    return f"{parsed.scheme}://{auth}{host}{port}"
+
+
 def _resolve_proxy(provider_proxy: str | None) -> str | None:
     """Return the effective proxy URL for the current call.
 
@@ -129,7 +145,9 @@ def get_agent_http_client(
             trust_env=True,
         )
     except Exception as exc:  # pragma: no cover - invalid proxy URL
-        raise ValueError(f"Invalid proxy URL {proxy!r}: {exc}") from exc
+        raise ValueError(
+            f"Invalid proxy URL {_redact_proxy_url(proxy)!r}: {exc.__class__.__name__}"
+        ) from None
 
     _clients[proxy] = client
     return client
@@ -166,7 +184,9 @@ def get_agent_httpx2_client(
             trust_env=True,
         )
     except Exception as exc:  # pragma: no cover - invalid proxy URL
-        raise ValueError(f"Invalid proxy URL {proxy!r}: {exc}") from exc
+        raise ValueError(
+            f"Invalid proxy URL {_redact_proxy_url(proxy)!r}: {exc.__class__.__name__}"
+        ) from None
     _httpx2_clients[key] = client
     return client
 
@@ -219,7 +239,10 @@ def get_outbound_http_client(*, follow_redirects: bool = True) -> httpx.AsyncCli
             trust_env=False,
         )
     except Exception as exc:  # pragma: no cover - invalid proxy URL
-        raise ValueError(f"Invalid outbound_proxy URL {proxy!r}: {exc}") from exc
+        raise ValueError(
+            f"Invalid outbound_proxy URL {_redact_proxy_url(proxy)!r}: "
+            f"{exc.__class__.__name__}"
+        ) from None
     _outbound_clients[key] = client
     return client
 
