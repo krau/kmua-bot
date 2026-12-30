@@ -1,18 +1,85 @@
 import asyncio
+import html
 import io
+import re
 from typing import BinaryIO
 
 import aiofiles
 import httpx
 from PIL import Image
 
-from kmua import common
+from kmua import common, i18n
 from kmua.common.download import download_capped
-from kmua.services.manyacg import FetchedPicture, FetchedVideo
+from kmua.config import app_config
+from kmua.logger import logger
+from kmua.services.manyacg import FetchedArtwork, FetchedPicture, FetchedVideo
 
 _max_size = 2560
 _MAX_PICTURE_BYTES = 100 * 1024 * 1024
 _MAX_VIDEO_BYTES = 1024 * 1024 * 1024
+_BILI_OPUS_BARE_RE = re.compile(r"^(https?://)bilibili\.com(/opus/\d+)", re.IGNORECASE)
+
+
+def normalize_artwork_url(artwork_url: str) -> str:
+    """Ensure scheme and canonical host expected by ManyACG's fetch endpoint."""
+    url = artwork_url.strip()
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    return _BILI_OPUS_BARE_RE.sub(r"\1www.bilibili.com\2", url)
+
+
+def _truncate_plain(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit == 1:
+        return "…"
+    return text[: limit - 1].rstrip() + "…"
+
+
+def build_setu_caption(source_url: str, title: str) -> str:
+    """HTML caption for /setu and send_anime_photo, guaranteed <= 1024 rendered chars."""
+    clean_title = _truncate_plain((title or "Artwork").strip(), 900)
+    return f"<a href='{html.escape(source_url, quote=True)}'>{html.escape(clean_title)}</a>"
+
+
+def build_artwork_caption(
+    artwork: FetchedArtwork, media_count: int, lang: str
+) -> str:
+    """HTML caption for parse_artwork, budgeted to stay within Telegram's 1024-char cap."""
+    title_plain = _truncate_plain((artwork.title or "Artwork").strip(), 200)
+    suffix_plain = ""
+    suffix_html = ""
+    if media_count > 10:
+        count_text = i18n.t(
+            "bot.msg.manyacg.artwork_pictures_count",
+            locale=lang,
+        ).format(count=media_count)
+        suffix_plain += count_text
+        suffix_html += count_text
+        if artwork.cache_id:
+            see_full = i18n.t("bot.msg.manyacg.seefull", locale=lang)
+            suffix_plain += f" {see_full}"
+            suffix_html += (
+                f" <a href='https://t.me/{app_config.manyacg_bot}/?start=info_{artwork.cache_id}'>"
+                f"{html.escape(see_full)}</a>"
+            )
+
+    # Budget rendered (plain-text) length <= 1024 characters.
+    overhead = len(title_plain) + len(suffix_plain) + 12
+    desc_budget = max(0, 1024 - overhead)
+    desc_plain = _truncate_plain((artwork.description or "").strip(), desc_budget)
+
+    parts = [
+        f"<a href='{html.escape(artwork.source_url, quote=True)}'>{html.escape(title_plain)}</a>"
+    ]
+    if desc_plain:
+        parts.append(f"<blockquote expandable=true>{html.escape(desc_plain)}</blockquote>")
+    caption = "\n".join(parts)
+    if suffix_html:
+        caption += suffix_html
+    return caption
 
 
 async def _stream_video_capped(
@@ -37,9 +104,6 @@ async def _stream_video_capped(
         raise
 
 
-_max_size = 2560
-
-
 def _resize_image(pic_bytes: bytes) -> bytes:
     with Image.open(io.BytesIO(pic_bytes)) as image:
         ratio = _max_size / max(image.width, image.height)
@@ -55,13 +119,61 @@ def _resize_image(pic_bytes: bytes) -> bytes:
         return processed_bytes
 
 
+def _ensure_telegram_photo_bytes(pic_bytes: bytes) -> bytes:
+    """Convert WebP/AVIF or oversized images to Telegram-compatible JPEG."""
+    with Image.open(io.BytesIO(pic_bytes)) as image:
+        fmt = (image.format or "").upper()
+        needs_convert = (
+            fmt not in ("JPEG", "PNG")
+            or len(pic_bytes) >= 1024 * 1024 * 10
+            or image.width + image.height >= 10000
+        )
+        if not needs_convert:
+            return pic_bytes
+        ratio = _max_size / max(image.width, image.height)
+        if ratio < 1:
+            new_size = (int(image.width * ratio), int(image.height * ratio))
+            image = image.resize(new_size, Image.Resampling.LANCZOS)
+        output = io.BytesIO()
+        image.convert("RGB").save(output, format="JPEG", quality=90)
+        return output.getvalue()
+
+
+async def download_setu_photo(
+    client: httpx.AsyncClient,
+    regular_url: str,
+    picture_id: str | None = None,
+) -> io.BytesIO:
+    """Download a ManyACG picture and normalize it to a Telegram-safe upload."""
+    candidates: list[str] = []
+    if regular_url:
+        candidates.append(regular_url)
+    if picture_id and app_config.manyacg_api_url:
+        file_url = f"{app_config.manyacg_api_url.rstrip('/')}/picture/file/{picture_id}"
+        if file_url not in candidates:
+            candidates.append(file_url)
+    last_err: Exception | None = None
+    for url in candidates:
+        try:
+            raw = await download_capped(client, url, _MAX_PICTURE_BYTES, timeout=30)
+            converted = await asyncio.to_thread(_ensure_telegram_photo_bytes, raw)
+            buf = io.BytesIO(converted)
+            buf.name = "setu.jpg"
+            return buf
+        except Exception as e:
+            last_err = e
+            continue
+    assert last_err is not None
+    raise last_err
+
+
 async def prepare_media(
     client: httpx.AsyncClient,
     media: FetchedPicture | FetchedVideo,
     save_path: str | None = None,
 ) -> str | BinaryIO:
     media_url = ""
-    if isinstance(media, (FetchedPicture)):
+    if isinstance(media, FetchedPicture):
         media_url = media.original
     elif isinstance(media, FetchedVideo):
         media_url = media.url
@@ -73,17 +185,57 @@ async def prepare_media(
     if cache is not None:
         return cache
     if isinstance(media, FetchedPicture):
-        media_bytes: bytes = await download_capped(
-            client, media.original, _MAX_PICTURE_BYTES, timeout=60
-        )
-        if len(media_bytes) >= 1024 * 1024 * 10 or media.width + media.height >= 10000:
-            media_bytes = await asyncio.to_thread(_resize_image, media_bytes)
-        return io.BytesIO(media_bytes)
+        urls = [media.original]
+        if media.thumbnail and media.thumbnail != media.original:
+            urls.append(media.thumbnail)
+        last_status_err: httpx.HTTPStatusError | None = None
+        for candidate in urls:
+            try:
+                media_bytes: bytes = await download_capped(
+                    client, candidate, _MAX_PICTURE_BYTES, timeout=60
+                )
+                if (
+                    len(media_bytes) >= 1024 * 1024 * 10
+                    or media.width + media.height >= 10000
+                ):
+                    media_bytes = await asyncio.to_thread(_resize_image, media_bytes)
+                buf = io.BytesIO(media_bytes)
+                buf.name = media.file_name or "artwork.jpg"
+                return buf
+            except httpx.HTTPStatusError as e:
+                last_status_err = e
+                continue
+        # When upstream CDN blocks our server IP (e.g. Cloudflare 403 on cdn.donmai.us),
+        # hand the URL to Telegram's server-side fetcher as a best-effort fallback.
+        if (
+            last_status_err is not None
+            and last_status_err.response is not None
+            and last_status_err.response.status_code == 403
+        ):
+            logger.warning(
+                f"manyacg: direct download 403 for {media.original}; "
+                "falling back to Telegram URL fetch"
+            )
+            return media.original
+        if last_status_err is not None:
+            raise last_status_err
     if isinstance(media, FetchedVideo):
         if save_path is not None:
-            await _stream_video_capped(client, media.url, save_path)
-            return save_path
+            try:
+                await _stream_video_capped(client, media.url, save_path)
+                return save_path
+            except httpx.HTTPStatusError as e:
+                if e.response is not None and e.response.status_code == 403:
+                    logger.warning(
+                        f"manyacg: direct video download 403 for {media.url}; "
+                        "falling back to Telegram URL fetch"
+                    )
+                    return media.url
+                raise
         video_bytes: bytes = await download_capped(
             client, media.url, _MAX_VIDEO_BYTES, timeout=120
         )
-        return io.BytesIO(video_bytes)
+        buf = io.BytesIO(video_bytes)
+        buf.name = "video.mp4"
+        return buf
+    raise ValueError("Unsupported media type")

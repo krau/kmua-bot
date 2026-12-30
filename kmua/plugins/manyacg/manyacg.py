@@ -6,10 +6,11 @@ import random
 import aiofiles
 import httpx
 import pyrogram
+import pyrogram.errors
 from pyrogram.client import Client as PyrogramClient
 
 from kmua import common, database, i18n
-from kmua.common.http import get_shared_http_client
+from kmua.common.http import get_external_http_client, get_shared_http_client
 from kmua.common.utils import GROUP_CHAT_TYPES
 from kmua.config import app_config
 from kmua.logger import logger
@@ -26,6 +27,19 @@ from . import utils
 
 httpx_client = httpx.AsyncClient(
     base_url=app_config.manyacg_api_url, timeout=30, headers={"User-Agent": "KMUA Bot"}
+)
+
+_URL_FETCH_RETRY_ERRORS = (
+    pyrogram.errors.WebpageMediaEmpty,
+    pyrogram.errors.WebpageCurlFailed,
+    pyrogram.errors.PhotoInvalidDimensions,
+)
+
+_EXPECTED_SEND_RESTRICTIONS = (
+    pyrogram.errors.TopicClosed,
+    pyrogram.errors.ChatWriteForbidden,
+    pyrogram.errors.ChatSendPlainForbidden,
+    pyrogram.errors.ChatSendMediaForbidden,
 )
 
 
@@ -63,63 +77,73 @@ async def parse_artwork(client: PyrogramClient, message: pyrogram.types.Message)
     else:
         user_config = await database.get_user_config(user.id)
         lang = user_config.lang
-    await message.reply_chat_action(pyrogram.enums.ChatAction.UPLOAD_PHOTO)
-    if not artwork_url.startswith("http"):
-        artwork_url = "https://" + artwork_url
+    try:
+        await message.reply_chat_action(pyrogram.enums.ChatAction.UPLOAD_PHOTO)
+    except Exception:
+        pass
+    artwork_url = utils.normalize_artwork_url(artwork_url)
     try:
         resp = await manyacg_client.fetch_artwork(artwork_url)
     except Exception as e:
-        logger.error(f"Error fetching artwork: {e}")
+        logger.warning(
+            f"manyacg: fetch_artwork request error for {artwork_url}: "
+            f"{e.__class__.__name__}: {e}"
+        )
         return
     if resp.status != 200:
-        logger.error(f"fetch_artwork failed: {resp.status} {resp.message}")
+        logger.warning(
+            f"manyacg: fetch_artwork failed for {artwork_url}: "
+            f"{resp.status} {resp.message}"
+        )
         return
     artwork = resp.data
-    assert artwork is not None, "Artwork data is None but status is 200"
+    if artwork is None:
+        return
     try:
         medias: list[FetchedVideo | FetchedPicture] = []
         if artwork.pictures:
-            pictures = [picture for picture in artwork.pictures]
-            pictures.sort(key=lambda x: x.index)
-            medias += [picture for picture in pictures]
-        # [TODO] impl ugoira support
-        # if artwork.ugoira_metas and len(medias) < 10:
-        #     ugorias = [ugoira for ugoira in artwork.ugoira_metas]
-        #     ugorias.sort(key=lambda x: x.index)
-        #     medias += [ugoira for ugoira in ugorias]
+            pictures = sorted(artwork.pictures, key=lambda x: x.index)
+            medias += pictures
         if artwork.videos and len(medias) < 10:
-            videos = [video for video in artwork.videos]
-            videos.sort(key=lambda x: x.index)
-            medias += [video for video in videos]
-        assert len(medias) > 0, "No media found in artwork"
-        caption = f"<a href='{artwork.source_url}'>{html.escape(artwork.title)}</a>\n<blockquote expandable=true>{html.escape(artwork.description)}</blockquote>"
-        if (count := len(medias)) > 10:
-            caption += i18n.t(
-                "bot.msg.manyacg.artwork_pictures_count",
-                locale=lang,
-            ).format(count=count)
-            if artwork.cache_id:
-                caption += f" <a href='https://t.me/{app_config.manyacg_bot}/?start=info_{artwork.cache_id}'>{i18n.t('bot.msg.manyacg.seefull', locale=lang)}</a>"
+            videos = sorted(artwork.videos, key=lambda x: x.index)
+            medias += videos
+        if not medias:
+            return
+        caption = utils.build_artwork_caption(artwork, len(medias), lang)
         async with aiofiles.tempfile.TemporaryDirectory() as tmpdir:
-            http_client = get_shared_http_client()
             sem = asyncio.Semaphore(4)
             media_slice = medias[:10]
 
             async def _prep(idx: int, media: FetchedVideo | FetchedPicture):
                 async with sem:
+                    target_url = (
+                        media.original
+                        if isinstance(media, FetchedPicture)
+                        else media.url
+                    )
+                    http_client = get_external_http_client(target_url)
                     return await utils.prepare_media(
                         http_client, media, tmpdir + f"/media_{idx}"
                     )
 
             prepared = await asyncio.gather(
-                *(_prep(idx, media) for idx, media in enumerate(media_slice))
+                *(_prep(idx, media) for idx, media in enumerate(media_slice)),
+                return_exceptions=True,
             )
             inputs = []
+            sent_sources: list[FetchedVideo | FetchedPicture] = []
             for idx, (media, im) in enumerate(zip(media_slice, prepared)):
+                if isinstance(im, BaseException):
+                    logger.warning(
+                        f"manyacg: media {idx} prepare failed for {artwork_url}: "
+                        f"{im.__class__.__name__}: {im}"
+                    )
+                    continue
+                item_caption = caption if not inputs else ""
                 if isinstance(media, (FetchedVideo, FetchedUgoira)):
                     input_media = pyrogram.types.InputMediaVideo(
                         media=im,
-                        caption=caption if idx == 0 else "",
+                        caption=item_caption,
                         parse_mode=pyrogram.enums.ParseMode.HTML,
                         supports_streaming=True,
                         has_spoiler=artwork.r18,
@@ -127,18 +151,25 @@ async def parse_artwork(client: PyrogramClient, message: pyrogram.types.Message)
                 else:
                     input_media = pyrogram.types.InputMediaPhoto(
                         media=im,
-                        caption=caption if idx == 0 else "",
+                        caption=item_caption,
                         parse_mode=pyrogram.enums.ParseMode.HTML,
                         has_spoiler=artwork.r18,
                     )
                 inputs.append(input_media)
-            msgs = await message.reply_media_group(
-                inputs,
-            )
-        for idx, msg in enumerate(msgs):
+                sent_sources.append(media)
+            if not inputs:
+                return
+            try:
+                msgs = await message.reply_media_group(inputs)
+            except _URL_FETCH_RETRY_ERRORS as e:
+                logger.warning(
+                    f"manyacg: Telegram rejected media URL for {artwork_url}: "
+                    f"{e.__class__.__name__}"
+                )
+                return
+        for msg, m in zip(msgs, sent_sources):
             media_url = ""
             file_id = ""
-            m = medias[idx]
             if isinstance(m, FetchedPicture):
                 media_url = m.original
                 file_id = msg.photo.file_id if msg.photo else ""
@@ -155,8 +186,12 @@ async def parse_artwork(client: PyrogramClient, message: pyrogram.types.Message)
                 file_id,
                 ttl=app_config.cachettl_artwork_pic_file_id,
             )
+    except _EXPECTED_SEND_RESTRICTIONS as e:
+        logger.warning(
+            f"manyacg: send skipped in chat {chat.id}: {e.__class__.__name__}"
+        )
     except Exception as e:
-        logger.error(f"parse_artwork error: {e.__class__.__name__}:{e}")
+        logger.error(f"parse_artwork error for {artwork_url}: {e.__class__.__name__}:{e}")
 
 
 @PyrogramClient.on_message(pyrogram.filters.command("setu"), group=0)
@@ -194,41 +229,70 @@ async def setu_command(client: PyrogramClient, message: pyrogram.types.Message):
         ttl=app_config.manyacg_setu_cd,
     )
     try:
-        resp = await manyacg_client.random_artwork(limit=1, r18=2)
-        if resp.status != 200:
+        try:
+            resp = await manyacg_client.random_artwork(limit=1, r18=2)
+        except httpx.TimeoutException:
+            resp = await manyacg_client.random_artwork(limit=1, r18=2)
+        if resp.status != 200 or not resp.data:
             await message.reply(
                 i18n.t("bot.msg.manyacg.setu_error", locale=lang),
             )
             return
-        assert resp.data is not None, "Random artwork data is None but status is 200"
         artwork = resp.data[0]
         picture = artwork.pictures[random.randint(0, len(artwork.pictures) - 1)]
         detail_link = artwork.source_url
-        await message.reply_photo(
-            photo=picture.regular,
-            caption=f"<a href='{artwork.source_url}'>{html.escape(artwork.title)}</a>",
-            parse_mode=pyrogram.enums.ParseMode.HTML,
-            reply_markup=pyrogram.types.InlineKeyboardMarkup(
+        caption = utils.build_setu_caption(artwork.source_url, artwork.title)
+        markup = pyrogram.types.InlineKeyboardMarkup(
+            [
                 [
-                    [
-                        pyrogram.types.InlineKeyboardButton(
-                            text=i18n.t("bot.button.manyacg.detail", locale=lang),
-                            url=detail_link,
-                        ),
-                        pyrogram.types.InlineKeyboardButton(
-                            text=i18n.t("bot.button.manyacg.original", locale=lang),
-                            url=f"https://t.me/{app_config.manyacg_bot}/?start=file_{picture.id}",
-                        ),
-                    ]
+                    pyrogram.types.InlineKeyboardButton(
+                        text=i18n.t("bot.button.manyacg.detail", locale=lang),
+                        url=detail_link,
+                    ),
+                    pyrogram.types.InlineKeyboardButton(
+                        text=i18n.t("bot.button.manyacg.original", locale=lang),
+                        url=f"https://t.me/{app_config.manyacg_bot}/?start=file_{picture.id}",
+                    ),
                 ]
-            ),
-            has_spoiler=artwork.r18,
+            ]
+        )
+        try:
+            await message.reply_photo(
+                photo=picture.regular,
+                caption=caption,
+                parse_mode=pyrogram.enums.ParseMode.HTML,
+                reply_markup=markup,
+                has_spoiler=artwork.r18,
+            )
+        except _URL_FETCH_RETRY_ERRORS as e:
+            logger.info(
+                f"setu_command: Telegram URL fetch failed ({e.__class__.__name__}) "
+                f"for {picture.regular}; retrying with local download"
+            )
+            photo_buf = await utils.download_setu_photo(
+                get_shared_http_client(), picture.regular, picture.id
+            )
+            await message.reply_photo(
+                photo=photo_buf,
+                caption=caption,
+                parse_mode=pyrogram.enums.ParseMode.HTML,
+                reply_markup=markup,
+                has_spoiler=artwork.r18,
+            )
+    except pyrogram.errors.SlowmodeWait as e:
+        logger.warning(f"setu_command skipped due to slowmode in {chat.id}: {e}")
+    except _EXPECTED_SEND_RESTRICTIONS as e:
+        logger.warning(
+            f"setu_command skipped in chat {chat.id}: {e.__class__.__name__}"
         )
     except Exception as e:
         logger.error(f"setu_command error: {e.__class__.__name__}:{e}")
-        await message.reply(
-            i18n.t("bot.msg.manyacg.setu_error", locale=lang),
-        )
+        try:
+            await message.reply(
+                i18n.t("bot.msg.manyacg.setu_error", locale=lang),
+            )
+        except Exception:
+            pass
         return
 
 
