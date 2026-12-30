@@ -455,9 +455,8 @@ class _AppConfig(pydantic.BaseModel):
     # if not set, js=True requests will return an error
     agent_crawl_api_url: str | None = None
     # Optional proxy URL passed to crawl4ai's browser_config.proxy_config.
-    # Falls back to ``outbound_proxy`` when unset; set this separately when
-    # crawl4ai runs in a bridged container and reaches the proxy at a different
-    # address (e.g. ``socks5://host.docker.internal:40000``).
+    # Leave unset for crawl4ai >= 0.9 (which rejects per-request proxy_config
+    # and configures its egress proxy server-side via CRAWL4AI_UPSTREAM_PROXY).
     agent_crawl_api_proxy: str | None = None
     # crawl4ai >= 0.9 serves an authenticated API: the server must run with
     # CRAWL4AI_API_TOKEN and this must carry the same value. Without a token the

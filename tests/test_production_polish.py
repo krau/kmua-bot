@@ -666,10 +666,16 @@ async def test_outbound_proxy_routing_and_required_guard(
     assert "secretuser" not in redacted and "superpass" not in redacted
     assert redacted == "http://<redacted>@proxy.local:8080"
 
-    # Setting outbound_proxy builds a dedicated proxied client for external URLs.
+    # Setting outbound_proxy builds a dedicated proxied client for external URLs
+    # without auto-injecting per-request proxy_config into Crawl4AI >= 0.9.
     monkeypatch.setattr(
         http_mod.app_config, "outbound_proxy", "socks5h://127.0.0.1:40000"
     )
+    assert web._resolve_crawl_proxy() is None
+    monkeypatch.setattr(
+        web.app_config, "agent_crawl_api_proxy", "http://172.24.0.1:40001"
+    )
+    assert web._resolve_crawl_proxy() == "http://172.24.0.1:40001"
     ext_client = http_mod.get_external_http_client("https://example.com/a.jpg")
     int_client = http_mod.get_external_http_client("http://127.0.0.1:39728/cut")
     assert ext_client is not int_client

@@ -227,14 +227,17 @@ async def _fetch_http(url: str) -> WebFetchResult:
 
 
 def _resolve_crawl_proxy() -> str | None:
-    for raw in (
-        getattr(app_config, "agent_crawl_api_proxy", None),
-        getattr(app_config, "outbound_proxy", None),
-    ):
-        if raw:
-            stripped = str(raw).strip()
-            if stripped:
-                return stripped
+    """Return explicit Crawl4AI per-request proxy, if configured.
+
+    Do not fall back to ``outbound_proxy``: Crawl4AI >= 0.9 forbids
+    ``browser_config.proxy_config`` in REST request bodies (400) and expects
+    server-side ``CRAWL4AI_UPSTREAM_PROXY`` / ``HTTP_PROXY`` instead.
+    """
+    raw = getattr(app_config, "agent_crawl_api_proxy", None)
+    if raw:
+        stripped = str(raw).strip()
+        if stripped:
+            return stripped
     return None
 
 
@@ -262,8 +265,14 @@ def _build_crawl_proxy_config(proxy_url: str) -> dict[str, str]:
 
 
 async def _fetch_crawl_api(url: str) -> WebFetchResult:
+    from kmua.common.http import resolve_outbound_proxy
+
     crawl_proxy = _resolve_crawl_proxy()
-    if getattr(app_config, "outbound_proxy_required", False) and not crawl_proxy:
+    if (
+        getattr(app_config, "outbound_proxy_required", False)
+        and not crawl_proxy
+        and not resolve_outbound_proxy()
+    ):
         return WebFetchResult(
             success=False,
             url=url,
