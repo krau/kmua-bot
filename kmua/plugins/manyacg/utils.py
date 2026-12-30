@@ -10,6 +10,7 @@ from PIL import Image
 
 from kmua import common, i18n
 from kmua.common.download import download_capped
+from kmua.common.utils import truncate_utf16, utf16_len
 from kmua.config import app_config
 from kmua.logger import logger
 from kmua.services.manyacg import FetchedArtwork, FetchedPicture, FetchedVideo
@@ -28,27 +29,17 @@ def normalize_artwork_url(artwork_url: str) -> str:
     return _BILI_OPUS_BARE_RE.sub(r"\1www.bilibili.com\2", url)
 
 
-def _truncate_plain(text: str, limit: int) -> str:
-    if limit <= 0:
-        return ""
-    if len(text) <= limit:
-        return text
-    if limit == 1:
-        return "…"
-    return text[: limit - 1].rstrip() + "…"
-
-
 def build_setu_caption(source_url: str, title: str) -> str:
-    """HTML caption for /setu and send_anime_photo, guaranteed <= 1024 rendered chars."""
-    clean_title = _truncate_plain((title or "Artwork").strip(), 900)
+    """HTML caption for /setu and send_anime_photo, guaranteed <= 1024 UTF-16 units."""
+    clean_title = truncate_utf16((title or "Artwork").strip(), 900)
     return f"<a href='{html.escape(source_url, quote=True)}'>{html.escape(clean_title)}</a>"
 
 
 def build_artwork_caption(
     artwork: FetchedArtwork, media_count: int, lang: str
 ) -> str:
-    """HTML caption for parse_artwork, budgeted to stay within Telegram's 1024-char cap."""
-    title_plain = _truncate_plain((artwork.title or "Artwork").strip(), 200)
+    """HTML caption for parse_artwork, budgeted to stay within Telegram's 1024 UTF-16 cap."""
+    title_plain = truncate_utf16((artwork.title or "Artwork").strip(), 200)
     suffix_plain = ""
     suffix_html = ""
     if media_count > 10:
@@ -66,10 +57,10 @@ def build_artwork_caption(
                 f"{html.escape(see_full)}</a>"
             )
 
-    # Budget rendered (plain-text) length <= 1024 characters.
-    overhead = len(title_plain) + len(suffix_plain) + 12
+    # Budget rendered (plain-text) length <= 1024 UTF-16 code units.
+    overhead = utf16_len(title_plain) + utf16_len(suffix_plain) + 12
     desc_budget = max(0, 1024 - overhead)
-    desc_plain = _truncate_plain((artwork.description or "").strip(), desc_budget)
+    desc_plain = truncate_utf16((artwork.description or "").strip(), desc_budget)
 
     parts = [
         f"<a href='{html.escape(artwork.source_url, quote=True)}'>{html.escape(title_plain)}</a>"
@@ -104,6 +95,19 @@ async def _stream_video_capped(
         raise
 
 
+def _to_rgb_on_white(image: Image.Image) -> Image.Image:
+    """Convert any PIL image to RGB, compositing transparent pixels onto white."""
+    if image.mode in ("RGBA", "LA") or (
+        image.mode == "P" and "transparency" in image.info
+    ):
+        rgba = image.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(background, rgba).convert("RGB")
+    if image.mode == "RGB":
+        return image
+    return image.convert("RGB")
+
+
 def _resize_image(pic_bytes: bytes) -> bytes:
     with Image.open(io.BytesIO(pic_bytes)) as image:
         ratio = _max_size / max(image.width, image.height)
@@ -113,14 +117,17 @@ def _resize_image(pic_bytes: bytes) -> bytes:
             image = image.resize(new_size, Image.Resampling.LANCZOS)
 
         output = io.BytesIO()
-        image.convert("RGB").save(output, format="JPEG", quality=90)
+        _to_rgb_on_white(image).save(output, format="JPEG", quality=90)
         processed_bytes = output.getvalue()
         output.close()
         return processed_bytes
 
 
-def _ensure_telegram_photo_bytes(pic_bytes: bytes) -> bytes:
-    """Convert WebP/AVIF or oversized images to Telegram-compatible JPEG."""
+def _ensure_telegram_photo_bytes(pic_bytes: bytes) -> tuple[bytes, str]:
+    """Convert WebP/AVIF or oversized images to Telegram-compatible JPEG.
+
+    Returns ``(image_bytes, file_extension)``.
+    """
     with Image.open(io.BytesIO(pic_bytes)) as image:
         fmt = (image.format or "").upper()
         needs_convert = (
@@ -129,14 +136,14 @@ def _ensure_telegram_photo_bytes(pic_bytes: bytes) -> bytes:
             or image.width + image.height >= 10000
         )
         if not needs_convert:
-            return pic_bytes
+            return pic_bytes, ("png" if fmt == "PNG" else "jpg")
         ratio = _max_size / max(image.width, image.height)
         if ratio < 1:
             new_size = (int(image.width * ratio), int(image.height * ratio))
             image = image.resize(new_size, Image.Resampling.LANCZOS)
         output = io.BytesIO()
-        image.convert("RGB").save(output, format="JPEG", quality=90)
-        return output.getvalue()
+        _to_rgb_on_white(image).save(output, format="JPEG", quality=90)
+        return output.getvalue(), "jpg"
 
 
 async def download_setu_photo(
@@ -156,9 +163,9 @@ async def download_setu_photo(
     for url in candidates:
         try:
             raw = await download_capped(client, url, _MAX_PICTURE_BYTES, timeout=30)
-            converted = await asyncio.to_thread(_ensure_telegram_photo_bytes, raw)
+            converted, ext = await asyncio.to_thread(_ensure_telegram_photo_bytes, raw)
             buf = io.BytesIO(converted)
-            buf.name = "setu.jpg"
+            buf.name = f"setu.{ext}"
             return buf
         except Exception as e:
             last_err = e
@@ -189,6 +196,7 @@ async def prepare_media(
         if media.thumbnail and media.thumbnail != media.original:
             urls.append(media.thumbnail)
         last_status_err: httpx.HTTPStatusError | None = None
+        fallback_403_url: str | None = None
         for candidate in urls:
             try:
                 media_bytes: bytes = await download_capped(
@@ -204,19 +212,21 @@ async def prepare_media(
                 return buf
             except httpx.HTTPStatusError as e:
                 last_status_err = e
+                if (
+                    fallback_403_url is None
+                    and e.response is not None
+                    and e.response.status_code == 403
+                ):
+                    fallback_403_url = candidate
                 continue
         # When upstream CDN blocks our server IP (e.g. Cloudflare 403 on cdn.donmai.us),
-        # hand the URL to Telegram's server-side fetcher as a best-effort fallback.
-        if (
-            last_status_err is not None
-            and last_status_err.response is not None
-            and last_status_err.response.status_code == 403
-        ):
+        # hand only the URL that actually returned 403 to Telegram's server-side fetcher.
+        if fallback_403_url is not None:
             logger.warning(
-                f"manyacg: direct download 403 for {media.original}; "
+                f"manyacg: direct download 403 for {fallback_403_url}; "
                 "falling back to Telegram URL fetch"
             )
-            return media.original
+            return fallback_403_url
         if last_status_err is not None:
             raise last_status_err
     if isinstance(media, FetchedVideo):
