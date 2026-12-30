@@ -90,6 +90,20 @@ _MEDIA_FIELDS = {
     "animation",
 }
 
+_THREAD_ID_METHODS = frozenset(
+    {
+        "sendMessage",
+        "sendPhoto",
+        "sendDocument",
+        "sendPoll",
+        "sendDice",
+        "sendAudio",
+        "sendVideo",
+        "sendVoice",
+        "sendAnimation",
+    }
+)
+
 # Standard Telegram reaction emojis accepted by messages.SendReaction.
 _STANDARD_REACTION_EMOJIS: tuple[str, ...] = (
     "👍", "👎", "❤", "🔥", "🥰", "👏", "😁", "🤔", "🤯", "😱", "🤬", "😢",
@@ -685,10 +699,10 @@ async def tg(
             )
         kwargs["emoji"] = resolved
 
-    if target_chat_id == ctx.deps.chat_id and method != "sendReaction":
+    if target_chat_id == ctx.deps.chat_id and method in _THREAD_ID_METHODS:
         thread_id = forum_thread_id(ctx.deps.message)
         if thread_id is not None:
-            kwargs["message_thread_id"] = thread_id
+            kwargs.setdefault("message_thread_id", thread_id)
 
     client_method = _METHODS[method][0]
     try:
