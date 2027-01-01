@@ -41,6 +41,7 @@ AFFECTION_MAX = 10**6
 # Agent credit values are display-sized (hundreds to thousands), so a billion is
 # already far beyond any practical daily allowance or grant.
 AGENT_CREDITS_MAX = 10**9
+AGENT_SYSTEM_REMINDER_MAX_CHARS = 1000
 
 
 def _valid_locale(value: str) -> str:
@@ -602,6 +603,7 @@ class AdminUserOut(ApiModel):
     is_owner: bool
     is_married: bool
     married_waifu_id: int | None
+    agent_system_reminder: str | None = None
     created_at: str
 
 
@@ -628,6 +630,9 @@ class AdminUserPatch(ApiModel):
     coins: int | None = Field(default=None, ge=COINS_MIN, le=COINS_MAX)
     affection: int | None = Field(default=None, ge=AFFECTION_MIN, le=AFFECTION_MAX)
     agent_credits: int | None = Field(default=None, ge=0, le=AGENT_CREDITS_MAX)
+    agent_system_reminder: str | None = Field(
+        default=None, max_length=AGENT_SYSTEM_REMINDER_MAX_CHARS
+    )
     is_bot_global_admin: bool | None = None
     # Only unmarrying is supported: marriages are made in-chat.
     is_married: Literal[False] | None = None

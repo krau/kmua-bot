@@ -145,6 +145,7 @@ def admin_user_out(user: UserData) -> AdminUserOut:
         is_owner=user.id in app_config.owners,
         is_married=user.is_married,
         married_waifu_id=user.married_waifu_id,
+        agent_system_reminder=config.agent_system_reminder,
         created_at=timestamp(user.created_at),
     )
 

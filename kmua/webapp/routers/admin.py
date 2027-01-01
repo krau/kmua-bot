@@ -57,7 +57,13 @@ router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 # Fields whose blast radius goes beyond one user's own record.
 _OWNER_ONLY_FIELDS = frozenset(
-    {"coins", "affection", "is_bot_global_admin", "agent_credits"}
+    {
+        "coins",
+        "affection",
+        "is_bot_global_admin",
+        "agent_credits",
+        "agent_system_reminder",
+    }
 )
 
 
@@ -494,6 +500,16 @@ async def _apply_user_field(
             if previous == value:
                 return None
             return audit.FieldChange(field=field, old=previous, new=value)
+
+        case "agent_system_reminder":
+            cleaned = str(value).strip() or None
+            old = config.agent_system_reminder
+            if old == cleaned:
+                return None
+            await database.patch_user_config(
+                target.id, agent_system_reminder=cleaned
+            )
+            return audit.FieldChange(field=field, old=old, new=cleaned)
 
         case "waifu_mention":
             old_flag = await database.set_user_waifu_mention(target.id, bool(value))
