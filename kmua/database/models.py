@@ -44,6 +44,9 @@ class UserConfig:
     unlocked_milestones: list[str] = field(default_factory=list)
     daily_quests: dict[str, Any] = field(default_factory=dict)
     herbarium_unlocked: dict[str, int] = field(default_factory=dict)
+    # One-shot operator-configured system reminder injected on the user's next
+    # agent turn (e.g. sponsor thank-you feedback) and cleared once delivered.
+    agent_system_reminder: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict | None) -> "UserConfig":
@@ -75,6 +78,12 @@ class UserConfig:
                     herb_unlocked[str(k)] = r
         raw_last_day = data.get("checkin_last_day")
         last_day = str(raw_last_day) if isinstance(raw_last_day, str) and raw_last_day else None
+        raw_reminder = data.get("agent_system_reminder")
+        reminder = (
+            raw_reminder.strip()
+            if isinstance(raw_reminder, str) and raw_reminder.strip()
+            else None
+        )
         try:
             streak = max(0, int(data.get("checkin_streak", 0) or 0))
         except (TypeError, ValueError):
@@ -89,6 +98,7 @@ class UserConfig:
             unlocked_milestones=unlocked,
             daily_quests=quests,
             herbarium_unlocked=herb_unlocked,
+            agent_system_reminder=reminder,
         )
 
     def to_dict(self) -> dict:

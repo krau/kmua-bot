@@ -15,6 +15,7 @@ from kmua.plugins.agent import datatype, decision, provider, quota, state, trace
 from kmua.plugins.agent.history import load_conversation_history
 from kmua.plugins.agent.prompt import (
     build_ctx_info,
+    format_user_system_reminder,
     get_input_prompt,
     get_user_affection_prompt,
 )
@@ -409,6 +410,13 @@ Bot回复: {bot_full_output}
         follow_up_prompt, _, _ = await get_input_prompt(
             client, message, include_nearby=0, ctx=None
         )
+        pending_reminder = (
+            (await database.get_user_config(user.id)).agent_system_reminder or ""
+        ).strip()
+        if pending_reminder:
+            reminder_block = format_user_system_reminder(pending_reminder)
+            if reminder_block:
+                follow_up_prompt = [*follow_up_prompt, reminder_block]
         addtional_instructions = ctx_info.to_text() if ctx_info else ""
         # 使用 full_output（模型的完整输出）而不是 reply_text
         bot_full_output = (
@@ -421,7 +429,7 @@ Bot回复: {bot_full_output}
 ---
 现在又有用户[{user_data.full_name}]对这个话题继续讨论，请自然地参与对话。
 """
-        await _run_registered(
+        delivered = await _run_registered(
             chat.id,
             user.id,
             run_agent(
@@ -451,6 +459,14 @@ Bot回复: {bot_full_output}
                 coverage_meta=state.PromptCoverage(last_message_id=message.id),
             ),
         )
+        if pending_reminder and delivered:
+            if await database.consume_user_agent_system_reminder(
+                user.id, expected=pending_reminder
+            ):
+                logger.info(
+                    f"Delivered and consumed one-shot agent_system_reminder "
+                    f"for user {user.id} in chat {chat.id} (followup)"
+                )
 
     except Exception as e:
         logger.exception(

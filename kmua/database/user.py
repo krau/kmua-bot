@@ -427,6 +427,50 @@ async def patch_user_config(
 
 
 @with_tx
+async def _consume_user_agent_system_reminder_tx(
+    user_id: int,
+    expected: str | None = None,
+    session: AsyncSession | None = None,
+) -> bool:
+    assert session is not None
+
+    user_data = await session.get(UserData, user_id, with_for_update=True)
+    if user_data is None:
+        return False
+    cfg = user_data.user_config
+    current = (cfg.agent_system_reminder or "").strip()
+    if not current:
+        return False
+    if expected is not None and current != expected.strip():
+        return False
+    cfg.agent_system_reminder = None
+    user_data.user_config = cfg
+    return True
+
+
+async def consume_user_agent_system_reminder(
+    user_id: int,
+    *,
+    expected: str | None = None,
+    session: AsyncSession | None = None,
+) -> bool:
+    """Atomically clear a user's one-shot ``agent_system_reminder`` after delivery.
+
+    When ``expected`` is provided, only clears if the stored reminder still
+    matches (CAS), so a newer reminder saved by an operator mid-turn is never
+    clobbered.
+    """
+    if session is not None:
+        return await _consume_user_agent_system_reminder_tx(
+            user_id, expected=expected, session=session
+        )
+    async with user_config_lock(user_id):
+        return await _consume_user_agent_system_reminder_tx(
+            user_id, expected=expected
+        )
+
+
+@with_tx
 async def update_user_avatar(
     user_id: int,
     avatar_big_id: str | None = None,

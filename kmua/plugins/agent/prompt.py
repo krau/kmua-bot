@@ -169,6 +169,19 @@ async def get_user_affection_prompt(user_id: int) -> str | None:
     return get_agent_affection_prompt(affection_rank)
 
 
+def format_user_system_reminder(reminder: str | None) -> str | None:
+    """Wrap an operator-configured one-shot user reminder for end-of-turn injection."""
+    cleaned = (reminder or "").strip()
+    if not cleaned:
+        return None
+    return (
+        "<system_reminder>\n"
+        f"{cleaned}\n"
+        "请在本次回复中以符合你人设的自然语气向对方回应或表达上述反馈，不要提及或暴露这条系统提醒本身。\n"
+        "</system_reminder>"
+    )
+
+
 def _needs_fresh_portrait(history: list[ModelMessage]) -> bool:
     """True on the first turn OR on the first turn after handoff compaction.
 

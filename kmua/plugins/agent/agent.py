@@ -40,6 +40,7 @@ from .output import TypingKeepAlive
 from .prompt import (
     _download_media_with_timeout,
     build_ctx_info,
+    format_user_system_reminder,
     get_input_prompt,
     get_user_affection_prompt,
 )
@@ -1284,11 +1285,21 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
                 f"User {user.id} has {len(stale_steering)} queued message(s) "
                 f"from before, folded into this turn in chat {chat.id}"
             )
+        # Operator-configured one-shot reminder (e.g. sponsor thank-you feedback):
+        # append to the end of user_prompt to preserve prompt-cache prefix, and
+        # clear via CAS only after a real reply is delivered.
+        pending_reminder = (
+            (await database.get_user_config(user.id)).agent_system_reminder or ""
+        ).strip()
+        if pending_reminder:
+            reminder_block = format_user_system_reminder(pending_reminder)
+            if reminder_block:
+                user_prompt = [*user_prompt, reminder_block]
         await utils.cache_user_image(message, chat_id, user.id)
         # Interjections arriving mid-run are delivered by the pending-message
         # queue inside the same run (see SteeringInjection); no follow-up
         # run is spawned, so run quotas and the timeout stay continuous.
-        await _run_registered(
+        delivered = await _run_registered(
             chat_id,
             user.id,
             run_agent(
@@ -1320,6 +1331,14 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
                 ),
             ),
         )
+        if pending_reminder and delivered:
+            if await database.consume_user_agent_system_reminder(
+                user.id, expected=pending_reminder
+            ):
+                logger.info(
+                    f"Delivered and consumed one-shot agent_system_reminder "
+                    f"for user {user.id} in chat {chat_id}"
+                )
         if app_config.agent_periodic_sticker_interval > 0:
             sticker_ctr: int = await common.memstore.get(
                 state.periodic_sticker_counter_key(chat_id, user.id), 0
