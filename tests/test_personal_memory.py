@@ -584,3 +584,125 @@ async def test_flush_per_chat_preserves_other_chat_turns_and_skips_vault_on_port
     assert [t.chat_id for t in captured_batches[0]] == [-1001]
     assert [t.chat_id for t in memory._dialogue_turns_buf[uid]] == [uid]
     memory.clear_pending_user_turns(uid)
+
+
+@pytest.mark.asyncio
+async def test_recent_vault_item_included_in_consolidation_even_when_low_similarity(
+    sqlite_vault_service: PersonalMemoryService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recent agent io.write summaries must enter consolidation candidates to prevent duplicates."""
+    svc = sqlite_vault_service
+    uid = 42020
+    now = datetime.now(UTC)
+
+    # Simulate an agent io.write summary with orthogonal toy vector (no topic keyword overlap)
+    recent_id = await svc.add_direct(
+        user_id=uid,
+        content="2027-01-01 跨年夜约定每天晚上互道晚安并互推一首日系歌",
+        kind="episode",
+        visibility="private",
+        importance=0.85,
+        happened_at=now,
+    )
+
+    class _ExtractWithDifferentTopic:
+        async def run(self, user_prompt: str) -> Any:
+            return SimpleNamespace(
+                output=_ExtractedPersonalBatch(
+                    items=[
+                        _ExtractedPersonalItem(
+                            content="平时喜欢听咖啡馆风格轻音乐，跨年夜互相推了歌",
+                            kind="preference",
+                            visibility="private",
+                            importance=0.65,
+                        )
+                    ]
+                ),
+                usage=RunUsage(requests=1, input_tokens=80, output_tokens=20),
+            )
+
+    seen_prompts: list[str] = []
+
+    class _ConsolidateDedups:
+        async def run(self, user_prompt: str) -> Any:
+            seen_prompts.append(user_prompt)
+            return SimpleNamespace(
+                output=_ConsolidationPlan(
+                    operations=[
+                        _ConsolidationOp(
+                            action="NONE",
+                            content="平时喜欢听咖啡馆风格轻音乐，跨年夜互相推了歌",
+                            kind="preference",
+                            visibility="private",
+                            target_idx=1,
+                        )
+                    ]
+                ),
+                usage=RunUsage(requests=1, input_tokens=90, output_tokens=20),
+            )
+
+    svc._extract_agent = _ExtractWithDifferentTopic()  # type: ignore[assignment]
+    svc._consolidate_agent = _ConsolidateDedups()  # type: ignore[assignment]
+    monkeypatch.setattr(svc, "_ensure_clients", lambda: None)
+
+    res = await svc.extract_and_store(
+        user_id=uid,
+        dialogue_text="对方: 跨年夜互推歌曲很开心",
+        is_group_chat=False,
+        now=now,
+    )
+    assert len(seen_prompts) == 1
+    assert "跨年夜约定每天晚上互道晚安" in seen_prompts[0]
+    assert res.added == 0
+    assert recent_id > 0
+
+    # Group consolidation must STILL never see that recent private item
+    group_consolidate_called = False
+
+    class _GroupShouldNotSeeRecentPrivate:
+        async def run(self, user_prompt: str) -> Any:
+            nonlocal group_consolidate_called
+            group_consolidate_called = True
+            raise AssertionError(f"Leaked recent private item to group: {user_prompt}")
+
+    svc._consolidate_agent = _GroupShouldNotSeeRecentPrivate()  # type: ignore[assignment]
+    res_grp = await svc.extract_and_store(
+        user_id=uid,
+        dialogue_text="对方: 在群里聊了咖啡",
+        is_group_chat=True,
+        source_chat_id=-100888,
+        now=now,
+    )
+    assert group_consolidate_called is False
+    assert res_grp.added == 1
+
+
+def test_format_dialogue_turns_normalizes_local_and_aware_timestamps_to_utc() -> None:
+    from datetime import timedelta, timezone
+
+    tz_plus8 = timezone(timedelta(hours=8))
+    aware_plus8 = datetime(2027, 1, 1, 8, 35, tzinfo=tz_plus8)
+    turn = memory.DialogueTurn(
+        chat_id=1001,
+        chat_name="",
+        is_group=False,
+        date=aware_plus8,
+        user_text="早安",
+        bot_reply="早安呀",
+    )
+    formatted = memory.format_dialogue_turns([turn])
+    assert "2027-01-01 00:35 UTC 对方: 早安" in formatted
+
+    # Naive local datetime should match .astimezone(UTC), never print raw local wall time as UTC
+    naive_local = datetime(2027, 1, 1, 8, 35)
+    expected_utc = naive_local.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    turn_naive = memory.DialogueTurn(
+        chat_id=1001,
+        chat_name="",
+        is_group=False,
+        date=naive_local,
+        user_text="测试时区",
+        bot_reply="收到",
+    )
+    assert expected_utc in memory.format_dialogue_turns([turn_naive])
