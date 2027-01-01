@@ -336,7 +336,12 @@
     "agentBalanceSpentToday": "Balance charged today (credits)",
     "agentTokensToday": "Actual tokens today (in/out)",
     "agentCacheTokensToday": "Cache tokens (subset of input; read/write)",
-    "agentUnlimited": "Unlimited"
+    "agentUnlimited": "Unlimited",
+    "pendingReminder": "Pending reminder",
+    "agentSystemReminder": "One-shot system reminder",
+    "agentSystemReminderHint": "Injected on this user's next turn with kmua and cleared automatically once a reply is delivered (e.g. sponsor thank-you); save blank to clear",
+    "agentSystemReminderPlaceholder": "e.g. This user just sponsored kmua — thank them warmly and naturally in this reply.",
+    "agentSystemReminderEmpty": "Not set"
   },
   "errors": {
     "INIT_DATA_MISSING": "No Telegram launch parameters received",

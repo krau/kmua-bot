@@ -372,6 +372,7 @@ export interface AdminUser {
   is_owner: boolean;
   is_married: boolean;
   married_waifu_id: number | null;
+  agent_system_reminder: string | null;
   created_at: string;
   chats: ChatBrief[];
   quote_count: number;
@@ -388,6 +389,7 @@ export interface AdminUserPatch {
   coins?: number;
   affection?: number;
   agent_credits?: number;
+  agent_system_reminder?: string;
   is_bot_global_admin?: boolean;
   is_married?: false;
 }

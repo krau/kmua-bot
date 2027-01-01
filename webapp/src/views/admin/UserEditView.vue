@@ -27,6 +27,7 @@ import SelectField from "@/components/SelectField.vue";
 import SettingsRow from "@/components/SettingsRow.vue";
 import SettingsSection from "@/components/SettingsSection.vue";
 import StateBlock from "@/components/StateBlock.vue";
+import TextArea from "@/components/TextArea.vue";
 import TextField from "@/components/TextField.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import { useAsyncData } from "@/composables/useAsyncData";
@@ -54,6 +55,7 @@ interface EditableUser extends Record<string, unknown> {
   coins: number;
   affection: number;
   agent_credits: number;
+  agent_system_reminder: string;
   is_bot_global_admin: boolean;
 }
 
@@ -65,6 +67,7 @@ const form = useDirtyState<EditableUser>({
   coins: 0,
   affection: 0,
   agent_credits: 0,
+  agent_system_reminder: "",
   is_bot_global_admin: false,
 });
 
@@ -78,6 +81,7 @@ const user = useAsyncData(async (signal) => {
     coins: data.coins,
     affection: data.affection,
     agent_credits: data.agent_quota?.credits ?? 0,
+    agent_system_reminder: data.agent_system_reminder ?? "",
     is_bot_global_admin: data.is_bot_global_admin,
   });
   return data;
@@ -160,6 +164,7 @@ function buildPatch(): AdminUserPatch {
   if (changed("coins")) patch.coins = draft.coins;
   if (changed("affection")) patch.affection = draft.affection;
   if (changed("agent_credits")) patch.agent_credits = draft.agent_credits;
+  if (changed("agent_system_reminder")) patch.agent_system_reminder = draft.agent_system_reminder;
   if (changed("is_bot_global_admin")) patch.is_bot_global_admin = draft.is_bot_global_admin;
   return patch;
 }
@@ -196,6 +201,7 @@ async function save(): Promise<void> {
       coins: result.user.coins,
       affection: result.user.affection,
       agent_credits: result.user.agent_quota?.credits ?? 0,
+      agent_system_reminder: result.user.agent_system_reminder ?? "",
       is_bot_global_admin: result.user.is_bot_global_admin,
     });
 
@@ -331,6 +337,25 @@ useMainButton({
         v-else
         :label="t('admin.agentCredits')"
         :value="formatNumber(form.draft.value.agent_credits)"
+      />
+    </SettingsSection>
+
+    <SettingsSection
+      :label="t('admin.agentSystemReminder')"
+      :hint="canEditEconomy ? t('admin.agentSystemReminderHint') : t('admin.ownerOnly')"
+    >
+      <TextArea
+        v-if="canEditEconomy"
+        v-model="form.draft.value.agent_system_reminder"
+        :label="t('admin.agentSystemReminder')"
+        :placeholder="t('admin.agentSystemReminderPlaceholder')"
+        :maxlength="1000"
+        :changed="changed('agent_system_reminder')"
+      />
+      <SettingsRow
+        v-else
+        :label="t('admin.agentSystemReminder')"
+        :value="form.draft.value.agent_system_reminder || t('admin.agentSystemReminderEmpty')"
       />
     </SettingsSection>
 

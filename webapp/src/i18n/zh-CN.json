@@ -336,7 +336,12 @@
     "agentBalanceSpentToday": "今日余额扣减 (代币)",
     "agentTokensToday": "今日实际 Tokens (入/出)",
     "agentCacheTokensToday": "缓存 Tokens (含于输入; 读/写)",
-    "agentUnlimited": "不限制"
+    "agentUnlimited": "不限制",
+    "pendingReminder": "待触发提醒",
+    "agentSystemReminder": "一次性系统提醒",
+    "agentSystemReminderHint": "下次该用户主动找 kmua 对话并成功回复后自动注入并清空（如赞助感谢反馈）；留空保存可清除",
+    "agentSystemReminderPlaceholder": "例：对方刚赞助支持了 kmua，请在这次回复里自然真诚地感谢对方~",
+    "agentSystemReminderEmpty": "未设置"
   },
   "errors": {
     "INIT_DATA_MISSING": "没有收到 Telegram 启动参数",
