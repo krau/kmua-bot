@@ -267,6 +267,13 @@ base_memory_filter = pyrogram.filters.create(_base_memory_filter_func)
 group_memory_filter = base_memory_filter & pyrogram.filters.group
 
 
+def _to_utc_datetime(dt: datetime | None) -> datetime:
+    """Normalize a Pyrogram naive local datetime or aware datetime to UTC."""
+    if dt is None:
+        return datetime.now(UTC)
+    return dt.astimezone(UTC)
+
+
 def format_dialogue_turns(turns: list[DialogueTurn]) -> str:
     """Format paired user/AI dialogue turns grouped by chat with UTC timestamps."""
     if not turns:
@@ -281,11 +288,12 @@ def format_dialogue_turns(turns: list[DialogueTurn]) -> str:
         header = "私聊" if not first.is_group else f"群聊「{first.chat_name}」"
         parts.append(f"[{header}]")
         for turn in chat_turns:
+            ts = _to_utc_datetime(turn.date)
             u_text = turn.user_text.replace("\n", " ").strip()
             b_text = turn.bot_reply.replace("\n", " ").strip()
-            parts.append(f"  {turn.date:%Y-%m-%d %H:%M} 对方: {u_text}")
+            parts.append(f"  {ts:%Y-%m-%d %H:%M} UTC 对方: {u_text}")
             if b_text:
-                parts.append(f"  {turn.date:%Y-%m-%d %H:%M} {bot_name}: {b_text}")
+                parts.append(f"  {ts:%Y-%m-%d %H:%M} UTC {bot_name}: {b_text}")
     return "\n".join(parts)
 
 
@@ -302,8 +310,9 @@ def format_cross_group_messages(messages: list[UserMessageGlobal]) -> str:
         header = "私聊" if not first.is_group else f"群聊「{first.chat_name}」"
         parts.append(f"[{header}]")
         for msg in msgs:
+            ts = _to_utc_datetime(msg.date)
             text = msg.text.replace("\n", " ").strip()
-            parts.append(f"  {msg.date:%Y-%m-%d %H:%M} 对方: {text}")
+            parts.append(f"  {ts:%Y-%m-%d %H:%M} UTC 对方: {text}")
     return "\n".join(parts)
 
 
@@ -565,7 +574,7 @@ def record_dialogue_turn(
             chat_id=chat_id,
             chat_name=chat_name,
             is_group=is_group,
-            date=date or datetime.now(UTC),
+            date=_to_utc_datetime(date),
             user_text=clean_user,
             bot_reply=clean_bot,
         )
@@ -879,7 +888,7 @@ async def record_memory(client: Client, message: pyrogram.types.Message):
             chat_name=chat_name,
             is_group=in_group,
             message_id=message.id,
-            date=message.date or datetime.now(UTC),
+            date=_to_utc_datetime(message.date),
             text=text,
         )
     )
