@@ -128,11 +128,11 @@ async def write(
         and overwrite it by name.
     - memory://               — store content as a fact about this group in its
         long-term memory
-    - user://current/memory[/<field>] — store one concise fact (max 500
-        characters) into the current user's core portrait (identity,
-        personality, interests, preferences, current_focus, open_loops,
-        relationship, notes; defaults to notes) or long-term episodic vault
-        (episode, fact, preference, project).
+    - user://current/memory[/<field>] — store one concise, atomic fact (max 500
+        characters; avoid dumping multi-topic summaries into notes) into the
+        most fitting core portrait field (identity, personality, interests,
+        preferences, current_focus, open_loops, relationship, notes; defaults to
+        notes) or long-term episodic vault (episode, fact, preference, project).
 
     content can be plain text or a reference to another target whose content
     is used as the payload — e.g. work://notes/hello.html (workspace file) or

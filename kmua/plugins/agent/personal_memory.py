@@ -20,7 +20,7 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 import numpy as np
@@ -57,27 +57,32 @@ MAX_PERSONAL_MEMORY_CONTENT_CHARS = 500
 # - 0.72 corresponds to cos >= 0.44 (triggers consolidation only for genuinely related candidates).
 _DEFAULT_MIN_SEARCH_SCORE = 0.65
 _CONSOLIDATION_CANDIDATE_MIN_SIMILARITY = 0.72
+_RECENT_CONSOLIDATION_WINDOW = timedelta(hours=24)
+_RECENT_CONSOLIDATION_LIMIT = 5
 
 _DEFAULT_EXTRACT_PROMPT = """你是 {bot_name} 的个人长期记忆整理器。
 请从下面与对方的对话记录中，提取值得长期记住的**个人情节、背景事实、细粒度偏好或项目进展**。
 
 输出规则：
-1. 每条记忆必须自包含、精炼自然（15~120字），用第一人称备忘口吻省略主语或称「对方」，严禁出现「用户」「AI」「助手」「机器人」等第三方字眼。
-2. 为每条记忆选择最贴切的 kind：
+1. 每条记忆聚焦一个独立原子主题（15~120字，不要把多个无关事实揉成一整段大杂烩），用第一人称备忘口吻省略主语或称「对方」/昵称，严禁出现「用户」「AI」「助手」「机器人」等第三方字眼。
+2. 称呼与时区准确性：
+   - 若对话未明确提及对方性别，统一使用「对方」或对方昵称，不要猜测或混用「他/她」；
+   - 记录对方所在城市或时区时，直接记录地名或对方明确说出的时区/作息，不要自行心算或推测 UTC 偏移量。
+3. 为每条记忆选择最贴切的 kind：
    - episode：具体发生过的事件、经历、踩过的坑、共同讨论过的问题或约定（尽量在内容里带上具体背景）；
    - fact：稳定的个人事实（人际关系、宠物、设备环境、常驻城市、长期习惯等）；
    - preference：具体的喜好、雷点、工具/审美/沟通偏好；
    - project：正在推进的长期项目、目标或阶段性里程碑。
-3. 为每条记忆选择 visibility：
+4. 为每条记忆选择 visibility：
    - 如果来自私聊，或涉及个人隐私、情绪脆弱、私密关系、具体工作/账号细节，必须填 "private"；
    - 仅当内容来自群聊且明显是公开无害的兴趣、梗或公共互动时才填 "shared"。
-4. 为每条记忆评估 importance (0.1~1.0)：一次性小插曲 0.4~0.5，有价值的经历/项目进展 0.6~0.75，重要承诺/核心事实/深刻瞬间 0.8~0.95。
-5. 如果对话中出现了明确事件日期，填入 happened_date (YYYY-MM-DD)，否则填 null（系统会使用对话日期）。
-6. 纯寒暄、机械问答、无信息量的重复套路或水聊直接返回空列表 []；最多提取 5 条，宁缺毋滥。
+5. 为每条记忆评估 importance (0.1~1.0)：一次性小插曲 0.4~0.5，有价值的经历/项目进展 0.6~0.75，重要承诺/核心事实/深刻瞬间 0.8~0.95。
+6. 如果对话中出现了明确事件日期，填入 happened_date (YYYY-MM-DD)，否则填 null（系统会使用对话日期）。
+7. 纯寒暄、机械问答、无信息量的重复套路或水聊直接返回空列表 []；最多提取 5 条，宁缺毋滥。
 """
 
 _DEFAULT_CONSOLIDATE_PROMPT = """你是个人长期记忆合并器。
-给定一批已有记忆（带短序号 idx=1..N 与日期）和一批新提取的记忆，决定每条新记忆的处理动作：
+给定一批已有记忆（带短序号 idx=1..N 与日期，含相似检索结果与近期写入条目）和一批新提取的记忆，决定每条新记忆的处理动作：
 - ADD：全新的记忆，与已有记忆不重复；
 - UPDATE：补充或修正某条已有记忆的细节（需提供 target_idx 和合并后的完整 content）；
 - SUPERSEDE：新事实明确取代了过时的旧记忆（例如换了工作/模型/方案/状态变化，需提供 target_idx，旧记忆将被归档为已替代，新记忆写入最新状态）；
@@ -87,7 +92,8 @@ _DEFAULT_CONSOLIDATE_PROMPT = """你是个人长期记忆合并器。
 硬性要求：
 - target_idx 只能填写上方列表给出的已有短序号（如 1、2），严禁捏造不存在的序号；
 - 隐私不可放宽：若某条已有记忆标记为 private，UPDATE 或 SUPERSEDE 后的 visibility 必须保持为 private，绝不允许改为 shared；
-- 保持精炼、自然、无重复。
+- 严格去重：若某条已有记忆（尤其是近期刚写入的较综合条目）已经涵盖新条目的核心内容，优先选 NONE；若新条目表述更清晰或补充了关键新细节，请用 UPDATE / SUPERSEDE 合并替代，避免同一事件重复并存；
+- 保持精炼、自然、代词与事实准确无重复。
 """
 
 
@@ -545,6 +551,76 @@ class _UserMemoryItemRepository:
             )
             return int(found) if found is not None else None
 
+    async def list_recent(
+        self,
+        *,
+        user_id: int,
+        include_private: bool,
+        since: datetime,
+        limit: int = _RECENT_CONSOLIDATION_LIMIT,
+    ) -> list[StoredUserMemoryItem]:
+        """Return recent active items visible in this context for dedup against tool writes."""
+        if limit <= 0:
+            return []
+        async with db_mod.AsyncSessionFactory() as session:
+            stmt = (
+                sa.select(
+                    UserMemoryItem.id,
+                    UserMemoryItem.user_id,
+                    UserMemoryItem.kind,
+                    UserMemoryItem.visibility,
+                    UserMemoryItem.content,
+                    UserMemoryItem.memory_type,
+                    UserMemoryItem.importance_score,
+                    UserMemoryItem.decay_rate,
+                    UserMemoryItem.access_count,
+                    UserMemoryItem.review_count,
+                    UserMemoryItem.last_reviewed_at,
+                    UserMemoryItem.next_review_at,
+                    UserMemoryItem.happened_at,
+                    UserMemoryItem.created_at,
+                )
+                .where(
+                    UserMemoryItem.user_id == user_id,
+                    UserMemoryItem.should_forget.is_(False),
+                    UserMemoryItem.superseded_by.is_(None),
+                )
+                .order_by(UserMemoryItem.created_at.desc(), UserMemoryItem.id.desc())
+                .limit(limit)
+            )
+            if not include_private:
+                stmt = stmt.where(UserMemoryItem.visibility == "shared")
+            rows = (await session.execute(stmt)).all()
+
+        cutoff = _ensure_utc(since, datetime.now(UTC))
+        out: list[StoredUserMemoryItem] = []
+        for r in rows:
+            created = _ensure_utc(r[13], cutoff)
+            if created < cutoff:
+                continue
+            out.append(
+                StoredUserMemoryItem(
+                    id=int(r[0]),
+                    user_id=int(r[1]),
+                    kind=str(r[2] or "episode"),
+                    visibility=str(r[3] or "private"),
+                    content=str(r[4] or ""),
+                    similarity=0.0,
+                    state=MemoryState(
+                        memory_type=str(r[5] or "short_term"),
+                        importance_score=float(r[6] if r[6] is not None else 0.5),
+                        decay_rate=float(r[7] if r[7] is not None else 10.5),
+                        access_count=int(r[8] or 0),
+                        review_count=int(r[9] or 0),
+                        last_reviewed_at=r[10],
+                        next_review_at=r[11],
+                    ),
+                    happened_at=r[12],
+                    created_at=r[13],
+                )
+            )
+        return out
+
     async def reinforce_batch(
         self, updates: list[tuple[int, MemoryState, datetime]]
     ) -> None:
@@ -976,6 +1052,17 @@ class PersonalMemoryService:
                 for m in matches:
                     if m.similarity >= _CONSOLIDATION_CANDIDATE_MIN_SIMILARITY:
                         existing_map[m.id] = m
+
+            # Also include recently written items (e.g. via agent io.write during
+            # the same conversation) so differently-sized summaries still dedup.
+            recent_items = await self._repo.list_recent(
+                user_id=user_id,
+                include_private=include_private_for_search,
+                since=current_time - _RECENT_CONSOLIDATION_WINDOW,
+                limit=_RECENT_CONSOLIDATION_LIMIT,
+            )
+            for recent in recent_items:
+                existing_map.setdefault(recent.id, recent)
 
             result = PersonalMemoryAddResult(usage=total_usage)
 
