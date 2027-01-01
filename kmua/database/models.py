@@ -1144,6 +1144,8 @@ class _PgVectorType(sa.types.UserDefinedType):
         self.dims = dims
 
     def get_col_spec(self, **kw: object) -> str:
+        from kmua.config import app_config
+
         dims = (
             self.dims
             if self.dims is not None
