@@ -11,7 +11,11 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from .agent_trace import CONVERSATION_RUN_KINDS
+from .agent_trace import (
+    CONVERSATION_RUN_KINDS,
+    _fetch_events_for_runs,
+    extract_user_text_from_events,
+)
 from .db import with_session, with_tx
 from .models import AgentCompanionState, AgentRun, UserConfig, UserData
 
@@ -113,6 +117,7 @@ class RecentDialogueSnippet:
     is_private: bool
     started_at: datetime
     output_text: str
+    user_text: str = ""
 
 
 @dataclass(slots=True)
@@ -493,6 +498,7 @@ async def get_user_companion_activity_snapshot(
     rows = (
         await session.execute(
             sa.select(
+                AgentRun.id,
                 AgentRun.chat_id,
                 AgentRun.started_at,
                 AgentRun.output_text,
@@ -511,9 +517,9 @@ async def get_user_companion_activity_snapshot(
     hour_counts: dict[int, int] = {}
     last_private: datetime | None = None
     last_any: datetime | None = None
-    snippets: list[RecentDialogueSnippet] = []
+    raw_snippets: list[tuple[int, int | None, bool, datetime, str]] = []
 
-    for chat_id, started_at, output_text in rows:
+    for run_id, chat_id, started_at, output_text in rows:
         dt_utc = _ensure_utc(started_at)
         if dt_utc is None:
             continue
@@ -525,17 +531,42 @@ async def get_user_companion_activity_snapshot(
         local_hour = dt_utc.astimezone(local_tz).hour
         hour_counts[local_hour] = hour_counts.get(local_hour, 0) + 1
 
-        if len(snippets) < snippet_limit and output_text:
+        if len(raw_snippets) < snippet_limit and output_text:
             cleaned = " ".join(str(output_text).split())
             if cleaned:
-                snippets.append(
-                    RecentDialogueSnippet(
-                        chat_id=int(chat_id) if chat_id is not None else None,
-                        is_private=is_private,
-                        started_at=dt_utc,
-                        output_text=cleaned[:180],
+                raw_snippets.append(
+                    (
+                        int(run_id),
+                        int(chat_id) if chat_id is not None else None,
+                        is_private,
+                        dt_utc,
+                        cleaned[:180],
                     )
                 )
+
+    events_by_run = (
+        await _fetch_events_for_runs(
+            session,
+            [item[0] for item in raw_snippets],
+            kinds=("model_request",),
+        )
+        if raw_snippets
+        else {}
+    )
+
+    snippets: list[RecentDialogueSnippet] = []
+    for run_id, chat_id, is_private, dt_utc, out_cleaned in raw_snippets:
+        raw_user = extract_user_text_from_events(chat_id, events_by_run.get(run_id, ()))
+        user_cleaned = " ".join(raw_user.split())[:140] if raw_user else ""
+        snippets.append(
+            RecentDialogueSnippet(
+                chat_id=chat_id,
+                is_private=is_private,
+                started_at=dt_utc,
+                output_text=out_cleaned,
+                user_text=user_cleaned,
+            )
+        )
 
     return CompanionActivitySnapshot(
         active_hour_counts=hour_counts,

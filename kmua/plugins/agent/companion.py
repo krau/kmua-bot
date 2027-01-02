@@ -645,7 +645,12 @@ def _build_decision_brief(
         for s in activity.recent_snippets[:4]:
             loc = "私聊" if s.is_private else "群聊"
             t = s.started_at.astimezone(tz).strftime("%m-%d %H:%M")
-            snip_lines.append(f"- [{t} {loc}] kmua曾回复: {s.output_text}")
+            if s.user_text:
+                snip_lines.append(
+                    f"- [{t} {loc}] 对方说: {s.user_text} -> kmua曾说: {s.output_text}"
+                )
+            else:
+                snip_lines.append(f"- [{t} {loc}] kmua曾说: {s.output_text}")
         lines.append("\n近期与bot的对话片段:\n" + "\n".join(snip_lines))
 
     lines.append("\n近期已发主动私聊（避免重复同一话题）:\n" + _format_recent_hooks(st.recent_hooks, tz))
@@ -716,11 +721,17 @@ def build_companion_prompt(
         parts.append("可供自然参考的近期个人记忆（不必生硬全提）：\n" + "\n".join(mem_lines))
 
     if activity.recent_snippets:
-        snip_lines = [
-            f"- [{'私聊' if s.is_private else '群聊'} {s.started_at.astimezone(tz).strftime('%m-%d %H:%M')}] 你曾说: {s.output_text}"
-            for s in activity.recent_snippets[:3]
-        ]
-        parts.append("最近几次与你的互动参考：\n" + "\n".join(snip_lines))
+        snip_lines = []
+        for s in activity.recent_snippets[:3]:
+            loc = "私聊" if s.is_private else "群聊"
+            t = s.started_at.astimezone(tz).strftime("%m-%d %H:%M")
+            if s.user_text:
+                snip_lines.append(
+                    f"- [{loc} {t}] 对方说: {s.user_text} -> kmua曾说: {s.output_text}"
+                )
+            else:
+                snip_lines.append(f"- [{loc} {t}] kmua曾说: {s.output_text}")
+        parts.append("最近几次与 kmua 的互动参考：\n" + "\n".join(snip_lines))
 
     if st.recent_hooks:
         parts.append(
