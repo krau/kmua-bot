@@ -810,6 +810,57 @@ class _AppConfig(pydantic.BaseModel):
     agent_proactive_min_remaining_credits: int = pydantic.Field(default=30, ge=0)
     agent_proactive_timeout: float = pydantic.Field(default=60.0, gt=0)
 
+    # Personal companion proactive DMs for high-affection active users.
+    agent_companion_enabled: bool = False
+    # Dry-run evaluates candidates and decision gates (with logs) without sending DMs.
+    agent_companion_dry_run: bool = False
+    # Non-empty whitelist restricts companion DMs to these user IDs (for staged rollout).
+    agent_companion_whitelist: list[int] = pydantic.Field(default_factory=list)
+    # Allow whitelisted users to bypass affection / recent-activity / prior-DM gates.
+    agent_companion_whitelist_bypass_thresholds: bool = True
+    agent_companion_min_affection: int = pydantic.Field(default=1000, ge=0)
+    agent_companion_active_window_days: int = pydantic.Field(default=3, ge=1, le=90)
+    agent_companion_min_recent_turns: int = pydantic.Field(default=1, ge=1, le=100)
+    # Track A: observe eligible users' regular group chat messages for helpful/caring DMs.
+    agent_companion_group_observe: bool = True
+    agent_companion_group_debounce_min_seconds: int = pydantic.Field(
+        default=300, ge=10, le=3600
+    )
+    agent_companion_group_debounce_max_seconds: int = pydantic.Field(
+        default=900, ge=10, le=7200
+    )
+    # Track B: periodic sweep interval for greetings, affection, and memory follow-ups.
+    agent_companion_sweep_interval_minutes: int = pydantic.Field(
+        default=45, ge=5, le=1440
+    )
+    agent_companion_default_max_per_day: int = pydantic.Field(default=3, ge=1, le=10)
+    agent_companion_max_per_day_cap: int = pydantic.Field(default=5, ge=1, le=12)
+    agent_companion_default_min_interval_hours: float = pydantic.Field(
+        default=3.0, ge=0.25, le=168.0
+    )
+    agent_companion_recent_chat_cooldown_hours: float = pydantic.Field(
+        default=2.0, ge=0.0, le=72.0
+    )
+    # Global daily cap across all users (0 = unlimited). Companion DMs never deduct
+    # user free quota; this bounds overall operator cost.
+    agent_companion_global_daily_limit: int = pydantic.Field(default=30, ge=0, le=1000)
+    agent_companion_decision_threshold: float = pydantic.Field(
+        default=0.55, ge=0.0, le=1.0
+    )
+    agent_companion_group_decision_threshold: float = pydantic.Field(
+        default=0.65, ge=0.0, le=1.0
+    )
+    agent_companion_max_intrusion_risk: float = pydantic.Field(
+        default=0.35, ge=0.0, le=1.0
+    )
+    agent_companion_timeout: float = pydantic.Field(default=90.0, gt=0)
+    agent_companion_default_active_start_hour: int = pydantic.Field(
+        default=9, ge=0, le=23
+    )
+    agent_companion_default_active_end_hour: int = pydantic.Field(
+        default=23, ge=0, le=23
+    )
+
 
 class _InternalConfig(pydantic.BaseModel):
     db_is_sqlite: bool = False
