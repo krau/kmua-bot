@@ -401,6 +401,10 @@ if app_config.agent and app_config.agent_model:
                 prepare=tools.prepare_shell_tools,
                 sequential=True,
             ),
+            Tool(
+                tools.manage_companion_preference,
+                prepare=tools.prepare_companion_tools,
+            ),
         ],
         deps_type=datatype.ContextDeps,
         capabilities=safety.build_agent_capabilities(history_processor),
@@ -1178,6 +1182,13 @@ async def wake_agent(client: PyrogramClient, message: pyrogram.types.Message):
         has_pending_ask=await tools.get_ask_state(chat.id, user.id) is not None,
     ):
         return
+
+    if not is_bot_user:
+        from kmua.plugins.agent import companion
+
+        await companion.note_user_activity(
+            user.id, is_private=(chat.type == pyrogram.enums.ChatType.PRIVATE)
+        )
 
     bot_user_wake_lock: asyncio.Lock | None = None
     bot_user_wake_lock_acquired = False

@@ -375,9 +375,10 @@ Bot回复: {bot_full_output}
     logger.info(
         f"Detected follow-up message {message.id} (reason: {relevance_reason})"
     )
-    from kmua.plugins.agent import proactive
+    from kmua.plugins.agent import companion, proactive
 
     proactive.cancel_proactive(chat.id, user.id, reset_count=True)
+    await companion.note_user_activity(user.id, is_private=False)
     follow_lock = state.get_conversation_lock(chat.id, user.id)
     if follow_lock.locked() and not state.is_scheduled_running(chat.id, user.id):
         await _queue_interjection(message, chat.id, user.id)

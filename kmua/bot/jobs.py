@@ -490,3 +490,16 @@ async def agent_schedules_tick() -> None:
     from kmua.plugins.agent.scheduler import poll_scheduled_tasks
 
     await poll_scheduled_tasks()
+
+
+async def agent_companion_tick() -> None:
+    """Run periodic proactive companion DM sweep for eligible users."""
+    if not (
+        app_config.agent
+        and app_config.agent_model
+        and app_config.agent_companion_enabled
+    ):
+        return
+    from kmua.plugins.agent.companion import companion_sweep_tick
+
+    await companion_sweep_tick()

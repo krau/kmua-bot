@@ -916,9 +916,7 @@ async def record_memory(client: Client, message: pyrogram.types.Message):
 
 @Client.on_message(group_memory_filter, group=_GROUP_MEMORY_HANDLER_GROUP)
 async def record_group_memory(client: Client, message: pyrogram.types.Message):
-    if not app_config.agent or not app_config.agent_group_memory:
-        return
-    if _get_powermemory() is None:
+    if not app_config.agent:
         return
     user = message.from_user
     chat = message.chat
@@ -932,7 +930,27 @@ async def record_group_memory(client: Client, message: pyrogram.types.Message):
     ), "Invalid message state in record_group_memory"
     if not is_chat_allowed(chat.id):
         return
-    chat_config = await database.get_chat_config(chat.id)
+
+    chat_config = None
+    if (
+        app_config.agent_companion_enabled
+        and app_config.agent_companion_group_observe
+    ):
+        from kmua.plugins.agent import companion
+
+        if companion.is_cached_eligible_user(user.id):
+            db_chat = await database.get_chat_by_id(chat.id)
+            if db_chat is None or not db_chat.is_blocked:
+                chat_config = await database.get_chat_config(chat.id)
+                if chat_config.ai_reply:
+                    companion.observe_group_message(message)
+
+    if not app_config.agent_group_memory:
+        return
+    if _get_powermemory() is None:
+        return
+    if chat_config is None:
+        chat_config = await database.get_chat_config(chat.id)
     if not chat_config.ai_reply or not chat_config.group_memory_enabled:
         return
 

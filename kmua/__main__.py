@@ -291,6 +291,16 @@ async def init_bot(client: Client = client):
             seconds=30,
         )
 
+    if app_config.agent and app_config.agent_companion_enabled:
+        from kmua.plugins.agent import companion
+
+        await companion.refresh_eligible_cache(force=True)
+        common.jobqueue.add_interval_job(
+            "agent_companion",
+            jobs.agent_companion_tick,
+            minutes=app_config.agent_companion_sweep_interval_minutes,
+        )
+
     # 新成员验证: 重启后恢复进行中的会话; 周期 sweep 处理超时/停用/聊天删除
     await verify_plugin.load_active_sessions()
     common.jobqueue.add_interval_job(
@@ -340,16 +350,21 @@ async def stop_bot(client: Client = client):
         except Exception as e:
             logger.warning(f"Error closing code repository: {e}")
 
-    # Cancel pending proactive check-in timers before closing DB/HTTP resources
+    # Cancel pending proactive and companion timers before closing DB/HTTP resources
     if app_config.agent:
         try:
-            from kmua.plugins.agent import proactive
+            from kmua.plugins.agent import companion, proactive
 
             cancelled = proactive.cancel_all_proactive()
             if cancelled:
                 logger.debug(f"Cancelled {cancelled} pending proactive timer(s)")
+            cancelled_comp = companion.cancel_all_companion()
+            if cancelled_comp:
+                logger.debug(
+                    f"Cancelled {cancelled_comp} pending companion debounce timer(s)"
+                )
         except Exception as e:
-            logger.warning(f"Error cancelling proactive timers: {e}")
+            logger.warning(f"Error cancelling proactive/companion timers: {e}")
 
     # Close workspace sessions
     if app_config.agent:
