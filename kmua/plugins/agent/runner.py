@@ -1,4 +1,5 @@
 import asyncio
+import re
 from collections import Counter
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
@@ -92,6 +93,128 @@ def _tool_return_succeeded(content: Any) -> bool:
         if stripped.startswith("Failed"):
             return False
     return True
+
+
+_DEDUP_STRIP_RE = re.compile(r"[\s\W_]+")
+
+
+def _normalize_for_dedup(text: str) -> str:
+    """Normalize text for duplicate-reply checks by ignoring whitespace and punctuation."""
+    stripped = _DEDUP_STRIP_RE.sub("", text.casefold())
+    if stripped:
+        return stripped
+    return "".join(text.split())
+
+
+def _tg_send_message_for_chat(part: Any, current_chat_id: int) -> str:
+    """Extract `tg.sendMessage` text targeted at `current_chat_id`, else empty."""
+    args_dict = (
+        part.args_as_dict()
+        if hasattr(part, "args_as_dict")
+        else (part.args if isinstance(getattr(part, "args", None), dict) else {})
+    )
+    if not isinstance(args_dict, dict) or args_dict.get("method") != "sendMessage":
+        return ""
+    params = args_dict.get("params")
+    if not isinstance(params, dict):
+        return ""
+    raw_target = params.get("chat_id")
+    if raw_target is not None:
+        try:
+            if int(raw_target) != current_chat_id:
+                return ""
+        except (TypeError, ValueError):
+            return ""
+    text = params.get("text")
+    return str(text).strip() if text else ""
+
+
+def _collect_current_chat_sent_texts(
+    full_output_parts: Sequence[str],
+    new_messages: Sequence[ModelMessage],
+    current_chat_id: int,
+) -> list[str]:
+    """Collect all text already delivered to `current_chat_id` in this run."""
+    tg_candidates: dict[str, str] = {}
+    for msg in new_messages:
+        for part in getattr(msg, "parts", ()):
+            if (
+                getattr(part, "part_kind", None) == "tool-call"
+                and getattr(part, "tool_name", None) == "tg"
+            ):
+                call_id = getattr(part, "tool_call_id", None)
+                if isinstance(call_id, str) and call_id:
+                    text = _tg_send_message_for_chat(part, current_chat_id)
+                    if text:
+                        tg_candidates[call_id] = text
+
+    succeeded_ids: set[str] = set()
+    if tg_candidates:
+        for msg in new_messages:
+            for part in getattr(msg, "parts", ()):
+                if getattr(part, "part_kind", None) != "tool-return":
+                    continue
+                call_id = getattr(part, "tool_call_id", None)
+                if call_id in tg_candidates and _tool_return_succeeded(
+                    getattr(part, "content", None)
+                ):
+                    succeeded_ids.add(call_id)
+
+    delivered = [p for p in full_output_parts if isinstance(p, str) and p.strip()]
+    for call_id, text in tg_candidates.items():
+        if call_id in succeeded_ids:
+            delivered.append(text)
+    return delivered
+
+
+def _is_duplicate_final_output(
+    output: str,
+    delivered_texts: Sequence[str],
+) -> bool:
+    """True when `output` merely repeats text already delivered to this chat.
+
+    Catches punctuation tweaks (e.g. an added comma after `tg.sendMessage`) and
+    concatenated recaps of earlier direct text + `tg.sendMessage` bubbles while
+    still allowing genuinely new follow-up lines through.
+    """
+    norm_out = _normalize_for_dedup(output)
+    if not norm_out or not delivered_texts:
+        return False
+
+    norm_delivered: list[str] = []
+    delivered_units: set[str] = set()
+    for item in delivered_texts:
+        norm_item = _normalize_for_dedup(item)
+        if not norm_item:
+            continue
+        norm_delivered.append(norm_item)
+        delivered_units.add(norm_item)
+        for line in item.splitlines():
+            norm_line = _normalize_for_dedup(line)
+            if norm_line:
+                delivered_units.add(norm_line)
+
+    if not norm_delivered:
+        return False
+    if norm_out in delivered_units:
+        return True
+
+    combined = "".join(norm_delivered)
+    if norm_out == combined:
+        return True
+
+    out_lines = [
+        norm_line
+        for line in output.splitlines()
+        if (norm_line := _normalize_for_dedup(line))
+    ]
+    if out_lines and all(line in delivered_units for line in out_lines):
+        return True
+
+    if len(norm_out) >= 4 and norm_out in combined:
+        return True
+
+    return False
 
 
 def _tg_call_text(part: Any) -> str:
@@ -711,16 +834,27 @@ async def _run_agent_impl(
                     logger.debug(
                         f"Agent returned {type(output).__name__} for user {user_id}"
                     )
-                elif isinstance(output, str) and output and output not in replied_texts:
-                    delivered = await reply_output(
-                        client,
-                        message,
-                        output,
-                        record_last_reply=not is_background_run,
-                        footer_md=output_footer_md,
+                elif isinstance(output, str) and output:
+                    already_delivered = _collect_current_chat_sent_texts(
+                        full_output_parts, list(agent_run.new_messages()), chat_id
                     )
-                    if delivered is not False:
-                        full_output_parts.append(output)
+                    if output in replied_texts or _is_duplicate_final_output(
+                        output, already_delivered
+                    ):
+                        logger.info(
+                            f"Skipped duplicate final output for user {user_id} in "
+                            f"chat {chat_id} (already delivered in this run)"
+                        )
+                    else:
+                        delivered = await reply_output(
+                            client,
+                            message,
+                            output,
+                            record_last_reply=not is_background_run,
+                            footer_md=output_footer_md,
+                        )
+                        if delivered is not False:
+                            full_output_parts.append(output)
                 # 结算排在收尾动作之前: 收尾失败不该让这次调用免费。
                 if charge_quota:
                     await quota.settle(subject, agent_run.usage)

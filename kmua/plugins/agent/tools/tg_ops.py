@@ -768,6 +768,12 @@ async def tg(
             from kmua.common import tgmethod
 
             await tgmethod.record_chat_latest_message_id(target_chat_id, message_id)
+        if method == "sendMessage" and target_chat_id == ctx.deps.chat_id:
+            return (
+                f"{method} sent (message_id={message_id}). "
+                "Already visible in this chat; do not repeat this text in your final reply "
+                "(call EndTurn if you have nothing new to add)."
+            )
         return f"{method} sent (message_id={message_id})."
     return f"{method} OK."
 
