@@ -802,23 +802,37 @@ async def _run_agent_impl(
                             async for _ in request_stream:
                                 pass
                     if Agent.is_call_tools_node(node):
-                        for part in node.model_response.parts:
-                            if part.part_kind == "text" and part.content:
-                                if "final_result" in part.content:
-                                    logger.warning(
-                                        f"The stupid agent returned 'final_result' as text🤡 for user {user_id}"
+                        if is_background_run:
+                            # Autonomous background runs (scheduled tasks, companion
+                            # DMs, proactive check-ins) must not leak progress
+                            # narration ("let me check the logs...") emitted before
+                            # tool calls; only the final output or explicit `tg`
+                            # tool sends are delivered.
+                            for part in node.model_response.parts:
+                                if part.part_kind == "text" and part.content:
+                                    logger.debug(
+                                        f"Suppressed intermediate text in background "
+                                        f"run (kind={trace_kind}, chat={chat_id}, "
+                                        f"user={user_id}, chars={len(part.content)})"
                                     )
-                                elif part.content not in replied_texts:
-                                    delivered = await reply_output(
-                                        client,
-                                        message,
-                                        part.content,
-                                        record_last_reply=not is_background_run,
-                                        footer_md=output_footer_md,
-                                    )
-                                    if delivered is not False:
-                                        full_output_parts.append(part.content)
-                                        replied_texts.add(part.content)
+                        else:
+                            for part in node.model_response.parts:
+                                if part.part_kind == "text" and part.content:
+                                    if "final_result" in part.content:
+                                        logger.warning(
+                                            f"The stupid agent returned 'final_result' as text🤡 for user {user_id}"
+                                        )
+                                    elif part.content not in replied_texts:
+                                        delivered = await reply_output(
+                                            client,
+                                            message,
+                                            part.content,
+                                            record_last_reply=not is_background_run,
+                                            footer_md=output_footer_md,
+                                        )
+                                        if delivered is not False:
+                                            full_output_parts.append(part.content)
+                                            replied_texts.add(part.content)
                     # next() runs the full capability lifecycle, which drains
                     # end-of-run pending messages into a redirect.
                     node = await agent_run.next(node)

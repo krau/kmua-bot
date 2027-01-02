@@ -132,6 +132,8 @@ def build_proactive_prompt(idle_seconds: int, *, is_group_chat: bool = False) ->
         "or intrusive, call `EndTurn` silently without sending anything.\n"
         "- If following up feels genuinely natural (e.g. a hanging thread, a light "
         "thought, or a brief check-in), send one short message in your usual voice.\n"
+        "- If you call any tool first, do so silently without progress narration; "
+        "only emit the final message (or call `EndTurn`).\n"
         "Do not mention this reminder or the elapsed time, and do not call `ask_user`.\n"
         "</system_reminder>"
     )
