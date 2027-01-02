@@ -1375,3 +1375,82 @@ class UserMemoryItem(Base):
             f"<UserMemoryItem(id={self.id}, user_id={self.user_id}, "
             f"kind={self.kind!r}, vis={self.visibility!r})>"
         )
+
+
+class AgentCompanionState(Base):
+    """Per-user preferences and adaptive pacing state for proactive companion DMs.
+
+    Combines user/agent-controlled preferences (`enabled`, `group_observe_enabled`,
+    `muted_until`, `max_per_day`, `min_interval_hours`, `style_note`) with
+    runtime anti-spam backoff and reply-rate telemetry in one row per user.
+    """
+
+    __tablename__ = "agent_companion_states"
+
+    user_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("user_data.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=sa.text("true")
+    )
+    group_observe_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=sa.text("true")
+    )
+    muted_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    max_per_day: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    min_interval_hours: Mapped[float | None] = mapped_column(Float, nullable=True)
+    style_note: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+    consecutive_ignored: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    dormant: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.text("false")
+    )
+    unreachable: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa.text("false")
+    )
+    daily_bucket: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    daily_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    last_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_sent_track: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    last_sent_hook: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    pending_reply_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    recent_hooks: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    total_sent: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    total_replied: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        sa.Index("ix_agent_companion_states_daily_bucket", "daily_bucket"),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<AgentCompanionState(user_id={self.user_id}, enabled={self.enabled}, "
+            f"dormant={self.dormant}, ignored={self.consecutive_ignored})>"
+        )
