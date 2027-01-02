@@ -21,7 +21,13 @@ from kmua.database.agent_companion import (
     CompanionActivitySnapshot,
     CompanionStateSnapshot,
 )
-from kmua.database.models import AgentCompanionState, AgentRun, Base, UserData
+from kmua.database.models import (
+    AgentCompanionState,
+    AgentRun,
+    AgentRunEvent,
+    Base,
+    UserData,
+)
 from kmua.plugins.agent import companion, decision, quota
 from kmua.plugins.agent.decision.types import (
     ChoiceAnswer,
@@ -48,6 +54,7 @@ async def sqlite_companion_db(
                 tables=[
                     cast(sa.Table, UserData.__table__),
                     cast(sa.Table, AgentRun.__table__),
+                    cast(sa.Table, AgentRunEvent.__table__),
                     cast(sa.Table, AgentCompanionState.__table__),
                 ],
             )
@@ -711,4 +718,156 @@ async def test_reply_does_not_evict_active_user_from_group_observe_cache(
     await companion.note_user_activity(701, is_private=True)
     # User must remain observable in group chat right after replying in DM.
     assert companion.is_cached_eligible_user(701)
+
+
+@pytest.mark.asyncio
+async def test_activity_snapshot_pairs_user_text_and_uses_kmua_label(
+    sqlite_companion_db: async_sessionmaker[AsyncSession],
+) -> None:
+    now = datetime(2027, 1, 2, 14, 0, tzinfo=UTC)
+    tz = ZoneInfo("Asia/Shanghai")
+    async with sqlite_companion_db() as s:
+        async with s.begin():
+            s.add(
+                UserData(
+                    id=801,
+                    full_name="Dialogue User",
+                    is_bot=False,
+                    is_real_user=True,
+                    config={"affection": 1300},
+                )
+            )
+            r_group = AgentRun(
+                kind="chat",
+                status="ok",
+                chat_id=-100999,
+                user_id=801,
+                started_at=now - timedelta(hours=1),
+                finished_at=now - timedelta(hours=1) + timedelta(seconds=2),
+                output_text="当然可以帮你查呀",
+            )
+            r_dm = AgentRun(
+                kind="chat",
+                status="ok",
+                chat_id=801,
+                user_id=801,
+                started_at=now - timedelta(hours=2),
+                finished_at=now - timedelta(hours=2) + timedelta(seconds=2),
+                output_text="晚安好梦哦",
+            )
+            r_no_event = AgentRun(
+                kind="chat",
+                status="ok",
+                chat_id=-100999,
+                user_id=801,
+                started_at=now - timedelta(hours=3),
+                finished_at=now - timedelta(hours=3) + timedelta(seconds=2),
+                output_text="旧记录回复",
+            )
+            s.add_all([r_group, r_dm, r_no_event])
+            await s.flush()
+            s.add_all(
+                [
+                    AgentRunEvent(
+                        run_id=r_group.id,
+                        seq=1,
+                        kind="model_request",
+                        payload={
+                            "messages": [
+                                {
+                                    "kind": "request",
+                                    "parts": [
+                                        {
+                                            "part_kind": "user-prompt",
+                                            "content": [
+                                                "## 当前消息\n"
+                                                "当前用户: Dialogue User\n"
+                                                "<user_profile>\n身份称呼: 秘密画像\n</user_profile>\n"
+                                                '消息内容: "能帮我找个替代工具吗"\n'
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                    ),
+                    AgentRunEvent(
+                        run_id=r_dm.id,
+                        seq=1,
+                        kind="model_request",
+                        payload={
+                            "messages": [
+                                {
+                                    "kind": "request",
+                                    "parts": [
+                                        {
+                                            "part_kind": "user-prompt",
+                                            "content": [
+                                                "[当前消息|发送者:Dialogue User(801)|消息ID:12]\n"
+                                                "用户信息: 姓名: Dialogue User\n"
+                                                "<user_profile>\n待跟进事项: 秘密\n</user_profile>\n\n"
+                                                "准备睡觉啦，晚安"
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ]
+                        },
+                    ),
+                ]
+            )
+
+    activity = await database.get_user_companion_activity_snapshot(
+        801, local_tz=tz, now=now
+    )
+    assert len(activity.recent_snippets) == 3
+    assert activity.recent_snippets[0].user_text == "能帮我找个替代工具吗"
+    assert activity.recent_snippets[0].output_text == "当然可以帮你查呀"
+    assert activity.recent_snippets[1].user_text == "准备睡觉啦，晚安"
+    assert activity.recent_snippets[1].output_text == "晚安好梦哦"
+    assert activity.recent_snippets[2].user_text == ""
+    assert activity.recent_snippets[2].output_text == "旧记录回复"
+
+    prompt = companion.build_companion_prompt(
+        track="periodic",
+        vibe="gentle_care",
+        st=CompanionStateSnapshot(user_id=801),
+        recent_memories=[],
+        observed_messages=None,
+        activity=activity,
+        now=now,
+        tz=tz,
+    )
+    assert "你曾说" not in prompt
+    assert "最近几次与 kmua 的互动参考" in prompt
+    assert "对方说: 能帮我找个替代工具吗 -> kmua曾说: 当然可以帮你查呀" in prompt
+    assert "对方说: 准备睡觉啦，晚安 -> kmua曾说: 晚安好梦哦" in prompt
+    assert "kmua曾说: 旧记录回复" in prompt
+    assert "秘密画像" not in prompt
+
+    cand = database.CompanionCandidate(
+        user_id=801,
+        full_name="Dialogue User",
+        username=None,
+        affection=1300,
+        lang="zh-CN",
+        recent_turns=3,
+        is_whitelisted=False,
+        state=CompanionStateSnapshot(user_id=801),
+    )
+    brief = companion._build_decision_brief(
+        cand=cand,
+        st=CompanionStateSnapshot(user_id=801),
+        profile=None,
+        recent_memories=[],
+        activity=activity,
+        track="periodic",
+        observed_messages=None,
+        now=now,
+        tz=tz,
+    )
+    assert "你曾说" not in brief
+    assert "对方说: 能帮我找个替代工具吗 -> kmua曾说: 当然可以帮你查呀" in brief
+    assert "kmua曾说: 旧记录回复" in brief
+
 
