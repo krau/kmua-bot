@@ -581,6 +581,10 @@ async def screen_companion_opportunity(
                 f"vibe={res.vibe} reason={res.reason}"
             ),
         )
+        logger.info(
+            f"Companion decision (track={track}, user={user_id}): "
+            f"send={res.should_send} vibe={res.vibe} reason={res.reason}"
+        )
         return CompanionGateOutcome(
             should_send=res.should_send,
             vibe=res.vibe if res.should_send else None,
