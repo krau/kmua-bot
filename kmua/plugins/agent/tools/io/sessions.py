@@ -14,13 +14,16 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Sequence
 from datetime import datetime
-from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import sqlalchemy
 from pydantic_ai import RunContext
 
 from kmua import common, database
+from kmua.database.agent_trace import (
+    extract_user_text_from_events,
+    strip_prompt_context_tags,
+)
 from kmua.database.models import AgentRun, AgentRunEvent, ChatData
 
 from ... import state
@@ -31,40 +34,7 @@ _SNIPPET_RADIUS = 80
 _SEARCH_SCAN_LIMIT = 300
 _TURN_TEXT_MAX_CHARS = 1200
 
-_USER_PROFILE_TAG_RE = re.compile(
-    r"<(?:user_profile|gift_context|system_reminder)>.*?</(?:user_profile|gift_context|system_reminder)>\s*",
-    re.DOTALL,
-)
-
-# Both current 6-field portrait labels and legacy 10-field ChatMemoryy labels
-# (stored in historical `agent_run_events` before the memory v2 refactor).
-_CONTEXT_AND_MEMORY_PREFIXES = (
-    "用户信息:",
-    "关于用户的画像与记忆:",
-    "关于用户的记忆:",
-    "最近礼物与效果:",
-    "附加提示:",
-    # Current 6-field portrait labels
-    "身份称呼:",
-    "性格与风格:",
-    "兴趣习惯:",
-    "近期动态:",
-    "与你的关系:",
-    "与kmua的关系:",
-    "重要备忘:",
-    # Legacy 10-field ChatMemoryy labels (must be stripped from historical runs)
-    "性格:",
-    "对你的态度:",
-    "兴趣爱好:",
-    "正在做的事情:",
-    "工作/职业:",
-    "愿望/目标:",
-    "担忧/烦恼:",
-    "技能/专长:",
-    "与你的经历:",
-    "其他补充信息:",
-)
-
+_strip_profile_tags = strip_prompt_context_tags
 
 def _fmt_time(dt: datetime | None) -> str:
     if dt is None:
@@ -72,164 +42,9 @@ def _fmt_time(dt: datetime | None) -> str:
     return dt.strftime("%Y-%m-%d %H:%M")
 
 
-def _flatten_prompt_content(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                kind = item.get("kind")
-                media_type = item.get("media_type")
-                if kind == "binary" or media_type:
-                    parts.append(f"[{media_type or '媒体'}]")
-                elif isinstance(item.get("url"), str):
-                    parts.append(f"[链接: {item['url']}]")
-                elif isinstance(item.get("content"), str):
-                    parts.append(item["content"])
-        return "\n".join(p for p in parts if p)
-    if isinstance(content, dict) and isinstance(content.get("content"), str):
-        return content["content"]
-    return ""
-
-
-def _strip_profile_tags(text: str) -> str:
-    return _USER_PROFILE_TAG_RE.sub("", text)
-
-
-def _clean_group_prompt(raw: str) -> str:
-    """Extract only the current user's message from a formatted group prompt."""
-    raw = _strip_profile_tags(raw)
-    marker = "## 当前消息"
-    idx = raw.find(marker)
-    if idx == -1:
-        return raw.strip()
-    section = raw[idx + len(marker) :].strip()
-    kept: list[str] = []
-    in_reply = False
-    in_legacy_memory = False
-    for line in section.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if in_legacy_memory:
-            if stripped.endswith(")"):
-                in_legacy_memory = False
-            continue
-        if stripped.startswith("关于用户的记忆: ("):
-            if not stripped.endswith(")"):
-                in_legacy_memory = True
-            continue
-        if stripped.startswith(
-            (
-                "当前用户:",
-                "消息 ID:",
-                "消息媒体编号:",
-                "reply_chain_depth=",
-                *_CONTEXT_AND_MEMORY_PREFIXES,
-            )
-        ):
-            in_reply = False
-            continue
-        if stripped == "当前用户所回复的消息:":
-            in_reply = True
-            kept.append("回复消息:")
-            continue
-        if in_reply and line.startswith("    "):
-            if stripped.startswith(("发送者:", "消息内容:", "消息媒体:")):
-                kept.append(f"  {stripped}")
-            continue
-        in_reply = False
-        if stripped.startswith("消息内容:"):
-            val = stripped.removeprefix("消息内容:").strip()
-            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-                val = val[1:-1]
-            kept.append(val)
-        elif stripped.startswith(("消息媒体:", "消息文件名:", "文件内容:")):
-            kept.append(stripped)
-    return "\n".join(kept).strip()
-
-
-def _clean_dm_prompt(raw: str) -> str:
-    """Strip injected ContextInfo headers and legacy/new memory blocks from DM prompts."""
-    cleaned = _strip_profile_tags(raw)
-    lines = cleaned.splitlines()
-    out: list[str] = []
-    in_legacy_memory = False
-    for line in lines:
-        stripped = line.strip()
-        if in_legacy_memory:
-            if stripped.endswith(")") and not stripped.startswith("["):
-                in_legacy_memory = False
-                continue
-            if stripped.startswith(_CONTEXT_AND_MEMORY_PREFIXES):
-                if stripped.endswith(")"):
-                    in_legacy_memory = False
-                continue
-            # Defensive exit if closing paren was truncated before the actual message.
-            in_legacy_memory = False
-
-        if stripped.startswith("[当前消息|"):
-            continue
-        if stripped.startswith("关于用户的记忆: ("):
-            if not stripped.endswith(")"):
-                in_legacy_memory = True
-            continue
-        if stripped.startswith(_CONTEXT_AND_MEMORY_PREFIXES):
-            continue
-        out.append(line)
-    return "\n".join(out).strip()
-
-
-def _clean_user_prompt(raw: str, *, is_group: bool) -> str:
-    text = raw.strip()
-    if not text:
-        return ""
-    if "## 当前消息" in text:
-        return _clean_group_prompt(text)
-    if (
-        "[当前消息|" in text
-        or "<user_profile>" in text
-        or "<gift_context>" in text
-        or "<system_reminder>" in text
-        or any(
-            line.strip().startswith(_CONTEXT_AND_MEMORY_PREFIXES)
-            for line in text.splitlines()[:4]
-        )
-    ):
-        return _clean_dm_prompt(text)
-    if is_group:
-        return _clean_group_prompt(text)
-    return text
-
-
 def _extract_user_text(run: AgentRun, events: Sequence[AgentRunEvent]) -> str:
     """Extract the user's message text from the run's first model_request event."""
-    is_group = run.chat_id is not None and run.chat_id < 0
-    for ev in events:
-        if ev.kind != "model_request" or not isinstance(ev.payload, dict):
-            continue
-        messages = ev.payload.get("messages")
-        if not isinstance(messages, list):
-            continue
-        # The last user-prompt part in the first model_request belongs to this turn.
-        user_prompts: list[str] = []
-        for msg in messages:
-            if not isinstance(msg, dict) or msg.get("kind") != "request":
-                continue
-            parts = msg.get("parts")
-            if not isinstance(parts, list):
-                continue
-            for part in parts:
-                if isinstance(part, dict) and part.get("part_kind") == "user-prompt":
-                    flat = _flatten_prompt_content(part.get("content"))
-                    if flat.strip():
-                        user_prompts.append(flat)
-        if user_prompts:
-            return _clean_user_prompt(user_prompts[-1], is_group=is_group)
-    return ""
+    return extract_user_text_from_events(run.chat_id, events)
 
 
 def _extract_assistant_text(run: AgentRun, events: Sequence[AgentRunEvent]) -> str:
