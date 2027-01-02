@@ -30,6 +30,7 @@ from .tasks import (
     check_nickname_wake,
     effective_decision_timeout,
     evaluate_channel_post,
+    evaluate_companion_opportunity,
     evaluate_dialogue_affection,
     resolve_chat_decision_spec,
 )
@@ -501,5 +502,115 @@ async def screen_channel_post(
             f"({e.__class__.__name__}: {e}); falling back to comment_agent"
         )
         return True, None
+    finally:
+        trace.finish_trace(session)
+
+
+@dataclass(frozen=True, slots=True)
+class CompanionGateOutcome:
+    """Result of screening a proactive companion DM opportunity."""
+
+    should_send: bool
+    vibe: str | None = None
+    reason: str = ""
+    used_decision_model: bool = False
+
+
+async def screen_companion_opportunity(
+    *,
+    brief: str,
+    track: Literal["periodic", "group_observe"],
+    user_id: int,
+    fallback_allow: bool = False,
+    fallback_vibe: str | None = None,
+) -> CompanionGateOutcome:
+    """Screen a companion DM opportunity without deducting user quota.
+
+    When no decision model is configured:
+    - ``group_observe`` defaults fail-closed (``fallback_allow=False``) so raw
+      group chatter never triggers unscreened main-agent runs.
+    - ``periodic`` honors ``fallback_allow`` (caller's heuristic check).
+    When a decision model is configured but errors/times out, fails closed so
+    transient outages never trigger noisy outreach.
+    """
+    decision_spec = await resolve_chat_decision_spec(user_id)
+    if not decision_spec:
+        return CompanionGateOutcome(
+            should_send=fallback_allow,
+            vibe=fallback_vibe if fallback_allow else None,
+            reason="no_decision_model_fallback",
+            used_decision_model=False,
+        )
+
+    threshold = (
+        app_config.agent_companion_group_decision_threshold
+        if track == "group_observe"
+        else app_config.agent_companion_decision_threshold
+    )
+    max_risk = app_config.agent_companion_max_intrusion_risk
+    timeout = effective_decision_timeout()
+    subject = quota.Subject(user_id=user_id, chat_id=user_id, in_group=False)
+    session = await trace.start_trace(
+        "decision_gate",
+        chat_id=user_id,
+        user_id=user_id,
+        model_role="decision",
+    )
+    try:
+        coro = evaluate_companion_opportunity(
+            brief=brief,
+            track=track,
+            spec=decision_spec,
+            threshold=threshold,
+            max_intrusion_risk=max_risk,
+            timeout=timeout if timeout > 0 else None,
+        )
+        if timeout > 0:
+            res = await asyncio.wait_for(coro, timeout=timeout + 0.5)
+        else:
+            res = await coro
+
+        # Companion DMs never deduct from user free quota; track usage only.
+        await quota.record_usage_only(subject, res.usage)
+        trace.mark_trace(
+            session,
+            model_name=res.model,
+            usage=res.usage,
+            output=(
+                f"gate=companion:{track} send={res.should_send} "
+                f"vibe={res.vibe} reason={res.reason}"
+            ),
+        )
+        return CompanionGateOutcome(
+            should_send=res.should_send,
+            vibe=res.vibe if res.should_send else None,
+            reason=res.reason,
+            used_decision_model=True,
+        )
+    except TimeoutError as e:
+        trace.mark_trace(session, status="timeout", error=e)
+        logger.warning(
+            f"Companion decision timed out after {timeout}s "
+            f"(track={track}, user={user_id}); skipping"
+        )
+        return CompanionGateOutcome(
+            should_send=False,
+            reason="decision_timeout",
+            used_decision_model=True,
+        )
+    except Exception as e:
+        if isinstance(e, DecisionTransportError) and e.timed_out:
+            trace.mark_trace(session, status="timeout", error=e)
+        else:
+            trace.mark_trace(session, status="error", error=e)
+        logger.warning(
+            f"Companion decision failed (track={track}, user={user_id}, "
+            f"{e.__class__.__name__}: {e}); skipping"
+        )
+        return CompanionGateOutcome(
+            should_send=False,
+            reason=f"decision_error:{e.__class__.__name__}",
+            used_decision_model=True,
+        )
     finally:
         trace.finish_trace(session)

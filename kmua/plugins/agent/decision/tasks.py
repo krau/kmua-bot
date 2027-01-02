@@ -30,6 +30,9 @@ DEFAULT_WAKE_THRESHOLD = 0.5
 DEFAULT_MEMORY_THRESHOLD = 0.5
 DEFAULT_CHANNEL_COMMENT_THRESHOLD = 0.5
 DEFAULT_CHANNEL_POLL_THRESHOLD = 0.65
+DEFAULT_COMPANION_PERIODIC_THRESHOLD = 0.55
+DEFAULT_COMPANION_GROUP_THRESHOLD = 0.65
+DEFAULT_COMPANION_MAX_INTRUSION_RISK = 0.35
 
 # Dialogue affection evaluation thresholds & delta scaling.
 AFFECTION_POSITIVE_DEADZONE = 2.35
@@ -800,6 +803,154 @@ async def evaluate_channel_post(
         worth_probability=worth_ans.probability,
         poll_probability=poll_ans.probability,
         style_confidence=style_conf,
+        reason=reason,
+        model=result.model,
+        protocol=result.protocol,
+        usage=result.usage,
+        latency_ms=result.latency_ms,
+    )
+
+
+# ---------------------------------------------------- Companion proactive DM gate
+
+
+COMPANION_PERIODIC_VIBE_CRITERIA: dict[str, str] = {
+    "greeting": "当前处于早晨、午间或睡前等自然时段，适合发一句带人设温度的早安、晚安或时段问候",
+    "affectionate_banter": "适合轻松日常寒暄、撒撒娇、碎碎念或贴贴互动，拉近亲密陪伴感",
+    "open_loop_followup": "记忆中有明确且未过时的待跟进事项、项目、约定或近期挂念，适合顺嘴问问进展",
+    "gentle_care": "距上次互动已有一段时间或对方近期状态偏累，适合轻柔冒泡关心一下",
+    "none": "当下时机或语境不合适，暂不主动私聊",
+}
+
+COMPANION_GROUP_VIBE_CRITERIA: dict[str, str] = {
+    "practical_help": "用户在群里吐槽软件/工具不好用、踩坑或遇到具体难题，值得后台帮他查资料或找更好用的替代方案后私聊发给他",
+    "emotional_care": "用户在群里显露疲惫、低落、焦虑或委屈，适合过一会儿私聊温柔哄哄或关心一下",
+    "warm_share": "用户在群里分享了开心事、成就或有趣进展，适合私聊顺手夸夸或自然接茬聊两句",
+    "none": "仅为普通群聊水话、闲聊接梗或无适合私聊切入点，不需要主动私聊",
+}
+
+COMPANION_PERIODIC_QUESTIONS: dict[str, DecisionQuestion] = {
+    "should_reach_out": NoulQuestion(
+        instructions=(
+            "判断现在是否适合由亲密陪伴型角色主动给这位高好感用户发一条私聊消息。"
+            "对于高好感用户，早安晚安、日常寒暄、撒娇碎碎念、以及记忆/挂念跟进都是自然且受欢迎的陪伴方式，"
+            "不需要非得有重大事件才发消息，但要避开刚聊完太密、话题与最近已发内容重复、或违背用户偏好备注的情况。"
+        ),
+        criteria=NoulCriteria(
+            true="结合当前时段、间隔时长、亲密关系、用户偏好和记忆，发一句自然贴心的日常陪伴、早晚问候、撒娇或挂念跟进会很舒服自然",
+            false="刚聊完不久会显得太黏、与最近刚发过的主动私聊明显重复、违背用户偏好备注或当下时机生硬",
+        ),
+    ),
+    "intrusion_risk": NoulQuestion(
+        instructions="判断此刻主动私聊这位用户是否具有打扰、突兀、显得机械重复或违背用户意愿的风险。",
+        criteria=NoulCriteria(
+            true="存在明显打扰风险（如对方刚表达忙碌/勿扰、近期连续未回复且缺乏新意、时段尴尬或可能引发反感）",
+            false="自然、轻盈、合乎亲密好友分寸，几乎没有冒犯或打扰风险",
+        ),
+    ),
+    "vibe": ChoiceQuestion(
+        instructions="选择本次主动私聊最自然贴切的一种陪伴氛围与切入方向。",
+        criteria=COMPANION_PERIODIC_VIBE_CRITERIA,
+    ),
+}
+
+COMPANION_GROUP_OBSERVE_QUESTIONS: dict[str, DecisionQuestion] = {
+    "should_reach_out": NoulQuestion(
+        instructions=(
+            "高好感用户刚刚在群里发了日常消息（未直接 @ bot）。"
+            "判断其中是否存在值得 bot 稍后主动私聊他一下的真实契机："
+            "例如吐槽某个软件/工具/方案不好用可以顺手帮他查更好的替代品，或明显情绪疲惫低落需要私聊关心，或分享了值得祝贺/延续的个人进展。"
+        ),
+        criteria=NoulCriteria(
+            true="发言中有具体可帮上忙的痛点/求助/吐槽，或明显的个人情绪/进展，私聊顺手帮忙或关心会带来惊喜感",
+            false="仅为普通群聊闲聊、复读接梗、评论无关新闻、和他人纯玩笑互动，没有值得单独私聊的理由",
+        ),
+    ),
+    "intrusion_risk": NoulQuestion(
+        instructions=(
+            "判断看到这段群发言后主动私聊对方，是否会让人感到被窥探隐私、尴尬、多管闲事或冒犯。"
+        ),
+        criteria=NoulCriteria(
+            true="涉及群内争吵站队、八卦吐槽具体某人、敏感私人隐私、容易让对方尴尬的话题，或近期已针对同一事私聊过",
+            false="属于同群好友看到后大方顺手帮忙或轻松关心就很自然的安全话题，无窥探冒犯感",
+        ),
+    ),
+    "vibe": ChoiceQuestion(
+        instructions="如果适合主动私聊，选择最合适的切入方式；不适合则选 none。",
+        criteria=COMPANION_GROUP_VIBE_CRITERIA,
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class CompanionDecision:
+    """Outcome of a companion DM screening call."""
+
+    should_send: bool
+    vibe: str
+    reach_out_probability: float
+    intrusion_risk_probability: float
+    vibe_confidence: float
+    reason: str
+    model: str
+    protocol: str
+    usage: RunUsage
+    latency_ms: int
+
+
+async def evaluate_companion_opportunity(
+    *,
+    brief: str,
+    track: Literal["periodic", "group_observe"],
+    model: DecisionModel | None = None,
+    spec: str | None = None,
+    threshold: float | None = None,
+    max_intrusion_risk: float = DEFAULT_COMPANION_MAX_INTRUSION_RISK,
+    timeout: float | None = None,
+) -> CompanionDecision:
+    """Evaluate whether and how to send a proactive companion DM."""
+    decision_model = _resolve_model(model, spec)
+    questions = (
+        COMPANION_GROUP_OBSERVE_QUESTIONS
+        if track == "group_observe"
+        else COMPANION_PERIODIC_QUESTIONS
+    )
+    eff_threshold = (
+        float(threshold)
+        if threshold is not None
+        else (
+            DEFAULT_COMPANION_GROUP_THRESHOLD
+            if track == "group_observe"
+            else DEFAULT_COMPANION_PERIODIC_THRESHOLD
+        )
+    )
+    result = await decision_model.decide(
+        brief,
+        questions,
+        timeout=timeout,
+    )
+    reach_ans = result.noul("should_reach_out")
+    risk_ans = result.noul("intrusion_risk")
+    vibe_ans = result.choice("vibe")
+
+    should_send = (
+        reach_ans.as_bool(eff_threshold)
+        and risk_ans.probability <= max_intrusion_risk
+        and vibe_ans.choice != "none"
+    )
+    vibe_conf = vibe_ans.effective_confidence
+    reason = (
+        f"{result.protocol}({result.model}) track={track} "
+        f"reach={reach_ans.probability:.3f}(>={eff_threshold:.2f}) "
+        f"risk={risk_ans.probability:.3f}(<={max_intrusion_risk:.2f}) "
+        f"vibe={vibe_ans.choice}({vibe_conf:.3f})"
+    )
+    return CompanionDecision(
+        should_send=should_send,
+        vibe=vibe_ans.choice,
+        reach_out_probability=reach_ans.probability,
+        intrusion_risk_probability=risk_ans.probability,
+        vibe_confidence=vibe_conf,
         reason=reason,
         model=result.model,
         protocol=result.protocol,
